@@ -103,7 +103,8 @@ class TestPipeline(unittest.TestCase):
         out=np.ones((384,1),np.float32)
         p.playout(out,384,t,None)
         self.assertFalse(out.any())
-        self.assertEqual(p.dropped,384*p.pending.maxsize)
+        self.assertEqual(p.input_discarded,384*p.pending.maxsize)
+        self.assertEqual(p.output_discarded,0)
         self.assertEqual(p.pending.qsize(),1)
     def test_overrun_recovers_to_filtered_latest_block(self):
         import threading
@@ -143,7 +144,8 @@ class TestPipeline(unittest.TestCase):
         y=np.ones((384,1),np.float32)
         p.playout(y,384,None,None)
         self.assertFalse(y.any())
-        self.assertEqual(p.dropped,384)
+        self.assertEqual(p.input_discarded,0)
+        self.assertEqual(p.output_discarded,384)
     def test_explicit_gpu_never_fakes_use(self):
         with patch("voxdesk.engine.gpu_available",return_value=False):
             with self.assertRaisesRegex(RuntimeError,"DirectML"):

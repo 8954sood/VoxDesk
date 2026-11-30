@@ -2551,7 +2551,7 @@ class MainWindow(QMainWindow):
         if status != self.last_live_state:
             self.refresh_action_readiness(status)
         table = {"stopped": "중지", "starting": "준비 중", "stopping": "중지 중",
-                 "running": "분리 중", "recovering": "장치 복구 중", "error": "음소거 · 오류"}
+                 "running": "분리 중", "recovering": "복구 중", "error": "음소거 · 오류"}
         label = table.get(status, "준비")
         if self.state.text() != "● " + label:
             self.state.setText("● " + label)
@@ -2590,11 +2590,25 @@ class MainWindow(QMainWindow):
         hints = {"running": "등록한 화자를 분리 중이에요. 원본 자동 우회 없음.",
                  "starting": "모델과 오디오를 준비 중이에요. 아직 송출하지 않아요.",
                  "stopping": "출력을 음소거하고 장치를 닫는 중이에요.",
-                 "recovering": "장치 복구를 기다리는 중이에요. 출력은 음소거예요.",
+                 "recovering": "음성 분리를 복구하는 중이에요. 출력은 음소거예요.",
                  "error": "문제가 있어 출력이 음소거됐어요. 장치를 확인해 주세요.",
                  "stopped": "분리가 꺼져 있어요. 가상 장치로 송출하지 않아요."}
-        if status == "running" and (s.get("underruns") or s.get("dropped")):
-            hints["running"] += f"  지연 누락 {s.get('underruns', 0)} · 입력 누락 {s.get('dropped', 0)}"
+        notice = (s.get("notice") or "") if status == "running" else ""
+        if notice:
+            hints["running"] = "DirectML에서 CPU 분리로 전환했어요."
+        losses = (
+            ("capture_overflows", "마이크 오버플로", "회"),
+            ("input_discarded", "입력 큐 폐기", "샘플"),
+            ("output_discarded", "출력 폐기", "샘플"),
+            ("underruns", "앱 출력 부족", "회"),
+            ("output_underflows", "장치 출력 부족", "회"),
+        )
+        if status == "running":
+            details = [f"{label} {s[key]:,}{unit}" for key, label, unit in losses if s.get(key)]
+            if details:
+                hints["running"] += "  ·  " + " · ".join(details)
+        if self.statusline.toolTip() != notice:
+            self.statusline.setToolTip(notice)
         self.statusline.setText(str(error) if error else hints.get(status, hints["stopped"]))
         name = "음성 분리 끄기" if self.requested else "음성 분리 켜기"
         if self.busy_mode == "starting":

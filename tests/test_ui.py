@@ -66,7 +66,7 @@ class FakeEngine:
 
     def status(self):
         return dict(state=self.state, provider="CPU", error="", latency_ms=37.0,
-                    input_db=-13, output_db=-21, underruns=0, dropped=0)
+                    input_db=-13, output_db=-21)
 
     def begin_test(self, seconds=10):
         assert self.state == "running" and seconds == 10
@@ -1006,6 +1006,26 @@ def test_running_session_keeps_stop_and_live_mic_available(desk, app):
     w.toggle.click()
     wait(app, lambda: not w.busy_mode)
     assert w.mic_test.isEnabled() and w.file_test.isEnabled()
+
+
+def test_live_monitor_shows_actual_provider_losses_and_playout_level(desk, monkeypatch):
+    w, fake, _ = desk
+    w.requested = True
+    status = dict(state="running", provider="DmlExecutionProvider", input_db=-18, output_db=-90.,
+                  input_discarded=384, output_discarded=768)
+    monkeypatch.setattr(fake, "status", lambda: status)
+    w.status_update()
+    assert w.in_meter.value() > 0 and w.out_meter.value() == 0
+    assert "DirectML" in w.timing.text()
+    assert "입력 큐 폐기 384샘플" in w.statusline.text()
+    assert "출력 폐기 768샘플" in w.statusline.text()
+    assert "마이크 오버플로" not in w.statusline.text()
+    status.update(provider="CPUExecutionProvider", output_db=-20., capture_overflows=1, notice="DirectML 지연")
+    w.status_update()
+    assert w.out_meter.value() > 0
+    assert "CPU" in w.timing.text()
+    assert "마이크 오버플로 1회" in w.statusline.text()
+    assert w.statusline.toolTip() == "DirectML 지연"
 
 
 def test_unavailable_explicit_gpu_disables_inference_until_cpu_selected(desk, app):

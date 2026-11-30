@@ -15,7 +15,7 @@ import onnxruntime as ort
 from .dsp import (RATE, MODEL_RATE, MicTest, Resample3,
                   SampleBlocks, meter_db)
 from .noise import NoiseSuppressor
-from .voxlock_core import VoxLock, PRECISIONS, SAMPLE
+from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT
 
 
 @dataclass(frozen=True)
@@ -160,7 +160,7 @@ def prepare_reference(paths):
     return max(ranked, key=lambda row: row[0])[1]
 
 
-def create_model(model_dir, config):
+def create_model(model_dir, config, *, live=False):
     config.checked()
     # Small dynamic recurrent batches: CPU is the conservative Auto default.
     # DML may partition unsupported operators onto CPU; report EP visibility only.
@@ -170,11 +170,12 @@ def create_model(model_dir, config):
         providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
     else:
         providers = ["CPUExecutionProvider"]
-    return VoxLock(model_dir, config.precision, config.threads, providers)
+    fixed = config.chunk_ms * MODEL_RATE // (1000 * HOP) if live and config.device == "gpu" else None
+    return VoxLock(model_dir, config.precision, config.threads, providers, fixed_frames=fixed)
 
 
 def warm_model(model, reference, config):
-    """Warm the same tensor shapes used in live audio, before touching the mic."""
+    """Warm the CPU session before touching the mic."""
     warm = model.stream(reference)
     n = config.chunk_ms * 16
     block = np.zeros(n, np.float32)
@@ -197,7 +198,9 @@ class FixedVoice:
             lead = np.concatenate((ref[-16000:], np.zeros(2000, np.float32)))
             discarded = self.inner.push(lead)
             self.skip = len(lead) - len(discarded)
-            if not 0 <= self.skip <= 1024:
+            frames = getattr(model, "fixed_frames", None)
+            max_skip = NFFT - HOP + frames * HOP - 1 if frames else 1024
+            if not 0 <= self.skip <= max_skip:
                 raise RuntimeError("강력 프리셋 준비 중 음성 정렬 오류가 발생했습니다.")
 
     def _discard(self, audio):
@@ -217,6 +220,45 @@ class FixedVoice:
         self.inner.h.fill(0)
         self.inner.c.fill(0)
         self.inner._start()
+
+
+def probe_directml(model, reference, config, *, clock=time.perf_counter, cancelled=lambda: False):
+    """Check an enrolled voice at the live chunk size before opening either audio device."""
+    block = config.chunk_ms * MODEL_RATE // 1000
+    settling = 6
+    measured = max(20, 800 // config.chunk_ms)
+    blocks = reference[:len(reference) // block * block].reshape(-1, block)
+    # The most energetic contiguous excerpt avoids leading silence in enrollment.
+    energies = np.mean(blocks**2, axis=1)
+    first = int(np.convolve(energies, np.ones(settling + measured), mode="valid").argmax())
+    probe = blocks[first:first + settling + measured]
+    if cancelled():
+        raise InterruptedError("DirectML 준비가 취소됐어요.")
+    stream = FixedVoice(model, reference, config.prewarm)
+    outputs, durations = [], []
+    for index, chunk in enumerate(probe):
+        if cancelled():
+            raise InterruptedError("DirectML 준비가 취소됐어요.")
+        started = clock()
+        output = stream.push(chunk)
+        duration = clock() - started
+        if not np.isfinite(output).all():
+            raise RuntimeError("DirectML 시작 검사에서 유효하지 않은 출력이 나왔어요.")
+        if index >= settling:
+            if len(output) != block:
+                raise RuntimeError("DirectML 시작 검사에서 분리 출력의 청크 길이가 맞지 않아요.")
+            outputs.append(output)
+            durations.append(duration)
+    audio = np.concatenate(outputs)
+    signal_floor = max(.0001, .01 * float(np.sqrt(np.mean(probe[settling:]**2))))
+    if np.sqrt(np.mean(audio.astype(np.float64)**2)) < signal_floor:
+        raise RuntimeError("DirectML 시작 검사에서 유효한 분리 음성이 나오지 않았어요.")
+    mean_ms = 1000 * np.mean(durations)
+    p90_ms = 1000 * np.percentile(durations, 90)
+    max_ms = 1000 * max(durations)
+    if mean_ms > .9 * config.chunk_ms or p90_ms > 1.5 * config.chunk_ms or max_ms > 85:
+        raise RuntimeError(f"DirectML 실시간 처리 지연 (평균 {mean_ms:.1f} ms, "
+                           f"90백분위 {p90_ms:.1f} ms, 최대 {max_ms:.1f} ms, 청크 {config.chunk_ms} ms)")
 
 
 def _resamplers(config):
@@ -282,6 +324,10 @@ class _Pipeline:
         self.cfg = cfg
         self.stream = FixedVoice(model,reference,cfg.prewarm)
         self.model_name = model.provider
+        self.notice = ""
+        self.model_run_started = None
+        self.model_error = ""
+        self.model_debt = 0.
         self.stop_event = threading.Event()
         self.fault = threading.Event()
         self.reason = ""
@@ -296,7 +342,8 @@ class _Pipeline:
         self.input_seen = self.output_seen = self.created
         self.input_db = self.output_db = -90.
         self.latency_ms = None
-        self.dropped = self.underruns = 0
+        self.input_discarded = self.output_discarded = 0
+        self.capture_overflows = self.output_underflows = self.underruns = 0
         self.input_pos = 0
         self.epoch = 0
         self.overruns = 0
@@ -318,6 +365,8 @@ class _Pipeline:
         if not self.armed or self.stop_event.is_set():
             return
         if status and getattr(status,"input_overflow",False):
+            with self.lock:
+                self.capture_overflows += 1
             self.fail("마이크 입력이 밀렸습니다. 다시 연결하는 중입니다.")
             return
         stamp = now + _offset(timing, "inputBufferAdcTime", -frames / RATE)
@@ -341,15 +390,15 @@ class _Pipeline:
             with self.lock:
                 self.epoch += 1
                 self.overruns += 1
-                self.dropped += self.output.size
+                self.output_discarded += self.output.size
                 self.output.clear()
                 self.ready = False
-            while True:
-                try:
-                    _, _, held = self.pending.get_nowait()
-                    self.dropped += len(held)
-                except queue.Empty:
-                    break
+                while True:
+                    try:
+                        _, _, held = self.pending.get_nowait()
+                        self.input_discarded += len(held)
+                    except queue.Empty:
+                        break
             self.pending.put_nowait((self.epoch,start_pos,x))
 
     def playout(self, outdata, frames, timing, status):
@@ -357,6 +406,7 @@ class _Pipeline:
         self.output_seen = now
         outdata.fill(0)
         if not self.armed or self.stop_event.is_set():
+            self.output_db = -90.
             return
         stamp = now + _offset(timing, "outputBufferDacTime", 0.0)
         if frames + 1 > len(self.output_scratch):
@@ -364,17 +414,18 @@ class _Pipeline:
             return
         with self.lock:
             if not self.armed:
+                self.output_db = -90.
                 return
             oldest = self.output.oldest()
             if status and getattr(status, "output_underflow", False):
-                self.underruns += 1
-                self.dropped += self.output.size
+                self.output_underflows += 1
+                self.output_discarded += self.output.size
                 self.output.clear()
                 self.ready = False
                 oldest = None
             if oldest is not None and stamp - oldest > self.max_age:
                 excess = round((stamp - oldest - self.max_age + .004) * RATE)
-                self.dropped += self.output.discard(excess)
+                self.output_discarded += self.output.discard(excess)
                 oldest = self.output.oldest()
             target = int(self.cfg.buffer_ms * RATE / 1000)
             if not self.ready and self.output.size >= frames + target:
@@ -402,7 +453,7 @@ class _Pipeline:
                 else:
                     self.underruns += 1
                     # Never replay a late fragment on the next callback.
-                    self.dropped += self.output.size
+                    self.output_discarded += self.output.size
                     self.output.clear()
                     self.ready = False
             self.output_db = meter_db(outdata[:,0])
@@ -424,7 +475,8 @@ class _Pipeline:
                 except queue.Empty:
                     continue
                 if chunk_epoch != self.epoch:
-                    self.dropped += len(x)
+                    with self.lock:
+                        self.input_discarded += len(x)
                     continue
                 if epoch != chunk_epoch:
                     if epoch is not None:
@@ -433,18 +485,17 @@ class _Pipeline:
                         if reducer is not None:
                             reducer.close()
                             reducer = NoiseSuppressor()
-                        self.dropped += len(fifo)*3
+                        with self.lock:
+                            self.input_discarded += len(fifo)*3
                         fifo = np.empty(0,np.float32)
                     epoch, out_pos = chunk_epoch,pos
                 fifo = np.concatenate((fifo,down.process(x*self.ig)))
                 while (len(fifo) >= block and epoch == self.epoch and
                        not self.stop_event.is_set() and not self.fault.is_set()):
-                    y = self.stream.push(fifo[:block])
+                    y = self._infer(fifo[:block])
                     fifo = fifo[block:]
                     if not len(y):
                         continue
-                    if not np.isfinite(y).all():
-                        raise FloatingPointError("모델 출력에 유효하지 않은 샘플이 있습니다.")
                     y = up.process(y)
                     if reducer is not None:
                         y = reducer.process(y)
@@ -455,14 +506,38 @@ class _Pipeline:
                     attrib = cap_time - (cap_pos - out_pos) / RATE
                     out_pos += len(y)
                     with self.lock:
-                        if (self.armed and epoch == self.epoch and not self.stop_event.is_set()
-                                and not self.fault.is_set()):
-                            self.dropped += self.output.append(y,attrib)
+                        if not self.armed or self.stop_event.is_set() or self.fault.is_set():
+                            continue
+                        if epoch == self.epoch:
+                            self.output_discarded += self.output.append(y,attrib)
+                        else:
+                            self.output_discarded += len(y)
         except Exception as e:
             self.fail(f"음성 분리 처리 오류: {e}")
         finally:
             if reducer is not None:
                 reducer.close()
+
+    def _infer(self, chunk):
+        directml = self.model_name == "DmlExecutionProvider"
+        if directml:
+            self.model_run_started = time.perf_counter()
+        try:
+            y = self.stream.push(chunk)
+            if len(y) and not np.isfinite(y).all():
+                raise FloatingPointError("모델 출력에 유효하지 않은 샘플이 있습니다.")
+            return y
+        except Exception as exc:
+            if directml:
+                self.model_error = f"DirectML 추론 오류: {exc}"
+            raise
+        finally:
+            if directml:
+                elapsed = time.perf_counter() - self.model_run_started
+                budget = self.cfg.chunk_ms / 1000
+                # Fast chunks can absorb a transient spike; sustained delay accumulates.
+                self.model_debt = max(0., self.model_debt + elapsed - budget)
+                self.model_run_started = None
 
     def open(self, inlet, outlet):
         sd = _sd()
@@ -505,8 +580,24 @@ class _Pipeline:
             return "장치 신호가 끊겼습니다. 출력 음소거 상태로 재연결합니다."
         return ""
 
+    def directml_problem(self):
+        started = self.model_run_started
+        if started is not None and time.perf_counter() - started > .45:
+            return "DirectML 추론이 응답하지 않아요."
+        if self.model_debt > self.max_age:
+            return "DirectML이 실시간 청크 처리 속도를 따라가지 못했어요."
+        return self.model_error
+
+    def losses(self):
+        with self.lock:
+            return dict(input_discarded=self.input_discarded, output_discarded=self.output_discarded,
+                        capture_overflows=self.capture_overflows, output_underflows=self.output_underflows,
+                        underruns=self.underruns)
+
 
 class LiveEngine:
+    DIRECTML_START_TIMEOUT = 12.0
+
     def __init__(self, model_dir):
         self.models = Path(model_dir)
         self._lock = threading.RLock()
@@ -515,6 +606,72 @@ class LiveEngine:
         self._testing = None
         self._state = "stopped"
         self._error = ""
+        self._gpu_preparation = None
+        self._gpu_worker = None
+        self._retired_losses = {}
+
+    def _prepare_directml(self, reference, config, epoch, model):
+        result = queue.Queue(maxsize=1)
+        cancelled = threading.Event()
+
+        def prepare():
+            try:
+                live = model if model is not None else create_model(self.models, config, live=True)
+                probe_directml(live, reference, config, cancelled=cancelled.is_set)
+                if not cancelled.is_set():
+                    result.put((_Pipeline(live, reference, config), live))
+            except Exception as exc:
+                result.put(exc)
+
+        with self._lock:
+            if self._generation != epoch:
+                raise InterruptedError("DirectML 준비가 취소됐어요.")
+            if any(t is not None and t.is_alive() for t in (self._gpu_preparation, self._gpu_worker)):
+                raise RuntimeError("이전 DirectML 작업이 아직 끝나지 않았어요.")
+            self._gpu_preparation = threading.Thread(target=prepare, name="VoxDesk DirectML preparation",
+                                                     daemon=True)
+            self._gpu_preparation.start()
+        deadline = time.monotonic() + self.DIRECTML_START_TIMEOUT
+        try:
+            while True:
+                with self._lock:
+                    if self._generation != epoch:
+                        raise InterruptedError("DirectML 준비가 취소됐어요.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("DirectML 준비가 제한 시간 안에 끝나지 않았어요.")
+                try:
+                    prepared = result.get(timeout=min(.05, remaining))
+                except queue.Empty:
+                    continue
+                if isinstance(prepared, Exception):
+                    raise prepared
+                return prepared
+        finally:
+            # An in-flight native Run may finish later. This thread never opens devices.
+            cancelled.set()
+
+    def _prepare_pipeline(self, reference, config, epoch, *, model=None, fallback=""):
+        if config.device == "gpu" and not fallback:
+            try:
+                return self._prepare_directml(reference, config, epoch, model)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                fallback = str(exc).strip() or type(exc).__name__
+        with self._lock:
+            if self._generation != epoch:
+                raise InterruptedError("음성 분리 준비가 취소됐어요.")
+        if fallback:
+            config = replace(config, device="cpu")
+            model = None
+        if model is None:
+            model = create_model(self.models, config)
+            warm_model(model, reference, config)
+        p = _Pipeline(model, reference, config)
+        if fallback:
+            p.notice = f"DirectML → CPU 분리 · {fallback.splitlines()[0][:180]}"
+        return p, model
 
     def start(self, input_index, output_index, reference_paths, config, *, expected=None):
         config.checked()
@@ -534,9 +691,7 @@ class LiveEngine:
             if sys.platform == "win32" and "cable output" in i.name.casefold():
                 raise ValueError("CABLE Output은 입력 마이크가 아닙니다. 물리 마이크를 선택해 주세요.")
             reference = prepare_reference(reference_paths)
-            model = create_model(self.models, config)
-            # Warm execution plans before audio callbacks run and use a fresh recurrent state.
-            warm_model(model,reference,config)
+            p, model = self._prepare_pipeline(reference, config, epoch)
             if config.denoise:
                 # Fail before opening devices if the optional DLL is missing.
                 with NoiseSuppressor():
@@ -544,15 +699,16 @@ class LiveEngine:
             with self._lock:
                 if self._generation != epoch:
                     return
-            p = _Pipeline(model,reference,config)
             p.open(i,o)
             with self._lock:
                 if self._generation == epoch:
                     p.armed = True
+                    if p.cfg.device == "gpu":
+                        self._gpu_worker = p.worker
                     self._active = p
                     self._state = "running"
                     t = threading.Thread(target=self._watch,
-                                         args=(epoch,p,model,reference,config,i,o),
+                                         args=(epoch,p,model,reference,i,o),
                                          name="VoxDesk device monitor",daemon=True)
                     t.start()
                     return
@@ -567,13 +723,14 @@ class LiveEngine:
                 self._error = str(e)
             raise
 
-    def _watch(self, epoch, p, model, reference, config, want_in, want_out):
+    def _watch(self, epoch, p, model, reference, want_in, want_out):
         while True:
             time.sleep(.24)
             with self._lock:
                 if self._generation != epoch:
                     return
-            reason = p.stalled()
+            gpu_problem = p.directml_problem()
+            reason = gpu_problem or p.stalled()
             if not reason:
                 continue
             p.armed = False
@@ -582,14 +739,19 @@ class LiveEngine:
                     return
                 self._state, self._error = "recovering",reason
                 self._active = None
+                for name, count in p.losses().items():
+                    self._retired_losses[name] = self._retired_losses.get(name, 0) + count
             p.close()
+            notice = p.notice
+            config = p.cfg
+            if config.device == "gpu" and p.worker is not None and p.worker.is_alive():
+                gpu_problem = gpu_problem or "이전 DirectML 추론이 아직 끝나지 않았어요."
             tries = 0
             while True:
                 time.sleep(min(.5 + .25*tries, 2.0))
                 with self._lock:
                     if self._generation != epoch:
                         return
-                candidate = None
                 try:
                     rows = devices(refresh=True) if sys.platform=="win32" else devices()
                     def find(old,attr):
@@ -600,19 +762,36 @@ class LiveEngine:
                     i,o = find(want_in,"inputs"),find(want_out,"outputs")
                     if not i or not o:
                         raise RuntimeError("선택한 장치가 아직 연결되지 않았습니다.")
-                    candidate = _Pipeline(model,reference,config)
+                except Exception:
+                    tries += 1
+                    continue
+                try:
+                    candidate, recovered_model = self._prepare_pipeline(
+                        reference, config, epoch, model=model, fallback=gpu_problem)
+                except Exception as exc:
+                    with self._lock:
+                        if self._generation == epoch:
+                            self._state, self._error = "error", str(exc)
+                    return
+                candidate.notice = candidate.notice or notice
+                model, config, notice, gpu_problem = recovered_model, candidate.cfg, candidate.notice, ""
+                with self._lock:
+                    if self._generation != epoch:
+                        return
+                try:
                     candidate.open(i,o)
                     with self._lock:
                         if self._generation == epoch:
                             candidate.armed = True
+                            if candidate.cfg.device == "gpu":
+                                self._gpu_worker = candidate.worker
                             self._active = p = candidate
                             self._state, self._error = "running",""
                             break
                     candidate.close()
                     return
                 except Exception:
-                    if candidate:
-                        candidate.close()
+                    candidate.close()
                     tries += 1
 
     def stop(self):
@@ -620,6 +799,7 @@ class LiveEngine:
             self._generation += 1
             p, self._active = self._active,None
             self._state, self._error = "stopped",""
+            self._retired_losses = {}
             if p is not None:
                 p.armed = False
         if p is not None:
@@ -628,11 +808,15 @@ class LiveEngine:
     def status(self):
         with self._lock:
             p = self._active
-            result = dict(state=self._state,error=self._error,provider="",latency_ms=None,
-                          input_db=-90.,output_db=-90.,underruns=0,dropped=0)
+            result = dict(state=self._state, error=self._error, provider="", notice="", latency_ms=None,
+                          input_db=-90., output_db=-90., input_discarded=0, output_discarded=0,
+                          capture_overflows=0, output_underflows=0, underruns=0)
+            result.update(self._retired_losses)
             if p:
-                result.update(provider=p.model_name,latency_ms=p.latency_ms,input_db=p.input_db,
-                              output_db=p.output_db,underruns=p.underruns,dropped=p.dropped)
+                result.update(provider=p.model_name, notice=p.notice, latency_ms=p.latency_ms,
+                              input_db=p.input_db, output_db=p.output_db)
+                for name, count in p.losses().items():
+                    result[name] += count
             return result
 
     def begin_test(self, seconds=10):

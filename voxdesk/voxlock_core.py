@@ -41,9 +41,12 @@ def load_audio(path):
     return (soxr.resample(x, sr, SR) if sr != SR else x).astype(np.float32)
 
 class VoxLock:
-    def __init__(self, model_dir, precision="int8", threads=1, providers=None):
+    def __init__(self, model_dir, precision="int8", threads=1, providers=None, *, fixed_frames=None):
         if precision not in PRECISIONS:
             raise ValueError(f"Invalid precision: {precision}")
+        if fixed_frames is not None and (type(fixed_frames) is not int or fixed_frames < 1):
+            raise ValueError("Invalid fixed live frame count")
+        self.fixed_frames = fixed_frames
         ort.disable_telemetry_events()
         model_dir = Path(model_dir)
         so = ort.SessionOptions()
@@ -60,6 +63,9 @@ class VoxLock:
         self.enroll = ort.InferenceSession(str(model_dir / f"{names[0]}.onnx"), so, providers=["CPUExecutionProvider"])
         if "DmlExecutionProvider" in providers:
             so.enable_mem_pattern = False
+        if fixed_frames is not None:
+            fixed_samples = NFFT + (fixed_frames - 1) * HOP
+            so.add_free_dimension_override_by_name("S", fixed_samples)
         self.chunk = ort.InferenceSession(str(model_dir / f"{names[1]}.onnx"), so, providers=providers)
         self.chunk.disable_fallback()
         if providers[0] not in self.chunk.get_providers():
@@ -68,6 +74,8 @@ class VoxLock:
         inputs = {i.name: i.shape for i in self.chunk.get_inputs()}
         if "context" in inputs:
             raise ValueError("VoxLock ONNX v2 is required.")
+        if fixed_frames is not None and inputs["wav"] != [1, fixed_samples]:
+            raise ValueError("VoxLock ONNX did not resolve to the fixed live input shape.")
         self.state = tuple(inputs["h"])
 
     def stream(self, sample):
@@ -102,8 +110,11 @@ class Stream:
 
     def _run(self, frames_per_run):
         out = []
-        while self.buf is not None and len(self.buf) >= NFFT:
-            k = min(frames_per_run, 1 + (len(self.buf) - NFFT) // HOP)
+        fixed = self.vl.fixed_frames
+        needed = NFFT + ((fixed or 1) - 1) * HOP
+        while self.buf is not None and len(self.buf) >= needed:
+            # Wait for complete batches so synthetic padding never advances h/c.
+            k = fixed or min(frames_per_run, 1 + (len(self.buf) - NFFT) // HOP)
             seg = self.buf[: (k - 1) * HOP + NFFT]
             fr, self.h, self.c = self.vl.chunk.run(None, {"wav": seg[None], **self.voice, "h": self.h, "c": self.c})
             ola = np.concatenate([self.ola, np.zeros(k * HOP, np.float32)])
@@ -119,7 +130,7 @@ class Stream:
         return np.concatenate(out) if out else np.zeros(0, np.float32)
 
     def push(self, chunk, frames_per_run=100):
-        """Any number of 16 kHz samples in; the isolated audio that is ready comes out, 24 ms behind the input."""
+        """Return ready isolated audio. Fixed batches can wait up to one extra batch minus one hop."""
         chunk = np.asarray(chunk, np.float32)
         self.n_in += len(chunk)
         if self.buf is None:
@@ -137,6 +148,8 @@ class Stream:
     def flush(self):
         """End of the call or segment: returns the last samples still held back. A push() after it starts a new
         segment with the same voice."""
+        if self.vl.fixed_frames is not None:
+            raise RuntimeError("A fixed live stream cannot flush a partial frame batch.")
         if self.buf is None:
             self._start()
             return np.zeros(0, np.float32)
