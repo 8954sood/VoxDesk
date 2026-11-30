@@ -1,0 +1,2 @@
+RNNoise v0.1 (Xiph.Org Foundation): cdf196b1e9de2f8ff1003328ebf9a4316477429d
+https://github.com/xiph/rnnoise/tree/cdf196b1e9de2f8ff1003328ebf9a4316477429d

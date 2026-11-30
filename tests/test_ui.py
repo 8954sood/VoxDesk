@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import threading
+import time
+from unittest.mock import Mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from voxdesk import engine as api
+from voxdesk import ui
+from voxdesk.profiles import ProfileStore, load_audio
+from voxdesk.settings import Settings, startup_command
+
+
+@pytest.fixture(scope="session")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def wait(app, condition, timeout=2):
+    end = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= end:
+            raise AssertionError("Qt event did not arrive")
+        app.processEvents()
+        time.sleep(0.008)
+    app.processEvents()
+
+
+def audible():
+    n = 4 * 16000
+    i = np.arange(n)
+    return (0.08 * np.sin(2 * np.pi * i * 151 / 16000)
+            * ((i % 5040) < 3800)).astype(np.float32)
+
+
+class FakeEngine:
+    def __init__(self):
+        self.started = []
+        self.state = "stopped"
+        self.enter = threading.Event()
+        self.exit = threading.Event()
+        self.delay = False
+        self.stops = 0
+        self.capture = False
+
+    def start(self, i, o, refs, cfg, *, expected=None):
+        self.started.append((i, o, refs, cfg, expected))
+        self.enter.set()
+        if self.delay:
+            assert self.exit.wait(timeout=3)
+        else:
+            self.state = "running"
+
+    def stop(self):
+        self.stops += 1
+        self.state = "stopped"
+        self.exit.set()
+
+    def status(self):
+        return dict(state=self.state, provider="CPU", error="", latency_ms=37.0,
+                    input_db=-13, output_db=-21, underruns=0, dropped=0)
+
+    def begin_test(self, seconds=10):
+        assert self.state == "running" and seconds == 10
+        self.capture = True
+
+    def end_test(self):
+        self.capture = False
+        return np.full(48_000, .03, np.float32), np.full(48_000, .02, np.float32)
+
+
+@pytest.fixture
+def desk(monkeypatch, tmp_path, app):
+    e = FakeEngine()
+    microphone = api.Device(11, "Microphone (Blue USB)", 1, 0, "Windows WASAPI", 48000)
+    fake_mic = api.Device(12, "CABLE Output", 2, 0, "Windows WASAPI", 48000)
+    speaker = api.Device(13, "Headphones (Realtek)", 0, 2, "Windows WASAPI", 48000)
+    cable = api.Device(14, "CABLE Input (VB-Audio Virtual Cable)", 0, 2, "Windows WASAPI", 48000)
+    rows = [microphone, fake_mic, speaker, cable]
+    monkeypatch.setattr(api, "devices", lambda **_: rows[:])
+    monkeypatch.setattr(api, "gpu_available", lambda: False)
+    w = ui.MainWindow(Path("/models"), settings_dir=tmp_path, engine=e,
+                      model_store=SimpleNamespace(root=Path("/models"), ready=lambda _: True,
+                                                  prepare=lambda *a, **kw: True))
+    w.show()
+    wait(app, lambda: w.selected_output() is not None)
+    yield w, e, rows
+    w.poll.stop()
+    w.refresh_timer.stop()
+    w.hooks.unregister()
+    if not w.exiting:
+        e.stop()
+    w.hide()
+    w.deleteLater()
+    app.processEvents()
+
+
+def register(desk):
+    w, e, _rows = desk
+    pid = w.profiles.create("게임용")
+    t1 = w.profiles.add(pid, "내 목소리 1", audible())
+    t2 = w.profiles.add(pid, "내 목소리 2", audible() * .65)
+    w.refresh_profiles(pid)
+    return pid, t1, t2
+
+
+def test_profiles_atomic_multiple_take_persistence_and_rejections(tmp_path):
+    s = ProfileStore(tmp_path)
+    key = s.create("  병준  게임 ")
+    with pytest.raises(ValueError):
+        s.add(key, "too short", np.zeros(1000, np.float32))
+    with pytest.raises(ValueError):
+        s.add(key, "silent", np.zeros(4 * 16000, np.float32))
+    ok = s.add(key, "sample", audible())
+    other = s.add(key, "second", audible() / 2)
+    s.select(key, other.key)
+    remembered = ProfileStore(tmp_path)
+    assert remembered.get(key).name == "병준 게임"
+    assert remembered.selected_take(key).key == other.key
+    assert len(remembered.reference(key)) == len(audible())
+    with pytest.raises(ValueError):
+        remembered.path("../not_a_profile", ok.key)
+    remembered.remove_take(key, other.key)
+    assert remembered.selected_take(key).key == ok.key
+    assert not remembered.path(key, other.key).exists()
+
+
+def test_no_automatic_capture_and_start_with_stable_route(desk, app, tmp_path):
+    w, e, _ = desk
+    p, t1, t2 = register(desk)
+    assert not e.started
+    assert w.out_meter.value() == 0
+    assert w.selected_input().index == 11
+    assert w.selected_output().index == 14
+    assert len(w.preview_options()) == 2 and "Headphones" in w.preview_options()[1][0]
+    assert len(w.references()) == 2
+    w.profiles.select(p, t1.key)
+    assert w.references() == [w.profiles.path(p, t1.key)]
+    w.toggle.click()
+    wait(app, lambda: "분리 중" in w.state.text())
+    assert e.started[0][:2] == (11, 14)
+    assert e.started[0][4] == ("Microphone (Blue USB)", "Windows WASAPI",
+                                "CABLE Input (VB-Audio Virtual Cable)", "Windows WASAPI")
+    assert "37 ms" in w.timing.text()
+    assert w.in_meter.value() != 0
+    w.toggle.click()
+    wait(app, lambda: not w.busy_mode)
+    assert not w.requested
+    assert w.out_meter.value() == 0
+    remembered = Settings.load(tmp_path / "settings.json")
+    assert remembered.profile == p
+    assert "enabled" not in (tmp_path / "settings.json").read_text()
+
+
+def test_cancel_start_ignores_late_completion(desk, app):
+    w, e, _ = desk
+    register(desk)
+    e.delay = True
+    w.toggle.click()
+    wait(app, e.enter.is_set)
+    w.toggle.click()
+    wait(app, lambda: not w.busy_mode)
+    assert not w.requested
+    assert e.stops >= 1 and e.state == "stopped"
+    assert "중지" in w.state.text()
+
+
+def test_hotplug_never_silently_selects_replacement(desk, app):
+    w, e, rows = desk
+    original = w.settings.input_device
+    rows[0] = api.Device(11, "Replacement device", 1, 0, "Windows WASAPI", 48000)
+    w.refresh_devices()
+    wait(app, lambda: w.selected_input() is None)
+    assert w.settings.input_device == original
+    w.toggle.click()
+    assert not e.started and "실제 입력" in w.statusline.text()
+
+
+def test_preview_rejects_any_configured_output_and_virtual_names(desk):
+    w, e, rows = desk
+    preview = ui.Playback()
+    with pytest.raises(ValueError):
+        preview.prepare(audible(), 16000, rows[3])
+    with pytest.raises(ValueError):
+        preview.prepare(audible(), 16000, rows[2], forbidden=13)
+    assert callable(preview.prepare(audible(), 16000, rows[2], forbidden=14))
+
+
+def test_file_compare_and_live_mic_use_distinct_paths(desk, app, monkeypatch, tmp_path):
+    w, e, _ = desk
+    p, *_ = register(desk)
+    mock = Mock(return_value=(audible(), audible() / 2))
+    monkeypatch.setattr(api, "file_separate", mock)
+    file = ui.TestDialog(w, "file")
+    mix = tmp_path / "mix.wav"
+    file.mixture_path = mix
+    file.start()
+    wait(app, lambda: file.raw is not None)
+    assert mock.called
+    assert mock.call_args.args[0] == mix
+    assert mock.call_args.args[1] == w.references()
+    assert file.sr == 48000 and file.play_raw.isEnabled()
+    file.reject()
+    e.state = "running"
+    mic = ui.TestDialog(w, "mic")
+    mic.start()
+    assert e.capture
+    mic.finish_live()
+    assert not e.capture and mic.raw.shape == (48000,) and mic.sr == 48000
+    assert mock.call_count == 1
+    mic.reject()
+
+
+def test_invalid_persisted_config_and_startup_escaping(desk, monkeypatch, tmp_path):
+    w, e, _ = desk
+    w.settings.advanced["balanced"] = {"threads": 9999, "buffer_ms": -3, "precision": "doesntexist",
+                                       "device": "nvidia", "input_gain_db": float("nan"),
+                                       "output_gain_db": 6.0, "denoise": "on"}
+    cfg = w.config()
+    assert cfg.threads == api.PRESETS["balanced"].threads
+    assert cfg.output_gain_db == 6.0
+    assert cfg.input_gain_db == api.PRESETS["balanced"].input_gain_db
+    launcher = tmp_path / "My App" / "VoxDesk.exe"
+    launcher.parent.mkdir()
+    launcher.touch()
+    monkeypatch.setenv("VOXDESK_LAUNCHER", str(launcher))
+    assert startup_command() == f'"{launcher}" --tray'
+
+
+def test_new_inputs_invalidate_old_file_comparison(desk, app, monkeypatch, tmp_path):
+    w, _, _ = desk
+    register(desk)
+    monkeypatch.setattr(api, "file_separate", lambda *args, **kwargs: (audible(), audible() / 2))
+    d = ui.TestDialog(w, "file")
+    d.mixture_path = tmp_path / "first.wav"
+    d.start()
+    wait(app, lambda: d.raw is not None)
+    assert d.save.isEnabled()
+    monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(tmp_path / "second.wav"), ""))
+    d.choose_mix()
+    assert not d.save.isEnabled()
+    assert not d.play_raw.isEnabled()
+    assert d.mixture_path.name == "second.wav"
+    d.reject()
+
+
+def test_korean_onnx_file_test_end_to_end(desk, app, monkeypatch, tmp_path):
+    models = os.environ.get("VOXDESK_UI_TEST_MODELS")
+    sample = os.environ.get("VOXDESK_UI_TEST_KO_SAMPLE")
+    mixture = os.environ.get("VOXDESK_UI_TEST_KO_MIX")
+    if not all((models, sample, mixture)):
+        pytest.skip("set VOXDESK_UI_TEST_MODELS, VOXDESK_UI_TEST_KO_SAMPLE and VOXDESK_UI_TEST_KO_MIX")
+    w, _, _ = desk
+    w.model_dir = Path(models)
+    pid = w.profiles.create("한국어 실험")
+    first = w.profiles.add(pid, "Korean stem", load_audio(Path(sample)))
+    w.refresh_profiles(pid)
+    w.profiles.select(pid, first.key)
+    d = ui.TestDialog(w, "file")
+    d.mixture_path = Path(mixture)
+    d.start()
+    wait(app, lambda: not d.busy, timeout=65)
+    assert d.raw is not None, d.status.text()
+    assert len(d.raw) == len(d.clean) and np.isfinite(d.clean).all()
+    assert np.std(d.clean) > .001 and np.std(d.raw - d.clean) > .001
+    saved = tmp_path / "Korean-result.wav"
+    monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(saved), ""))
+    d.save_clean()
+    assert saved.exists()
+    import soundfile as sf
+    saved_audio, rate = sf.read(saved, dtype="float32")
+    assert rate == 48000
+    np.testing.assert_allclose(saved_audio, d.clean, atol=.00004)
+    d.reject()
+
+
+def test_close_file_dialog_cancels_inference_and_ignores_late_result(desk, app, monkeypatch, tmp_path):
+    w, _, _ = desk
+    register(desk)
+    started, stopped = threading.Event(), threading.Event()
+
+    def simulate_file(*_, cancel, output_rate):
+        started.set()
+        for _ in range(300):
+            if cancel():
+                stopped.set()
+                raise InterruptedError("cancelled")
+            time.sleep(.005)
+        raise AssertionError("cancel callback was never raised")
+
+    monkeypatch.setattr(api, "file_separate", simulate_file)
+    d = ui.TestDialog(w, "file")
+    d.mixture_path = tmp_path / "first.wav"
+    d.start()
+    wait(app, started.is_set)
+    d.reject()
+    wait(app, stopped.is_set)
+    assert d.raw is None and d.clean is None
+
+
+def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path):
+    import hashlib
+    import io
+    from voxdesk import model_store as ms
+
+    payloads = {"enroll.onnx": b"enroll", "chunk_int8.onnx": b"weights"}
+    monkeypatch.setattr(ms, "ASSETS", {
+        name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in payloads.items()
+    })
+    monkeypatch.setattr(api, "devices", lambda **_: [])
+    monkeypatch.setattr(api, "gpu_available", lambda: False)
+    requests = []
+    def fetch(url):
+        name = url.split("/")[-1].split("?")[0]
+        requests.append(name)
+        return io.BytesIO(payloads[name])
+    root = tmp_path / "data"
+    first = ms.ModelStore(root, fetch=fetch)
+    second = ms.ModelStore(root, fetch=lambda _: pytest.fail("offline restart tried network"))
+    for fresh, store in ((True, first), (False, second)):
+        e = FakeEngine()
+        w = ui.MainWindow(tmp_path / "no-bundled-model", settings_dir=root, engine=e, model_store=store)
+        w.show()
+        wait(app, lambda: w.model_event is None)
+        assert w.model_panel.isVisible() == fresh
+        if fresh:
+            assert not requests
+            assert not w.file_test.isEnabled()
+            w.toggle.click()
+            assert not e.started
+            assert w.model_button.text() == "모델 다운로드"
+            w.model_button.click()
+            wait(app, lambda: w.model_event is None)
+            assert requests == ["enroll.onnx", "chunk_int8.onnx"]
+        assert w.file_test.isEnabled()
+        assert not e.started and not w.requested
+        assert not w.model_panel.isVisible()
+        w.poll.stop()
+        w.refresh_timer.stop()
+        w.hooks.unregister()
+        w.hide()
+        w.deleteLater()
+        app.processEvents()
