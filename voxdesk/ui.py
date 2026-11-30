@@ -339,10 +339,18 @@ class Preferences(QObject):
         general.addStretch()
         processing = QVBoxLayout(self.processing)
         processing.setContentsMargins(0, 0, 0, 0)
-        marker = visual.label(f"현재 프리셋  ·  {PRESET_NAMES[window.settings.preset]}", "chip")
-        self.tuning_start = marker
-        processing.addWidget(marker)
-        processing.addWidget(self.custom)
+        preset_card, pv = visual.card()
+        self.tuning_start = preset_card
+        header = QHBoxLayout()
+        header.addWidget(visual.label("현재 프리셋", "section"))
+        header.addStretch()
+        header.addWidget(self.custom)
+        pv.addLayout(header)
+        self.preset_name = visual.label("", "presetName")
+        pv.addWidget(self.preset_name)
+        self.preset_summary = muted("")
+        pv.addWidget(self.preset_summary)
+        processing.addWidget(preset_card)
         engine, ev = visual.card()
         ev.addWidget(visual.label("추론 엔진", "section"))
         ev.addLayout(self.control_grid([
@@ -391,7 +399,12 @@ class Preferences(QObject):
         self.dark.setCurrentIndex(self.dark.findData(self.window.settings.theme))
         self.startup.setChecked(startup_state())
         self.startup_initial = self.startup.isChecked()
-        self.set_fields(self.window.config())
+        config = self.window.config()
+        self.set_fields(config)
+        self.preset_name.setText(PRESET_NAMES[self.window.settings.preset])
+        self.preset_summary.setText(
+            f"모델 {config.precision.upper()}  ·  추론 청크 {config.chunk_ms} ms  ·  추가 버퍼 {config.buffer_ms} ms"
+        )
         overrides = self.window.settings.advanced.get(self.window.settings.preset)
         self.custom.setChecked(isinstance(overrides, dict) and bool(overrides.keys() - {"precision"}))
         self.enable_fields(self.custom.isChecked())

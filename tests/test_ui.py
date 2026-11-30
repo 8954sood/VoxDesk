@@ -680,3 +680,29 @@ def test_missing_or_partial_sections_reopen_and_show_status(desk, app):
     assert cards.model_more.isHidden() and cards.model_details.isVisible()
     assert cards.model_btn.isEnabled() and w.model_error in cards.model_status.text()
     hub.reject()
+
+
+def test_preset_card_shows_effective_config_not_unsaved_draft(desk, app):
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    w.preset.setCurrentIndex(w.preset.findData("strong"))
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    prefs = hub.preferences
+    assert prefs.preset_name.text() == "강력한 분리"
+    assert "모델 INT8" in prefs.preset_summary.text()
+    before = prefs.preset_summary.text()
+    prefs.custom.setChecked(True)
+    prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    prefs.buffer.setValue(20)
+    assert prefs.preset_summary.text() == before
+    hub.save_btn.click()
+    assert "추론 청크 8 ms" in prefs.preset_summary.text()
+    assert "추가 버퍼 20 ms" in prefs.preset_summary.text()
+    hub.setup.model_more.click()
+    hub.setup.precision.setCurrentIndex(hub.setup.precision.findData("fp32"))
+    hub.setup.model_btn.click()
+    assert "모델 FP32" in prefs.preset_summary.text()
+    assert "추론 청크 8 ms" in prefs.preset_summary.text()
+    wait(app, lambda: w.model_event is None)
+    hub.reject()
