@@ -69,11 +69,16 @@ CFG = engine.EngineConfig(device="cpu", chunk_ms=8, buffer_ms=0, short_output_pe
         (CFG, "native"),
         (replace(CFG, short_output_period=False), "portaudio"),
         (replace(CFG, device="gpu"), "portaudio"),
+        (replace(CFG, device="gpu", denoise=True), "native"),
+        (replace(CFG, chunk_ms=16, denoise=True), "native"),
+        (replace(CFG, chunk_ms=16), "portaudio"),
+        (replace(CFG, device="gpu", chunk_ms=16, denoise=True), "portaudio"),
+        (replace(CFG, precision="fp16", denoise=True), "portaudio"),
         (replace(CFG, chunk_ms=32), "portaudio"),
         (replace(CFG, buffer_ms=12), "portaudio"),
     ],
 )
-def test_auto_applies_only_to_the_cpu_low_latency_setting(streams, cfg, kind):
+def test_auto_selects_a_supported_low_latency_configuration(streams, cfg, kind):
     p = engine._Pipeline(FakeModel(), None, cfg)
     out = p.open_output(OUT)
     assert out.kind == kind

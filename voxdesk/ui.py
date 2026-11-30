@@ -325,8 +325,8 @@ class Preferences(QObject):
         self.clarity = QCheckBox("음성 선명도 보정")
         self.clarity.setToolTip("비교 샘플 05: 입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다. 끄면 기존 필터를 사용합니다.")
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
-        self.short_output_period = QCheckBox("짧은 WASAPI 출력 주기 (CPU · INT8 · 8 ms · 버퍼 0)")
-        self.short_output_period.setToolTip("가상 출력 장치의 최소 공유 주기를 사용합니다. 끊김이 늘면 꺼 주세요.")
+        self.short_output_period = QCheckBox("짧은 WASAPI 출력 주기")
+        self.short_output_period.setToolTip("INT8 · 버퍼 0에서 CPU 8 ms에 적용합니다. DeepFilterNet3를 켜면 DirectML 8 ms와 CPU 16 ms도 지원합니다. 끊김이 늘면 꺼 주세요.")
         self.short_output_period.setVisible(sys.platform == "win32")
         self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,
                                  self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm,
@@ -2076,7 +2076,7 @@ class MainWindow(QMainWindow):
             parent, "VB-CABLE 설치",
             "VB-Audio 공식 서버에서 VB-CABLE을 받아 설치할까요?\n\n"
             f"새 드라이버에 지연 {vbcable.RECOMMENDED_LATENCY:,}샘플과 내부 48 kHz를 저장해요. "
-            "CPU · INT8 · 8 ms · 추가 버퍼 0에서는 짧은 WASAPI 출력 주기를 사용해요.\n\n"
+            "호환되는 INT8 · 버퍼 0 설정에서는 짧은 WASAPI 출력 주기를 사용해요.\n\n"
             "Windows에서 드라이버 설치와 추천값 저장을 각각 승인해 주세요. 재부팅이 필요하면 알려드려요.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)

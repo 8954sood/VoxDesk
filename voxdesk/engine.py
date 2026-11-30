@@ -635,14 +635,17 @@ class _Pipeline:
                 self.model_run_started = None
 
     def open_output(self, outlet, *, callback=None, backend="auto"):
-        """Select low-period shared output for the CPU INT8 8 ms setting."""
+        """Use the low-period shared output for supported low-latency configurations."""
         if backend not in ("auto", "portaudio", "wasapi"):
             raise ValueError("Unknown output backend")
         sd = _sd()
         callback = callback or self.playout
-        native = (self.cfg.short_output_period and sys.platform == "win32" and "WASAPI" in outlet.api.upper() and
-                  self.cfg.device != "gpu" and self.cfg.precision == "int8" and
-                  self.cfg.chunk_ms == 8 and self.cfg.buffer_ms == 0)
+        cfg = self.cfg
+        cpu = cfg.device != "gpu"
+        compatible = ((cfg.chunk_ms == 8 and (cpu or cfg.denoise)) or
+                      (cfg.chunk_ms == 16 and cpu and cfg.denoise))
+        native = (cfg.short_output_period and sys.platform == "win32" and "WASAPI" in outlet.api.upper()
+                  and cfg.precision == "int8" and cfg.buffer_ms == 0 and compatible)
         if backend == "wasapi" or (backend == "auto" and native):
             try:
                 from .wasapi import SharedOutput

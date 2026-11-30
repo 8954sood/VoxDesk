@@ -2,6 +2,17 @@
 
 Windows x64 MSVC 또는 Linux에서 Rust와 Git을 설치하고 저장소 루트에서 `python scripts/build_deepfilter.py`를 실행하면 현재 OS의 스트리밍 라이브러리를 준비한다. Windows 포터블을 조립할 때는 빌드된 `voxdesk/vox_df3.dll`을 `build/vox_df3.dll`로 복사한다. 태그 릴리스 워크플로는 이 단계를 자동으로 수행한다.
 
+## DeepFilterNet3와 실제 VB-CABLE 출력 지연
+
+Windows 11 · RTX 5070 Ti에서 같은 한국어 합성 음성 세 단어를 48 kHz, 10 ms 마이크 콜백으로 주입했다. VoxLock 실시간 추론과 실제 CABLE Input 재생을 거쳐 CABLE Output의 WASAPI 캡처 콜백에서 수신했다. 각 설정을 두 번씩 번갈아 측정했다. 지연은 합성 입력 블록 시작 추정 시각에서 수신된 단어까지의 시간으로, 대응 단어는 파일 분리 결과와 상호상관으로 찾았다. 이 측정에는 물리 마이크의 ADC와 통화 앱의 지연이 포함되지 않는다.
+
+| VoxLock 설정 | 기존 출력 → 짧은 출력, 중앙값 (각 6개 단어) | 앱 출력 부족 샘플 (각 12초 합계) |
+| --- | --- | --- |
+| DirectML INT8 · 8 ms · 버퍼 0 | 183.85 → 148.48 ms | 783 → 256 |
+| CPU INT8 · 16 ms · 버퍼 0 | 199.05 → 154.85 ms | 130 → 1,280 |
+
+DeepFilterNet3 켬, 선명도 보정 끔, 1스레드. 짧은 주기는 이 기기에서 128프레임이고, 장치 기본 공유 주기는 480프레임이다. 네 조건 모두 입력 드롭과 장치 출력 underrun은 0이었다. DirectML은 모든 회차에 DmlExecutionProvider를 유지했다. CPU 16 ms 조건에서 짧은 주기를 사용하면 재생 시점에 샘플이 부족한 구간이 늘었다. 이 경우 같은 설정에서 짧은 출력 주기를 꺼서 비교할 수 있다.
+
 # VoxDesk 1.0.6 검증
 
 - 고정 리비전의 INT8 두 파일을 빈 캐시에 실제 HTTPS로 수신했다. 합계 77,584,388 바이트. 각 파일의 SHA-256은 `licenses/models.sha256`과 일치했다. 다른 정밀도 네 파일도 upstream의 해당 리비전에서 Content-Length 및 해시 메타데이터를 확인했다.
