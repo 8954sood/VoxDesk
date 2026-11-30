@@ -1,7 +1,22 @@
 import numpy as np
 import pytest
 
-from scripts.measure_cable import RATE, detect, feed_microphone_clock
+from scripts.measure_cable import RATE, detect, feed_microphone_clock, result_code
+
+
+@pytest.mark.parametrize(("changes", "limit", "expected"), [
+    ({}, 90., 0),
+    ({"p95_ms": 90.1}, 90., 1),
+    ({"p95_ms": 90.1}, None, 0),
+    ({"detected": 11, "p95_ms": 82.}, 90., 1),
+    ({"provider_match": False}, 90., 1),
+    ({"detected": 11, "silent_references": 1}, 90., 0),
+    ({"detected": 0, "silent_references": 12, "p95_ms": None}, 90., 2),
+])
+def test_latency_target_checks_all_measurable_markers_and_requested_engine(changes, limit, expected):
+    report = dict(total=12, detected=12, silent_references=0, provider_match=True, p95_ms=90.,
+                  diagnostics=dict(fault="", directml_problem=""))
+    assert result_code({**report, **changes}, limit) == expected
 
 
 def test_marker_reports_the_packet_arrival_and_the_sample_time():

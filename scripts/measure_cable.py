@@ -187,6 +187,18 @@ def measure(args):
             "p95_ms": float(np.percentile(valid, 95)) if valid else None}
 
 
+def result_code(report, max_p95_ms=None):
+    if report["silent_references"] == report["total"]:
+        return 2
+    diagnostics = report["diagnostics"]
+    if (not report["provider_match"] or report["detected"] + report["silent_references"] != report["total"]
+            or diagnostics["fault"] or diagnostics["directml_problem"]):
+        return 1
+    if max_p95_ms is not None and not (report["p95_ms"] is not None and report["p95_ms"] <= max_p95_ms):
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true")
@@ -202,6 +214,7 @@ if __name__ == "__main__":
     parser.add_argument("--chunk-ms", type=int, choices=[8, 16], default=8)
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--repeat", type=int, default=6)
+    parser.add_argument("--max-p95-ms", type=float, help="Fail if the measured receiving callback p95 exceeds this limit.")
     args = parser.parse_args()
     if args.list:
         for device in engine.devices():
@@ -209,9 +222,11 @@ if __name__ == "__main__":
         sys.exit(0)
     if None in (args.reference, args.speech, args.output, args.reader) or not 2 <= args.repeat <= 50:
         parser.error("Provide both WAV files, both device indices and 2–50 repetitions.")
+    if args.max_p95_ms is not None and not (0 < args.max_p95_ms < float("inf")):
+        parser.error("--max-p95-ms must be finite and positive.")
     report = measure(args)
+    code = result_code(report, args.max_p95_ms)
+    if args.max_p95_ms is not None:
+        report.update(max_p95_ms=args.max_p95_ms, latency_target_met=None if code == 2 else code == 0)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    if report["silent_references"] == report["total"]:
-        sys.exit(2)  # The enrolled voice produced no measurable reference.
-    sys.exit(0 if (report["provider_match"] and report["detected"] + report["silent_references"] == report["total"]
-                   and not report["diagnostics"]["fault"] and not report["diagnostics"]["directml_problem"]) else 1)
+    sys.exit(code)

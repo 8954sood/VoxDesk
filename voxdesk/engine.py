@@ -76,6 +76,20 @@ def _sd():
     return sounddevice
 
 
+def _directml_error(exc):
+    if not isinstance(exc, UnicodeDecodeError):
+        return str(exc).strip() or type(exc).__name__
+    # ORT can pass a localized Windows driver message to pybind11 as UTF-8.
+    # The native HRESULT survives in the original bytes, even on a Korean PC.
+    match = re.search(rb"\b(?:0x)?(887a[0-9a-f]{4})\b", exc.object, re.I)
+    if match:
+        code = match[1].decode("ascii").upper()
+        if code == "887A0005":
+            return "Windows에서 그래픽 장치를 사용할 수 없습니다 (DXGI_ERROR_DEVICE_REMOVED, 0x887A0005)."
+        return f"그래픽 장치 오류 (HRESULT 0x{code})."
+    return "DirectML 오류 메시지를 해석할 수 없습니다."
+
+
 _device_lock = threading.RLock()
 
 
@@ -649,7 +663,7 @@ class _Pipeline:
             return y
         except Exception as exc:
             if directml:
-                self.model_error = f"DirectML 추론 오류: {exc}"
+                self.model_error = f"DirectML 추론 오류: {_directml_error(exc)}"
             raise
         finally:
             elapsed_ms = 1000 * (time.perf_counter() - started)
@@ -911,7 +925,7 @@ class LiveEngine:
             except InterruptedError:
                 raise
             except Exception as exc:
-                fallback = str(exc).strip() or type(exc).__name__
+                fallback = _directml_error(exc)
         with self._lock:
             if self._generation != epoch:
                 raise InterruptedError("음성 분리 준비가 취소됐어요.")
