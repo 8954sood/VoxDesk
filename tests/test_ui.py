@@ -94,6 +94,7 @@ def desk(monkeypatch, tmp_path, app):
     wait(app, lambda: w.selected_output() is not None)
     yield w, e, rows
     w.poll.stop()
+    w.readiness_timer.stop()
     w.refresh_timer.stop()
     w.hooks.unregister()
     if not w.exiting:
@@ -106,43 +107,57 @@ def desk(monkeypatch, tmp_path, app):
 def register(desk):
     w, e, _rows = desk
     pid = w.profiles.create("게임용")
-    t1 = w.profiles.add(pid, "내 목소리 1", audible())
-    t2 = w.profiles.add(pid, "내 목소리 2", audible() * .65)
+    t1 = w.profiles.replace_voice(pid, "내 목소리", audible())
     w.refresh_profiles(pid)
-    return pid, t1, t2
+    return pid, t1
 
 
-def test_profiles_atomic_multiple_take_persistence_and_rejections(tmp_path):
+def test_profiles_keep_single_active_voice_and_recover_legacy_files(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from voxdesk.settings import json_write
     s = ProfileStore(tmp_path)
     key = s.create("  병준  게임 ")
-    with pytest.raises(ValueError):
-        s.add(key, "too short", np.zeros(1000, np.float32))
-    with pytest.raises(ValueError):
-        s.add(key, "silent", np.zeros(4 * 16000, np.float32))
-    ok = s.add(key, "sample", audible())
-    other = s.add(key, "second", audible() / 2)
-    s.select(key, other.key)
-    remembered = ProfileStore(tmp_path)
-    assert remembered.get(key).name == "병준 게임"
-    assert remembered.selected_take(key).key == other.key
-    assert len(remembered.reference(key)) == len(audible())
+    ok = s.replace_voice(key, "sample", audible())
+    for sample in (np.zeros(1000, np.float32), np.zeros(4 * 16000, np.float32)):
+        with pytest.raises(ValueError):
+            s.replace_voice(key, "invalid", sample)
+        assert s.selected_take(key).key == ok.key
+    other = s.replace_voice(key, "second", audible() / 2)
+    current = ProfileStore(tmp_path)
+    assert current.selected_take(key) == other
+    assert current.get(key).archived == (ok.key,)
+    assert current.path(key, ok.key).is_file()
+    def fail(*_):
+        raise OSError("write failed")
+    with monkeypatch.context() as broken:
+        broken.setattr(current, "_save", fail)
+        with pytest.raises(OSError):
+            current.replace_voice(key, "failed write", audible())
+    assert set(current.path(key, other.key).parent.glob("*.wav")) == {
+        current.path(key, ok.key), current.path(key, other.key)}
+    assert ProfileStore(tmp_path).selected_take(key) == other
+    for pin, winner in ((other.key, other), ("", ok)):
+        json_write(s.index, [{"key": key, "name": "병준 게임",
+                              "takes": [asdict(ok), asdict(other)], "selected": pin}])
+        remembered = ProfileStore(tmp_path)
+        assert remembered.get(key).name == "병준 게임"
+        assert remembered.get(key).takes == (winner,)
+        assert len(remembered.reference(key)) == len(audible())
+        assert remembered.path(key, ok.key).is_file() and remembered.path(key, other.key).is_file()
     with pytest.raises(ValueError):
         remembered.path("../not_a_profile", ok.key)
-    remembered.remove_take(key, other.key)
-    assert remembered.selected_take(key).key == ok.key
-    assert not remembered.path(key, other.key).exists()
+    remembered.remove(key)
+    assert not remembered.path(key, ok.key).exists() and not remembered.path(key, other.key).exists()
 
 
 def test_no_automatic_capture_and_start_with_stable_route(desk, app, tmp_path):
     w, e, _ = desk
-    p, t1, t2 = register(desk)
+    p, t1 = register(desk)
     assert not e.started
     assert w.out_meter.value() == 0
     assert w.selected_input().index == 11
     assert w.selected_output().index == 14
     assert len(w.preview_options()) == 2 and "Headphones" in w.preview_options()[1][0]
-    assert len(w.references()) == 2
-    w.profiles.select(p, t1.key)
     assert w.references() == [w.profiles.path(p, t1.key)]
     w.toggle.click()
     wait(app, lambda: "분리 중" in w.state.text())
@@ -181,7 +196,8 @@ def test_hotplug_never_silently_selects_replacement(desk, app):
     wait(app, lambda: w.selected_input() is None)
     assert w.settings.input_device == original
     w.toggle.click()
-    assert not e.started and "실제 입력" in w.statusline.text()
+    assert not e.started and not w.toggle.isEnabled()
+    assert "입력 마이크" in w.live_hint.text()
 
 
 def test_preview_rejects_any_configured_output_and_virtual_names(desk):
@@ -201,6 +217,7 @@ def test_file_compare_and_live_mic_use_distinct_paths(desk, app, monkeypatch, tm
     monkeypatch.setattr(api, "file_separate", mock)
     file = ui.TestDialog(w, "file")
     mix = tmp_path / "mix.wav"
+    mix.touch()
     file.mixture_path = mix
     file.start()
     wait(app, lambda: file.raw is not None)
@@ -242,6 +259,7 @@ def test_new_inputs_invalidate_old_file_comparison(desk, app, monkeypatch, tmp_p
     monkeypatch.setattr(api, "file_separate", lambda *args, **kwargs: (audible(), audible() / 2))
     d = ui.TestDialog(w, "file")
     d.mixture_path = tmp_path / "first.wav"
+    d.mixture_path.touch()
     d.start()
     wait(app, lambda: d.raw is not None)
     assert d.save.isEnabled()
@@ -262,9 +280,8 @@ def test_korean_onnx_file_test_end_to_end(desk, app, monkeypatch, tmp_path):
     w, _, _ = desk
     w.model_dir = Path(models)
     pid = w.profiles.create("한국어 실험")
-    first = w.profiles.add(pid, "Korean stem", load_audio(Path(sample)))
+    w.profiles.replace_voice(pid, "Korean stem", load_audio(Path(sample)))
     w.refresh_profiles(pid)
-    w.profiles.select(pid, first.key)
     d = ui.TestDialog(w, "file")
     d.mixture_path = Path(mixture)
     d.start()
@@ -300,6 +317,7 @@ def test_close_file_dialog_cancels_inference_and_ignores_late_result(desk, app, 
     monkeypatch.setattr(api, "file_separate", simulate_file)
     d = ui.TestDialog(w, "file")
     d.mixture_path = tmp_path / "first.wav"
+    d.mixture_path.touch()
     d.start()
     wait(app, started.is_set)
     d.reject()
@@ -335,6 +353,12 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
         if fresh:
             assert not requests
             assert not w.file_test.isEnabled()
+            assert not w.toggle.isEnabled()
+            assert "분리 모델" in w.live_hint.text()
+            app.processEvents()
+            fields = [w.form.itemAt(i, ui.QFormLayout.ItemRole.FieldRole).widget()
+                      for i in range(w.form.rowCount())]
+            assert all(a.geometry().bottom() < b.geometry().top() for a, b in zip(fields, fields[1:]))
             w.toggle.click()
             assert not e.started
             assert w.model_button.text() == "모델 설정 열기"
@@ -348,6 +372,7 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
         assert not e.started and not w.requested
         assert not w.model_panel.isVisible()
         w.poll.stop()
+        w.readiness_timer.stop()
         w.refresh_timer.stop()
         w.hooks.unregister()
         w.hide()
@@ -437,6 +462,7 @@ def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, t
     assert not engine.started
     dialog.window.settings_dialog.done_btn.click()
     w.poll.stop()
+    w.readiness_timer.stop()
     w.refresh_timer.stop()
     w.hooks.unregister()
     w.hide()
@@ -585,7 +611,7 @@ def test_settings_profile_import_blocks_navigation_until_saved(desk, app, monkey
 
 def test_settings_reset_does_not_erase_profile_or_devices(desk, app):
     w, _, _ = desk
-    pid, _, _ = register(desk)
+    pid, _ = register(desk)
     w.settings.advanced = {"balanced": {"chunk_ms": 8}, "strong": {"denoise": True}}
     w.settings.theme = "dark"
     w.save()
@@ -675,6 +701,7 @@ def test_legacy_active_tuning_becomes_custom_before_audio_starts(desk, app):
     assert w.config("strong").chunk_ms == api.PRESETS["strong"].chunk_ms
     assert not e.started
     w.poll.stop()
+    w.readiness_timer.stop()
     w.refresh_timer.stop()
     w.hooks.unregister()
     w.hide()
@@ -769,3 +796,287 @@ def test_brand_icon_loads_at_shell_and_tray_sizes(desk):
         assert image.pixelColor(0, 0).alpha() == 0
         assert any(image.pixelColor(x, size // 2).name() == "#b1e453" for x in range(size))
     assert w.tray.icon().cacheKey() == icon.cacheKey()
+
+
+def test_profile_recording_prompt_countdown_cancel_and_save(desk, app, monkeypatch):
+    w, e, _ = desk
+    key = w.profiles.create("내 목소리")
+    w.profile_btn.click()
+    page = w.settings_dialog.profiles
+    assert page.profile.currentData() == key
+    assert not page.review_card.isVisible() and not page.use_profile.isEnabled()
+    first = page.line.text()
+    page.next_line.click()
+    assert page.line.text() in ui.VOICE_LINES and page.line.text() != first
+    calls = []
+    def capture(device, seconds, event):
+        calls.append((device.name, seconds, event))
+        return audible()
+    monkeypatch.setattr(ui, "record_input", capture)
+    page.record.click()
+    assert page.record_phase == "preparing" and not calls and not page.next_line.isEnabled()
+    page.stop_record.click()
+    assert not page.recording and not calls and not w.profiles.get(key).takes
+    pending, release = threading.Event(), threading.Event()
+    def in_flight(*args):
+        pending.set()
+        assert release.wait(2)
+        return capture(*args)
+    monkeypatch.setattr(ui, "record_input", in_flight)
+    page.record.click()
+    page.deadline = 0
+    page.record_tick()
+    wait(app, pending.is_set)
+    page.stop_record.click()
+    release.set()
+    wait(app, lambda: not page.recording)
+    assert not w.profiles.get(key).takes
+    monkeypatch.setattr(ui, "record_input", capture)
+    page.record.click()
+    page.deadline = 0
+    page.record_tick()
+    wait(app, lambda: not page.recording)
+    assert len(calls) == 2 and calls[-1][1] == ui.TARGET_SECONDS
+    assert page.review_card.isVisible() and page.use_profile.isEnabled()
+    assert "마이크 녹음" in page.review_state.text()
+    page.use_profile.click()
+    assert w.profile.currentData() == key and not e.started
+    w.settings_dialog.reject()
+
+
+def test_profile_browsing_and_voice_replacement_keep_main_profile(desk, app, monkeypatch, tmp_path):
+    w, _, _ = desk
+    active, _ = register(desk)
+    second = w.profiles.create("다른 프로필")
+    take = w.profiles.replace_voice(second, "내 목소리", audible())
+    w.profile_btn.click()
+    page = w.settings_dialog.profiles
+    page.profile.setCurrentIndex(page.profile.findData(second))
+    assert not page.play.isEnabled()
+    assert not page.record_card.isVisible() and page.review_state.text().startswith(take.label)
+    page.preview_out.setCurrentIndex(1)
+    assert page.play.isEnabled()
+    monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *a, **kw: (str(tmp_path / "voice.wav"), ""))
+    monkeypatch.setattr(ui, "load_audio", lambda _: audible() * .6)
+    page.edit_voice.click()
+    assert page.record_card.isVisible()
+    page.import_.click()
+    wait(app, lambda: not page.recording)
+    assert not page.record_card.isVisible() and page.new_voice_state.isVisible()
+    assert "voice" in page.new_voice_state.text() and "적용 전" in page.new_voice_state.text()
+    assert w.profiles.selected_take(second) == take
+    assert list(w.profiles.path(second, take.key).parent.glob("*.wav")) == [w.profiles.path(second, take.key)]
+    staged = []
+    monkeypatch.setattr(page.preview, "prepare", lambda data, *_: (staged.append(data) or (lambda: None)))
+    page.play.click()
+    assert len(staged) == 1 and np.allclose(staged[0], audible() * .6)
+    page.edit_voice.click()
+    assert not page.new_voice_state.isVisible() and w.profiles.selected_take(second) == take
+    page.edit_voice.click()
+    page.cancel_replace.click()
+    assert not page.record_card.isVisible() and w.profiles.selected_take(second) == take
+    page.edit_voice.click()
+    page.import_.click()
+    wait(app, lambda: not page.recording)
+    page.apply_voice.click()
+    assert not page.record_card.isVisible() and page.review_state.text().startswith("voice")
+    updated = w.profiles.get(second)
+    assert len(updated.takes) == 1 and updated.takes[0].key != take.key
+    assert w.profiles.path(second, take.key).is_file()
+    w.settings_dialog.reject()
+    assert w.profile.currentData() == active
+
+
+
+def test_cancel_voice_replacement_ignores_in_flight_capture(desk, app, monkeypatch):
+    w, _, _ = desk
+    key, orig = register(desk)
+    w.profile_btn.click()
+    page = w.settings_dialog.profiles
+    entered, release = threading.Event(), threading.Event()
+    def capture(*_):
+        entered.set()
+        assert release.wait(2)
+        return audible() * .5
+    monkeypatch.setattr(ui, "record_input", capture)
+    page.edit_voice.click()
+    page.record.click()
+    page.deadline = 0
+    page.record_tick()
+    wait(app, entered.is_set)
+    page.cancel_replace.click()
+    release.set()
+    wait(app, lambda: not page.recording)
+    assert page.pending_voice is None and not page.record_card.isVisible()
+    assert w.profiles.selected_take(key) == orig
+    w.settings_dialog.reject()
+
+
+def test_action_readiness_updates_when_profile_and_endpoints_change(desk, app, monkeypatch):
+    w, engine, rows = desk
+    assert not w.toggle.isEnabled() and not w.mic_test.isEnabled()
+    assert w.file_test.isEnabled() and "음성 프로필" in w.live_hint.text()
+    assert "음성 프로필" in w.tests_hint.text()
+    assert not w.tray_toggle.isEnabled()
+    w.toggle_run()  # Native hotkey must not bypass the visible check.
+    assert not engine.started
+
+    pid, take = register(desk)
+    assert w.toggle.isEnabled() and w.tray_toggle.isEnabled() and w.mic_test.isEnabled()
+    assert w.live_hint.isHidden() and w.tests_hint.isHidden()
+    rows[:] = [d for d in rows if d.index != 12]  # VB-CABLE playback port without its record port.
+    w.refresh_devices()
+    wait(app, lambda: not w.devices_checking)
+    assert w.selected_output() is not None and not w.toggle.isEnabled()
+    assert "가상 마이크" in w.live_hint.text()
+    assert w.mic_test.isEnabled() and w.file_test.isEnabled()
+
+    rows.clear()
+    w.refresh_devices()
+    wait(app, lambda: not w.devices_checking)
+    assert not w.mic_test.isEnabled() and w.file_test.isEnabled()
+    assert "입력 마이크" in w.tests_hint.text()
+
+    w.profiles.path(pid, take.key).unlink()
+    assert "등록 음성 파일" in w.reference_blocker()
+    monkeypatch.setattr(w, "probe_devices", Mock(side_effect=OSError("unavailable")))
+    w.refresh_devices()
+    wait(app, lambda: not w.devices_checking)
+    assert not w.toggle.isEnabled() and not w.mic_test.isEnabled() and w.file_test.isEnabled()
+    assert "새로고침" in w.tests_hint.text() and w.refresh_btn.isEnabled()
+
+
+def test_file_test_needs_model_and_files_but_not_live_setup(desk, app, monkeypatch, tmp_path):
+    w, _, rows = desk
+    rows.clear()
+    w.refresh_devices()
+    wait(app, lambda: not w.devices_checking)
+    assert w.file_test.isEnabled() and not w.mic_test.isEnabled() and not w.toggle.isEnabled()
+    mock = Mock(return_value=(audible(), audible() / 2))
+    monkeypatch.setattr(api, "file_separate", mock)
+
+    d = ui.TestDialog(w, "file")
+    assert not d.go.isEnabled() and "혼합 음성과 레퍼런스" in d.run_hint.text()
+    d.start()
+    assert not mock.called
+
+    d.mixture_path = tmp_path / "mixture.wav"
+    d.ref_path = tmp_path / "reference.wav"
+    d.mixture_path.touch()
+    d.update_controls()
+    assert not d.go.isEnabled() and "레퍼런스 파일" in d.run_hint.text()
+    d.ref_path.touch()
+    d.update_controls()
+    assert d.go.isEnabled() and d.run_hint.isHidden()
+    d.go.click()
+    wait(app, lambda: d.raw is not None)
+    assert mock.call_args.args[:2] == (d.mixture_path, [d.ref_path])
+    assert d.save.isEnabled() and not d.play_btn.isEnabled()
+    assert "헤드폰" in d.play_hint.text()
+    d.ref_path.unlink()
+    d.update_controls()
+    assert not d.go.isEnabled() and d.save.isEnabled()
+    d.reject()
+
+
+def test_audio_test_playback_requires_physical_output(desk):
+    w, _, _ = desk
+    d = ui.TestDialog(w, "file")
+    d.result(("work", d.epochs), (audible(), audible(), 16000), None)
+    assert d.save.isEnabled() and not d.play_btn.isEnabled()
+    d.out.setCurrentIndex(1)
+    assert d.play_btn.isEnabled() and d.play_hint.isHidden()
+    d.out.setCurrentIndex(0)
+    assert not d.play_btn.isEnabled() and "스피커" in d.play_hint.text()
+    d.reject()
+
+
+def test_running_session_keeps_stop_and_live_mic_available(desk, app):
+    w, engine, _ = desk
+    register(desk)
+    w.toggle.click()
+    wait(app, lambda: not w.busy_mode)
+    assert w.toggle.isEnabled() and w.mic_test.isEnabled() and not w.file_test.isEnabled()
+    assert "분리를 끈 뒤" in w.tests_hint.text()
+
+    engine.state = "recovering"
+    w.status_update()
+    assert w.toggle.isEnabled() and not w.mic_test.isEnabled()
+    assert "안정될 때" in w.tests_hint.text()
+    w.toggle.click()
+    wait(app, lambda: not w.busy_mode)
+    assert w.mic_test.isEnabled() and w.file_test.isEnabled()
+
+
+def test_unavailable_explicit_gpu_disables_inference_until_cpu_selected(desk, app):
+    w, _, _ = desk
+    register(desk)
+    wait(app, lambda: w.gpu_checked)
+    w.preset.setCurrentIndex(w.preset.findData("custom"))
+    w.settings.advanced["custom"]["device"] = "gpu"
+    w.guard_controls()
+    assert not any(b.isEnabled() for b in (w.toggle, w.mic_test, w.file_test))
+    assert "Auto 또는 CPU" in w.live_hint.text() and "DirectML" in w.tests_hint.text()
+    w.settings.advanced["custom"]["device"] = "cpu"
+    w.guard_controls()
+    assert all(b.isEnabled() for b in (w.toggle, w.mic_test, w.file_test))
+
+
+def test_file_selectors_show_guidance_when_no_profiles_exist(desk):
+    w, _, _ = desk
+    d = ui.TestDialog(w, "file")
+    assert d.ref_source.currentText() == "음성 파일 직접 선택"
+    assert not d.ref_source.isEnabled()
+    assert "등록된 음성 프로필이 없어요" in d.ref_source.toolTip()
+    assert d.ref_display.placeholderText() == "남길 사람의 단독 음성 파일 선택"
+    assert "최대 5분" in d.mix_display.placeholderText()
+    assert "WAV 저장에는 필요 없어요" in d.out.toolTip()
+    d.reject()
+
+
+def test_file_test_selects_any_registered_profile_without_changing_main(desk, app, monkeypatch, tmp_path):
+    w, _, _ = desk
+    main, _ = register(desk)
+    other = w.profiles.create("비교용")
+    other_voice = w.profiles.replace_voice(other, "다른 목소리", audible())
+    other_path = w.profiles.path(other, other_voice.key)
+    empty = w.profiles.create("아직 미등록")
+    missing = w.profiles.create("파일 없음")
+    missing_voice = w.profiles.replace_voice(missing, "삭제될 음성", audible())
+    w.profiles.path(missing, missing_voice.key).unlink()
+    w.refresh_profiles(main)
+
+    d = ui.TestDialog(w, "file")
+    assert d.ref_source.currentData() == main
+    assert d.file_reference() == w.references()[0]
+    assert not d.ref_form.isRowVisible(d.ref_row)
+    assert d.ref_source.findData(empty) == d.ref_source.findData(missing) == -1
+    d.mixture_path = tmp_path / "mixture.wav"
+    d.mixture_path.touch()
+    d.ref_source.setCurrentIndex(d.ref_source.findData(other))
+    assert d.file_reference() == other_path
+    assert d.go.isEnabled()
+    fake = Mock(return_value=(audible(), audible() / 2))
+    monkeypatch.setattr(api, "file_separate", fake)
+    d.go.click()
+    wait(app, lambda: d.raw is not None)
+    assert fake.call_args.args[1] == [other_path]
+    assert w.profile.currentData() == w.settings.profile == main
+
+    d.ref_source.setCurrentIndex(d.ref_source.findData(""))
+    assert d.ref_form.isRowVisible(d.ref_row)
+    assert d.raw is None and not d.save.isEnabled() and not d.go.isEnabled()
+    external = tmp_path / "reference.wav"
+    external.touch()
+    monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(external), ""))
+    d.ref_choose.click()
+    assert d.ref_display.text() == external.name
+    assert d.go.isEnabled()
+    assert d.file_reference() == external
+    d.ref_source.setCurrentIndex(d.ref_source.findData(other))
+    other_path.unlink()
+    d.update_controls()
+    assert not d.go.isEnabled() and "선택한 프로필" in d.run_hint.text()
+    d.ref_source.setCurrentIndex(d.ref_source.findData(""))
+    assert d.file_reference() == external and d.go.isEnabled()
+    d.reject()

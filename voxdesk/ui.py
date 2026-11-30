@@ -5,6 +5,7 @@ import argparse
 import ctypes
 from dataclasses import asdict, replace
 from pathlib import Path
+from random import randrange
 import re
 import sys
 import threading
@@ -24,7 +25,7 @@ import soxr
 from . import engine as api
 from . import vbcable, visual
 from .model_store import Cancelled, ModelStore
-from .profiles import ProfileStore, load_audio, mono16, write_wav
+from .profiles import TARGET_SECONDS, ProfileStore, load_audio, mono16, validate_voice, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
 
 PRESET_NAMES = {"low": "저지연", "balanced": "균형", "strong": "강력한 분리", "custom": "사용자 설정"}
@@ -33,6 +34,14 @@ VIRTUAL = re.compile(r"cable|vb.audio|voicemeeter|virtual|loopback|blackhole|vac
 _48K = 48_000
 SOUND_FILES = "오디오 (*.wav *.flac *.mp3 *.ogg *.aiff *.aif);;모든 파일 (*)"
 HOTKEY_ID = 0x32B1
+VOICE_LINES = (
+    "나 준비됐어. 잠깐만 설정 좀 보고 올게. 다 준비되면 같이 시작하자.",
+    "지금 소리 잘 들려? 내 목소리 너무 크면 말해 줘. 잠깐 볼륨 좀 맞출게.",
+    "잠깐만 기다려 줘. 아직 화면이 안 넘어갔어. 나 들어가면 바로 알려 줄게.",
+    "이번 건 내가 해 볼게. 안 되면 다시 해 보자. 끝나고 한 판 더 할래?",
+    "나 여기 있어. 뭐부터 하면 되는지 알려 줘. 천천히 해도 괜찮아.",
+    "방금 뭐라고 했어? 소리가 잠깐 끊겼어. 다시 한 번만 말해 줄래?",
+)
 HELP = (
     "VoxDesk 입력은 실제 마이크, 출력은 CABLE Input을 선택하세요. "
     "Discord·게임의 입력은 CABLE Output, 출력은 평소 쓰는 헤드폰을 선택하세요. "
@@ -70,6 +79,20 @@ def muted(text: str) -> QLabel:
     out = QLabel(text)
     out.setWordWrap(True)
     return visual.role(out, "secondary")
+
+
+def show_hint(label, message):
+    if label.text() != message:
+        label.setText(message)
+    if label.isHidden() == bool(message):
+        label.setVisible(bool(message))
+
+
+def file_available(path):
+    try:
+        return path is not None and path.is_file()
+    except OSError:
+        return False
 
 
 def say_error(parent, exc):
@@ -512,8 +535,6 @@ class ProfilesPage(QWidget):
         self.recording = False
         self.profile = visual.Select()
         self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.take = visual.Select()
-        self.take.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.info = muted("")
         self.worker = Worker(self.result, self)
         self.cancel = threading.Event()
@@ -522,100 +543,244 @@ class ProfilesPage(QWidget):
         self.preview = Playback()
         self.preview_out = visual.Select()
         add_combo(self.preview_out, window.preview_options())
-        self.profile.currentIndexChanged.connect(self.refresh_takes)
-        self.take.currentIndexChanged.connect(self.update_info)
-        self.new = QPushButton("새로 만들기")
+        self.profile.currentIndexChanged.connect(self.profile_changed)
+        self.preview_out.currentIndexChanged.connect(self.sample_changed)
+        self.new = QPushButton("새 프로필")
         self.rename = QPushButton("이름 변경")
         self.remove = QPushButton("프로필 삭제")
+        self.use_profile = visual.role(QPushButton("이 프로필 사용"), "primary")
         self.new.clicked.connect(self.make_profile)
         self.rename.clicked.connect(self.rename_profile)
         self.remove.clicked.connect(self.remove_profile)
-        self.import_ = QPushButton("오디오 불러오기")
-        self.record = QPushButton("8초 녹음")
-        self.remove_take = QPushButton("샘플 삭제")
-        self.select_take = QPushButton("이 샘플 고정")
+        self.use_profile.clicked.connect(self.activate_profile)
+        self.import_ = QPushButton("파일 불러오기")
+        self.record = visual.role(QPushButton(f"{TARGET_SECONDS}초 녹음"), "primary")
+        self.stop_record = QPushButton("녹음 취소")
+        self.next_line = QPushButton("다른 대사")
+        self.next_line.clicked.connect(self.recommend_line)
+        self.line_index = randrange(len(VOICE_LINES))
+        self.line = visual.role(muted(VOICE_LINES[self.line_index]), "prompter")
+        self.line.setTextFormat(Qt.TextFormat.PlainText)
+        self.mic_hint = muted("")
+        self.progress = QProgressBar()
+        self.progress.setAccessibleName("음성 샘플 녹음 진행")
+        self.progress.setRange(0, TARGET_SECONDS * 10)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        self.timer = QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self.record_tick)
+        self.record_phase = ""
+        self.device = None
+        self.deadline = 0.0
+        self.edit_voice = QPushButton("음성 교체")
+        self.edit_voice.clicked.connect(self.toggle_replacement)
+        self.replacing = False
+        self.pending_voice = None
+        self.cancel_replace = QPushButton("교체 취소")
+        self.cancel_replace.clicked.connect(self.cancel_replacement)
+        self.apply_voice = visual.role(QPushButton("새 음성으로 교체"), "primary")
+        self.apply_voice.clicked.connect(self.apply_replacement)
         self.play = QPushButton("미리 듣기")
         self.cancel_play = QPushButton("재생 정지")
         self.import_.clicked.connect(self.import_take)
         self.record.clicked.connect(self.record_take)
-        self.remove_take.clicked.connect(self.remove_selected_take)
-        self.select_take.clicked.connect(self.set_reference)
+        self.stop_record.clicked.connect(self.cancel_capture)
         self.play.clicked.connect(self.play_take)
         self.cancel_play.clicked.connect(self.preview.stop)
-        profile_buttons = QHBoxLayout()
-        for b in (self.new, self.rename, self.remove):
-            profile_buttons.addWidget(b)
-        take_buttons = QHBoxLayout()
-        for b in (self.record, self.import_, self.remove_take):
-            take_buttons.addWidget(b)
-        play_buttons = QHBoxLayout()
-        for b in (self.play, self.cancel_play, self.select_take):
-            play_buttons.addWidget(b)
-        form = QFormLayout()
-        form.addRow("프로필", self.profile)
-        form.addRow(profile_buttons)
-        form.addRow("음성 샘플", self.take)
-        form.addRow(take_buttons)
-        form.addRow("재생 장치", self.preview_out)
-        form.addRow(play_buttons)
+
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
-        card, fields = visual.card()
-        fields.addWidget(visual.label("등록 음성 관리", "section"))
-        fields.addWidget(muted("평소 게임 톤으로 혼자 6~10초 말해 주세요. 최소 3초가 필요해요. 샘플은 이 PC에만 저장됩니다."))
-        fields.addLayout(form)
-        fields.addWidget(self.info)
-        fields.addWidget(self.status)
-        v.addWidget(card)
+        identity, iv = visual.card()
+        step_one = QHBoxLayout()
+        step_one.addWidget(visual.label("01  프로필", "section"))
+        step_one.addStretch()
+        self.profile_state = visual.label("", "badge")
+        step_one.addWidget(self.profile_state)
+        iv.addLayout(step_one)
+        iv.addLayout(self.button_row(self.profile, self.new, expand_first=True))
+        iv.addLayout(self.button_row(self.rename, self.remove))
+        v.addWidget(identity)
+
+        record, rv = visual.card()
+        self.record_card = record
+        step_two = QHBoxLayout()
+        self.record_title = visual.label("02  목소리 등록", "section")
+        step_two.addWidget(self.record_title)
+        step_two.addStretch()
+        step_two.addWidget(self.next_line)
+        rv.addLayout(step_two)
+        rv.addWidget(self.line)
+        rv.addWidget(muted("추천 대사는 예시예요. 조용한 곳에서 평소 게임 톤으로 혼자 읽거나 말하세요."))
+        rv.addWidget(self.mic_hint)
+        self.replacement_hint = muted("새 음성을 들어본 뒤 교체 여부를 결정할 수 있어요.")
+        rv.addWidget(self.replacement_hint)
+        rv.addLayout(self.button_row(self.record, self.stop_record, self.import_, self.cancel_replace))
+        rv.addWidget(self.progress)
+        rv.addWidget(self.status)
+        v.addWidget(record)
+
+        review, fv = visual.card()
+        self.review_card = review
+        fv.addWidget(visual.label("등록된 음성", "section"))
+        self.review_state = muted("")
+        self.review_state.setTextFormat(Qt.TextFormat.PlainText)
+        fv.addWidget(self.review_state)
+        self.new_voice_state = muted("")
+        self.new_voice_state.setTextFormat(Qt.TextFormat.PlainText)
+        fv.addWidget(self.new_voice_state)
+        form = QFormLayout()
+        form.addRow("재생 장치", self.preview_out)
+        fv.addLayout(form)
+        fv.addLayout(self.button_row(self.play, self.cancel_play, self.edit_voice))
+        fv.addWidget(self.info)
+        end = QHBoxLayout()
+        end.addStretch()
+        end.addWidget(self.use_profile)
+        end.addWidget(self.apply_voice)
+        fv.addLayout(end)
+        v.addWidget(review)
         v.addStretch()
         self.refresh(window.settings.profile)
 
+    @staticmethod
+    def button_row(*widgets, expand_first=False):
+        row = QHBoxLayout()
+        for i, widget in enumerate(widgets):
+            row.addWidget(widget, 1 if expand_first and i == 0 else 0)
+        if not expand_first:
+            row.addStretch()
+        return row
+
+    def recommend_line(self):
+        self.line_index = (self.line_index + 1) % len(VOICE_LINES)
+        self.line.setText(VOICE_LINES[self.line_index])
+
     def toggle_busy(self, on):
         self.recording = on
-        for w in (self.profile, self.take, self.new, self.rename, self.remove, self.import_, self.record,
-                  self.remove_take, self.select_take, self.play, self.preview_out):
-            w.setEnabled(not on)
-        if not on:
-            self.update_info()
-            if self.window.pending_refresh:
-                self.window.notify_change()
+        self.update_info()
+        if not on and self.window.pending_refresh:
+            self.window.notify_change()
         self.window.sync_settings()
 
     def refresh(self, key=None):
         if key is None:
             key = self.profile.currentData()
-        add_combo(self.profile, [(p.name, p.key) for p in self.store.items], key)
-        self.refresh_takes()
-
-    def refresh_takes(self, *_):
-        p = self.store.get(self.profile.currentData())
-        values = [("자동 · 여러 샘플에서 적합한 구간 선택", "")]
-        if p:
-            for t in p.takes:
-                values.append((f"{t.label} · {t.seconds:.1f}초", t.key))
-        add_combo(self.take, values, p.selected if p else "")
+        add_combo(self.profile, [(p.name, p.key) for p in self.store.items] or [("프로필 없음", "")], key)
+        self.replacing = False
         self.update_info()
+
+    def profile_changed(self, *_):
+        self.preview.stop()
+        self.status.clear()
+        self.replacing = False
+        self.update_info()
+
+    def sample_changed(self, *_):
+        self.preview.stop()
+        self.update_info()
+
+    def show_voice_card(self, card):
+        hub = self.window.settings_dialog
+        if hub is not None:
+            QTimer.singleShot(0, self, lambda: hub.pages["profiles"].ensureWidgetVisible(card))
+
+    def toggle_replacement(self):
+        if self.replacing:
+            self.cancel_replacement()
+        elif not self.recording:
+            self.preview.stop()
+            self.replacing = True
+            self.status.clear()
+            self.update_info()
+            self.show_voice_card(self.record_card)
+
+    def cancel_replacement(self):
+        if not self.replacing:
+            return
+        self.replacing = False
+        self.pending_voice = None
+        self.preview.stop()
+        if self.recording:
+            self.cancel_capture()
+        else:
+            self.update_info()
+            self.show_voice_card(self.review_card)
+
+    def apply_replacement(self):
+        if self.recording or self.pending_voice is None:
+            return
+        profile, label, data, _, _ = self.pending_voice
+        if profile != self.profile.currentData():
+            return
+        self.preview.stop()
+        try:
+            self.store.replace_voice(profile, label, data)
+        except (OSError, ValueError) as exc:
+            say_error(self, exc)
+            return
+        self.pending_voice = None
+        self.changed = True
+        self.refresh(profile)
+        self.show_voice_card(self.review_card)
 
     def update_info(self, *_):
         p = self.store.get(self.profile.currentData())
-        cur = self.take.currentData()
-        for b in (self.rename, self.remove, self.import_):
-            b.setEnabled(not self.recording and p is not None)
-        self.record.setEnabled(not self.recording and p is not None and self.window.selected_input() is not None)
-        for b in (self.remove_take, self.play):
-            b.setEnabled(not self.recording and bool(p and cur))
-        self.select_take.setEnabled(not self.recording and bool(p and p.takes and p.selected != cur))
-        self.select_take.setText("이 샘플 고정" if cur else "자동 선택 사용")
-        t = next((i for i in (p.takes if p else ()) if i.key == cur), None)
+        t = p.takes[0] if p and p.takes else None
+        pending = self.pending_voice
+        can_enroll = t is None or (self.replacing and pending is None)
+        idle = not self.recording
+        active = bool(p and p.key == self.window.settings.profile)
+        dev = self.window.selected_input()
+        self.profile_state.setText("메인에서 사용 중" if active else "편집 중" if p else "프로필 없음")
+        self.mic_hint.setText("먼저 위에서 새 프로필을 만드세요." if p is None else
+                              f"녹음 마이크: {dev.name}" if dev else
+                              "녹음하려면 메인에서 마이크를 선택하세요. 파일은 바로 불러올 수 있어요.")
+        can_choose_profile = idle and not self.replacing
+        self.profile.setEnabled(can_choose_profile and p is not None)
+        self.new.setEnabled(can_choose_profile)
+        self.next_line.setEnabled(idle)
+        for b in (self.rename, self.remove):
+            b.setEnabled(can_choose_profile and p is not None)
+        self.record_title.setText("02  목소리 교체" if t else "02  목소리 등록")
+        self.record_card.setVisible(can_enroll)
+        self.replacement_hint.setVisible(t is not None and self.replacing)
+        self.cancel_replace.setVisible(self.replacing and pending is None)
+        self.stop_record.setVisible(not self.replacing and self.record_phase in {"preparing", "capturing"})
+        self.import_.setEnabled(idle and p is not None and can_enroll)
+        self.use_profile.setText("사용 중인 프로필" if active else "이 프로필 사용")
+        self.use_profile.setVisible(not self.replacing)
+        self.use_profile.setEnabled(idle and bool(p and p.takes) and not active)
+        self.record.setEnabled(idle and p is not None and dev is not None and can_enroll)
+        self.stop_record.setEnabled(not self.cancel.is_set())
+        self.preview_out.setEnabled(idle and self.preview_out.count() > 1)
+        self.play.setEnabled(idle and t is not None and bool(self.preview_out.currentData()))
+        self.cancel_play.setEnabled(idle and t is not None)
+        self.edit_voice.setVisible(not self.replacing or pending is not None)
+        self.edit_voice.setEnabled(idle and t is not None)
+        self.edit_voice.setText("교체 취소" if pending else "음성 교체")
+        self.apply_voice.setVisible(pending is not None)
+        self.new_voice_state.setVisible(pending is not None)
+        self.play.setText("새 음성 듣기" if pending else "미리 듣기")
+        self.review_card.setVisible(t is not None)
         if t:
-            warn = " · 소리가 찌그러졌을 수 있어요" if t.clip_fraction > .005 else ""
-            self.info.setText(f"유효 소리 {t.voiced_fraction:.0%} · 클리핑 {t.clip_fraction:.1%}{warn}"
-                              + (" · 현재 고정됨" if p.selected == cur else ""))
-        elif p and p.takes:
-            self.info.setText("자동 모드는 동일한 사람의 여러 샘플을 참고해 3초 등록 입력을 준비합니다."
-                              if not p.selected else "자동 모드로 바꾸려면 아래 버튼을 누르세요.")
+            self.review_state.setText(f"{'현재 음성: ' if pending else ''}{t.label} · {t.seconds:.1f}초")
+            voiced, clip = t.voiced_fraction, t.clip_fraction
+            if pending:
+                _, label, data, voiced, clip = pending
+                self.new_voice_state.setText(f"새 음성 (적용 전): {label} · {len(data) / api.MODEL_RATE:.1f}초")
+            note = " · 입력이 너무 커서 소리가 찌그러졌을 수 있어요." if clip > .005 else ""
+            self.info.setText(f"소리 감지 {voiced:.0%} · 클리핑 {clip:.1%}{note}")
         else:
-            self.info.setText("먼저 프로필을 만들고 샘플을 등록하세요." if p is None else "등록된 샘플이 없어요.")
+            self.info.clear()
+
+    def activate_profile(self):
+        p = self.store.get(self.profile.currentData())
+        if not self.recording and p and p.takes:
+            self.preview.stop()
+            self.window.refresh_profiles(p.key)
+            self.status.setText("메인에서 이 프로필을 사용해요.")
+            self.update_info()
 
     def make_profile(self):
         name, ok = QInputDialog.getText(self, "새 음성 프로필", "이름")
@@ -653,53 +818,76 @@ class ProfilesPage(QWidget):
             except Exception as exc:
                 say_error(self, exc)
 
-    def remove_selected_take(self):
-        key = self.profile.currentData()
-        take = self.take.currentData()
-        if key and take and QMessageBox.question(self, "샘플 삭제", "이 음성 파일을 삭제할까요?",
-                                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            try:
-                self.preview.stop()
-                self.store.remove_take(key, take)
-                self.changed = True
-                self.refresh_takes()
-            except Exception as exc:
-                say_error(self, exc)
-
-    def set_reference(self):
-        try:
-            self.store.select(self.profile.currentData(), self.take.currentData() or "")
-            self.changed = True
-            self.refresh_takes()
-        except Exception as exc:
-            say_error(self, exc)
-
     def import_take(self):
+        if not self.import_.isEnabled():
+            return
         audio, _ = QFileDialog.getOpenFileName(self, "등록 음성 선택", filter=SOUND_FILES)
         if not audio:
             return
         path = Path(audio)
         self.preview.stop()
+        self.cancel.clear()
+        self.record_phase = "import"
         self.toggle_busy(True)
         self.status.setText("파일을 읽는 중…")
         self.worker.run(("import", self.profile.currentData(), path.stem), lambda: load_audio(path))
 
     def record_take(self):
+        if not self.record.isEnabled():
+            return
         dev = self.window.selected_input()
         if not dev:
             say_error(self, "메인 화면에서 실제 입력 마이크를 선택하세요.")
             return
         self.preview.stop()
         self.cancel.clear()
+        self.device = dev
+        self.record_phase = "preparing"
+        self.deadline = time.monotonic() + 2
+        self.progress.setValue(0)
+        self.progress.show()
         self.toggle_busy(True)
-        self.status.setText("녹음 중 (8초) · 혼자 말해 주세요.")
-        self.worker.run(("record", self.profile.currentData(), "마이크 녹음"),
-                        lambda: record_input(dev, 8, self.cancel))
+        self.status.setText("녹음 시작까지 2초 · 대사를 확인하세요.")
+        self.timer.start()
+
+    def record_tick(self):
+        remaining = self.deadline - time.monotonic()
+        seconds = max(0, int(np.ceil(remaining)))
+        if self.record_phase == "preparing":
+            if seconds:
+                self.status.setText(f"녹음 시작까지 {seconds}초 · 대사를 확인하세요.")
+                return
+            self.record_phase = "capturing"
+            self.deadline = time.monotonic() + TARGET_SECONDS
+            self.status.setText(f"녹음 중 · {TARGET_SECONDS}초 남음")
+            dev, cancelled = self.device, self.cancel
+            self.worker.run(("record", self.profile.currentData(), "마이크 녹음"),
+                            lambda: record_input(dev, TARGET_SECONDS, cancelled))
+        elif self.record_phase == "capturing":
+            self.progress.setValue(round((TARGET_SECONDS - max(0, remaining)) * 10))
+            self.status.setText(f"녹음 중 · {seconds}초 남음" if seconds else "녹음을 저장하는 중…")
+
+    def cancel_capture(self):
+        self.cancel.set()
+        self.timer.stop()
+        if self.record_phase == "preparing":
+            self.end_capture()
+            self.status.setText("녹음을 취소했어요.")
+        elif self.record_phase in {"capturing", "import"}:
+            self.progress.hide()
+            self.status.setText("취소하는 중…")
+            self.update_info()
+
+    def end_capture(self):
+        self.timer.stop()
+        self.progress.hide()
+        self.record_phase = ""
+        self.device = None
+        self.toggle_busy(False)
 
     def play_take(self):
         try:
-            x = self.store.audio(self.profile.currentData(), self.take.currentData())
+            x = self.pending_voice[2] if self.pending_voice else self.store.reference(self.profile.currentData())
             job = self.preview.prepare(x, 16000, self.window.device_map.get(self.preview_out.currentData()),
                                        self.window.output_index())
             self.worker.run(("play", "", ""), job)
@@ -712,16 +900,24 @@ class ProfilesPage(QWidget):
             if error:
                 say_error(self, error)
             return
-        self.toggle_busy(False)
+        self.end_capture()
+        if self.cancel.is_set():
+            self.status.setText("취소했어요.")
+            return
         if error:
             self.status.setText(str(error))
             return
         try:
-            take = self.store.add(profile, label, data)
-            self.changed = True
-            self.refresh(profile)
-            self.take.setCurrentIndex(self.take.findData(take.key))
-            self.status.setText(f"{take.seconds:.1f}초 샘플을 저장했어요.")
+            if self.replacing:
+                x, voiced, clip, _ = validate_voice(data)
+                self.pending_voice = (profile, label, x, voiced, clip)
+                self.update_info()
+            else:
+                self.store.replace_voice(profile, label, data)
+                self.changed = True
+                self.status.clear()
+                self.refresh(profile)
+            self.show_voice_card(self.review_card)
         except Exception as exc:
             self.status.setText(str(exc))
 
@@ -747,6 +943,7 @@ class TestDialog(QDialog):
         self.sr = 16000
         self.busy = False
         self._live_test = False
+        self.live_mode = mode == "mic" and window.engine.status().get("state") == "running"
         self.epochs = 0
         self.mixture_path = None
         self.ref_path = None
@@ -761,32 +958,46 @@ class TestDialog(QDialog):
         v.addWidget(visual.label("V O X D E S K   /   AUDIO TEST", "eyebrow"))
         v.addWidget(title("마이크 테스트" if mode == "mic" else "파일 테스트"))
         if self.mode == "file":
-            info = "레퍼런스를 직접 고르거나 메인 화면의 등록 프로필을 사용하세요. 혼합 파일은 최대 5분까지 처리할 수 있어요."
+            info = "등록 프로필이나 단독 음성 파일을 기준으로, 섞인 녹음에서 그 사람만 분리해요."
             form = QFormLayout()
-            self.ref_display = QLineEdit()
-            self.ref_display.setReadOnly(True)
-            self.ref_display.setPlaceholderText("메인 화면에서 선택한 음성 사용")
-            self.mix_display = QLineEdit()
-            self.mix_display.setReadOnly(True)
-            for label, field, func in (("레퍼런스", self.ref_display, self.choose_ref),
-                                       ("혼합 음성", self.mix_display, self.choose_mix)):
+            self.ref_source = visual.Select()
+            self.ref_source.setAccessibleName("레퍼런스")
+            self.ref_source.setToolTip("이 테스트에만 적용돼요. 메인 음성 분리 프로필은 바뀌지 않아요.")
+            self.ref_source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.ref_source.setMinimumContentsLength(20)
+            profiles = [(p.name, p.key) for p in window.profiles.items
+                        if file_available(window.reference_path(p.key))]
+            add_combo(self.ref_source, [("음성 파일 직접 선택", "")] + profiles,
+                      window.profile.currentData())
+            self.ref_source.setEnabled(bool(profiles))
+            if not profiles:
+                self.ref_source.setToolTip("등록된 음성 프로필이 없어요. 단독 음성 파일을 직접 선택하세요.")
+            form.addRow("레퍼런스", self.ref_source)
+
+            for label, hint, func in (
+                ("단독 음성", "남길 사람의 단독 음성 파일 선택", self.choose_ref),
+                ("혼합 음성", "분리할 녹음 파일 선택 (최대 5분)", self.choose_mix),
+            ):
+                field = QLineEdit()
+                field.setReadOnly(True)
+                field.setPlaceholderText(hint)
+                field.setAccessibleName(label)
                 row = QHBoxLayout()
                 row.addWidget(field, 1)
                 choose = QPushButton("선택")
+                choose.setAccessibleName(f"{label} 파일 선택")
                 choose.clicked.connect(func)
                 row.addWidget(choose)
-                if label == "레퍼런스":
-                    self.ref_choose = choose
-                else:
-                    self.mix_choose = choose
                 form.addRow(label, row)
-            clear_ref = QPushButton("등록 프로필 사용")
-            clear_ref.clicked.connect(self.clear_ref)
-            form.addRow(clear_ref)
-            self.clear_btn = clear_ref
+                if label == "단독 음성":
+                    self.ref_display, self.ref_choose = field, choose
+                    self.ref_form, self.ref_row = form, row
+                else:
+                    self.mix_display, self.mix_choose = field, choose
+            self.ref_source.currentIndexChanged.connect(self.reset_result)
             v.addWidget(muted(info))
             v.addLayout(form)
-        elif window.engine.status().get("state") == "running":
+        elif self.live_mode:
             v.addWidget(muted("10초간 실제 실시간 원본과 분리 출력을 비교해요. 테스트 중에도 CABLE 출력은 계속됩니다."
                               " 처음 지연 구간에는 분리 파일이 조용할 수 있어요."))
         else:
@@ -797,8 +1008,12 @@ class TestDialog(QDialog):
         visual.role(self.status, "secondary")
         self.go = visual.role(QPushButton("10초 녹음" if mode == "mic" else "분리 실행"), "primary")
         self.go.clicked.connect(self.start)
+        self.run_hint = muted("")
         self.out = visual.Select()
         add_combo(self.out, window.preview_options())
+        self.out.currentIndexChanged.connect(self.update_controls)
+        self.out.setToolTip("원본과 분리 음성을 들을 실제 헤드폰이나 스피커예요. WAV 저장에는 필요 없어요.")
+        self.play_hint = muted("")
         compare, self.compare_body = visual.card()
         heading = visual.label("원본 / 분리 비교", "section")
         self.compare_body.addWidget(heading)
@@ -833,16 +1048,21 @@ class TestDialog(QDialog):
         self.close_btn = QPushButton("닫기")
         self.close_btn.clicked.connect(self.reject)
         v.addWidget(self.go)
+        v.addWidget(self.run_hint)
         v.addWidget(self.status)
         v.addWidget(compare)
         output = QFormLayout()
         output.addRow("재생 장치", self.out)
         v.addLayout(output)
+        v.addWidget(self.play_hint)
         end = QHBoxLayout()
         end.addWidget(self.save)
         end.addWidget(self.close_btn)
         v.addLayout(end)
         self.update_controls()
+        self.readiness_timer = QTimer(self)
+        self.readiness_timer.timeout.connect(self.update_controls)
+        self.readiness_timer.start(500)
 
     def reset_result(self):
         self.epochs += 1
@@ -853,10 +1073,9 @@ class TestDialog(QDialog):
         self.status.setText('준비')
         self.update_controls()
 
-    def clear_ref(self):
-        self.ref_path = None
-        self.ref_display.clear()
-        self.reset_result()
+    def file_reference(self):
+        key = self.ref_source.currentData()
+        return self.window.reference_path(key) if key else self.ref_path
 
     def choose_ref(self):
         name, _ = QFileDialog.getOpenFileName(self, "레퍼런스 선택", filter=SOUND_FILES)
@@ -872,22 +1091,62 @@ class TestDialog(QDialog):
             self.mix_display.setText(self.mixture_path.name)
             self.reset_result()
 
-    def update_controls(self):
-        self.go.setEnabled(not self.busy and (self.mode != "file" or self.mixture_path is not None))
-        for w in (self.play_raw, self.play_clean, self.play_btn, self.save):
-            w.setEnabled(self.raw is not None and not self.busy)
+    def run_blocker(self):
+        if self.live_mode:
+            if self.window.engine.status().get("state") != "running":
+                return "실시간 분리가 중지됐어요. 테스트를 닫고 다시 열어 주세요."
+            return ""
+        reason = self.window.inference_blocker()
+        if reason:
+            return reason
+        if self.mode == "file":
+            if self.ref_source.currentData() and not file_available(self.file_reference()):
+                return "선택한 프로필의 음성이 없어요. 다른 프로필이나 단독 음성 파일을 선택하세요."
+            missing = []
+            if not file_available(self.mixture_path):
+                missing.append("혼합 음성")
+            if not file_available(self.file_reference()):
+                missing.append("레퍼런스")
+            if missing:
+                return f"{'과 '.join(missing)} 파일을 선택해 주세요."
+            return ""
+        return self.window.input_blocker() or self.window.reference_blocker()
+
+    def preview_device(self):
+        return self.window.preview_device(self.out.currentData())
+
+    def update_controls(self, *_):
+        reason = "" if self.busy else self.run_blocker()
+        self.go.setEnabled(not self.busy and not reason)
+        show_hint(self.run_hint, reason)
+        self.status.setVisible(not reason or self.status.text() != "준비")
+        result_ready = self.raw is not None and self.clean is not None and not self.busy
+        for w in (self.play_raw, self.play_clean, self.save):
+            w.setEnabled(result_ready)
+        device = self.preview_device()
+        self.play_btn.setEnabled(result_ready and device is not None and not self.play_timer.isActive())
+        show_hint(self.play_hint, "비교 음성을 들으려면 실제 헤드폰이나 스피커를 선택해 주세요."
+                  if result_ready and device is None else "")
         self.stop_play.setEnabled(self.play_timer.isActive())
         if self.mode == "file":
-            for w in (self.mix_choose, self.ref_choose, self.clear_btn):
-                w.setEnabled(not self.busy)
+            use_file = not self.ref_source.currentData()
+            if self.ref_form.isRowVisible(self.ref_row) != use_file:
+                self.ref_form.setRowVisible(self.ref_row, use_file)
+            self.ref_source.setEnabled(not self.busy and self.ref_source.count() > 1)
+            self.mix_choose.setEnabled(not self.busy)
+            self.ref_choose.setEnabled(not self.busy and use_file)
         self.close_btn.setText("취소하고 닫기" if self.busy else "닫기")
 
     def start(self):
+        if self.busy:
+            return
+        if self.run_blocker():
+            self.update_controls()
+            return
         try:
-            if not self.window.model_ready():
-                raise ValueError("모델을 찾을 수 없어요. 테스트를 닫고 모델을 다시 준비해 주세요.")
-            refs = [self.ref_path] if self.ref_path else self.window.references()
-            cfg = self.window.config()
+            if not self.live_mode:
+                refs = [self.file_reference()] if self.mode == "file" else self.window.references()
+                cfg = self.window.config()
             self.cancel = cancel_event = threading.Event()
             self.stop_comparison()
             self.busy = True
@@ -903,7 +1162,7 @@ class TestDialog(QDialog):
                 self.worker.run(("work", epoch),
                                 lambda: (*api.file_separate(mixture, refs, self.window.model_dir, cfg,
                                                             cancel=cancel_event.is_set, output_rate=api.RATE), api.RATE))
-            elif self.window.engine.status().get("state") == "running":
+            elif self.live_mode:
                 self.window.engine.begin_test(seconds=10)
                 self._live_test = True
                 self.status.setText("실시간 녹음 중 (10초)…")
@@ -987,25 +1246,31 @@ class TestDialog(QDialog):
         self.play_timer.stop()
         self.stop_play.setEnabled(False)
         self.play_btn.setText("재생")
+        self.play_btn.setEnabled(self.raw is not None and self.clean is not None
+                                 and not self.busy and self.preview_device() is not None)
 
     def finish_comparison(self, error):
         self.stop_comparison()
         self.update_time()
         if error:
             self.status.setText(str(error))
+        self.update_controls()
 
     def play(self):
-        if self.raw is None or self.clean is None:
+        device = self.preview_device()
+        if self.raw is None or self.clean is None or self.busy or device is None:
+            self.update_controls()
             return
         try:
             if self.play_timer.isActive():
                 return
-            job = self.preview.prepare(self.raw, self.sr, self.window.device_map.get(self.out.currentData()),
+            job = self.preview.prepare(self.raw, self.sr, device,
                                        self.window.output_index(), processed=self.clean)
             self.play_serial += 1
             self.play_timer.start()
             self.stop_play.setEnabled(True)
             self.play_btn.setText("재생 중")
+            self.update_controls()
             self.worker.run(("play", self.play_serial), job)
         except Exception as exc:
             self.status.setText(str(exc))
@@ -1025,6 +1290,7 @@ class TestDialog(QDialog):
                 self.status.setText(str(exc))
 
     def done(self, code):
+        self.readiness_timer.stop()
         self.epochs += 1
         self.cancel.set()
         self.stop_comparison()
@@ -1373,6 +1639,7 @@ class SettingsHub(QDialog):
         if page == "profiles":
             previous = self.profiles.preview_out.currentData()
             add_combo(self.profiles.preview_out, self.window.preview_options(), previous)
+            self.profiles.update_info()
         self.sync()
 
     def scroll_to_model(self):
@@ -1455,6 +1722,10 @@ class MainWindow(QMainWindow):
         self.profiles = ProfileStore(self.root / "profiles")
         self.engine = engine if engine is not None else api.LiveEngine(self.model_dir)
         self.gpu = False
+        self.gpu_checked = False
+        self.devices_checking = True
+        self.devices_failed = False
+        self.last_live_state = None
         self.device_map = {}
         self.worker = Worker(self.on_job, self)
         self.requested = False
@@ -1555,6 +1826,8 @@ class MainWindow(QMainWindow):
         self.toggle = visual.role(QPushButton("음성 분리 켜기"), "primary")
         self.toggle.setMinimumHeight(32)
         self.toggle.clicked.connect(self.toggle_run)
+        self.live_hint = muted("")
+        self.tests_hint = muted("")
         self.mic_test = QPushButton("마이크 테스트")
         self.mic_test.clicked.connect(self.test_mic)
         self.file_test = QPushButton("파일 테스트")
@@ -1591,6 +1864,7 @@ class MainWindow(QMainWindow):
         live_row.addWidget(self.timing, 1)
         live_row.addWidget(self.toggle)
         mon.addLayout(live_row)
+        mon.addWidget(self.live_hint)
         layout.addWidget(monitor)
         route, route_v = visual.card()
         device_header = QHBoxLayout()
@@ -1610,6 +1884,7 @@ class MainWindow(QMainWindow):
         visual.role(self.statusline, "secondary")
         layout.addWidget(self.statusline)
         layout.addLayout(actions)
+        layout.addWidget(self.tests_hint)
         layout.addStretch(1)
         self.setCentralWidget(panel)
         self.guard_controls()
@@ -1618,12 +1893,17 @@ class MainWindow(QMainWindow):
         self.shortcut = QShortcut(QKeySequence("Ctrl+Alt+F9"), self)
         self.shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self.shortcut.activated.connect(self.toggle_run)
-        self.shortcut.setEnabled(not self.hooks.hotkey)
+        self.refresh_action_readiness()
         if sys.platform == "win32" and not self.hooks.hotkey:
             self.hotkey_label.setText("Ctrl+Alt+F9 · 창 전용")
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.status_update)
         self.poll.start(100)
+        # Files can also disappear outside VoxDesk; keep the buttons honest without
+        # querying file metadata at the meter's 10 Hz refresh rate.
+        self.readiness_timer = QTimer(self)
+        self.readiness_timer.timeout.connect(self.refresh_action_readiness)
+        self.readiness_timer.start(1000)
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.timeout.connect(self.refresh_devices)
@@ -1655,6 +1935,7 @@ class MainWindow(QMainWindow):
             hint = (f"{precision.upper()} 모델 필요 · 약 {need:.1f} MB\n"
                     "Hugging Face에서 모델만 받아요. 음성이나 프로필은 보내지 않아요.")
             self.model_hint.setText(f"{self.model_error}\n{hint}" if self.model_error else hint)
+        self.fit_main_layout()
         self.sync_settings()
 
     def check_models(self, *, online=False):
@@ -1748,7 +2029,7 @@ class MainWindow(QMainWindow):
         if dialog.visited_processing:
             self.settings.setup_seen = True
         if dialog.profiles.changed:
-            self.refresh_profiles(dialog.profiles.profile.currentData() or "")
+            self.refresh_profiles()
         else:
             self.save()
         self.guard_controls()
@@ -1816,7 +2097,8 @@ class MainWindow(QMainWindow):
             return
         self.pending_refresh = False
         self.device_generation += 1
-        self.refresh_btn.setEnabled(False)
+        self.devices_checking = True
+        self.guard_controls()
         self.worker.run(("devices", self.device_generation), self.probe_devices)
 
     def notify_change(self):
@@ -1831,30 +2113,40 @@ class MainWindow(QMainWindow):
     def resumed(self):
         self.refresh_timer.start(1800)
 
+    def reference_path(self, profile_key=None):
+        p = self.profiles.get(self.profile.currentData() if profile_key is None else profile_key)
+        return self.profiles.path(p.key, p.takes[0].key) if p and p.takes else None
+
+    def reference_blocker(self):
+        path = self.reference_path()
+        if path is None:
+            return "음성 프로필을 선택하거나 관리에서 내 목소리를 등록하세요."
+        if not file_available(path):
+            return "등록 음성 파일을 찾을 수 없어요. 프로필 관리에서 음성을 다시 등록하세요."
+        return ""
+
     def references(self):
-        p = self.profiles.get(self.profile.currentData())
-        if not p or not p.takes:
-            raise ValueError("혼자 말한 등록 음성을 먼저 추가하세요.")
-        if p.selected:
-            return [self.profiles.path(p.key, p.selected)]
-        return [self.profiles.path(p.key, t.key) for t in sorted(p.takes, key=lambda t: -t.score)]
+        reason = self.reference_blocker()
+        if reason:
+            raise ValueError(reason)
+        return [self.reference_path()]
 
     def refresh_profiles(self, desired=None):
         key = desired if desired is not None else self.settings.profile
-        entries = [(p.name + (f" · {len(p.takes)}개" if p.takes else " · 미등록"), p.key)
+        entries = [(p.name + ("" if p.takes else " · 미등록"), p.key)
                    for p in self.profiles.items]
         add_combo(self.profile, [("프로필 선택", "")] + entries, key)
         self.selection_changed()
 
     def selected_input(self):
         d = self.device_map.get(self.input.currentData())
-        if d and d.inputs > 0 and not VIRTUAL.search(d.name):
+        if not self.devices_failed and d and d.inputs > 0 and not VIRTUAL.search(d.name):
             return d
         return None
 
     def selected_output(self):
         d = self.device_map.get(self.output.currentData())
-        if d and d.outputs > 0 and VIRTUAL.search(d.name):
+        if not self.devices_failed and d and d.outputs > 0 and VIRTUAL.search(d.name):
             return d
         return None
 
@@ -1862,9 +2154,16 @@ class MainWindow(QMainWindow):
         dev = self.selected_output()
         return dev.index if dev else None
 
+    def preview_device(self, key):
+        d = self.device_map.get(key)
+        if (not self.devices_checking and not self.devices_failed and d and d.outputs > 0
+                and not VIRTUAL.search(d.name) and d.index != self.output_index()):
+            return d
+        return None
+
     def preview_options(self):
         physical = [(d.name, k) for k, d in self.device_map.items()
-                    if d.outputs > 0 and not VIRTUAL.search(d.name) and d.index != self.output_index()]
+                    if self.preview_device(k) is not None]
         return [("실제 헤드폰/스피커 선택", "")] + physical
 
     def save(self):
@@ -1935,26 +2234,111 @@ class MainWindow(QMainWindow):
         profile = self.profiles.get(self.profile.currentData())
         if not profile or not profile.takes:
             self.profile_hint.setText("혼자 말한 음성을 등록하면 켤 수 있어요.")
-        elif profile.selected:
-            t = next((t for t in profile.takes if t.key == profile.selected), None)
-            self.profile_hint.setText(f"등록 화자 고정 · {t.label}" if t else "등록 화자 고정")
         else:
-            self.profile_hint.setText(f"등록 화자 고정 · 샘플 {len(profile.takes)}개 자동 평가")
+            self.profile_hint.setText(f"등록 음성 · {profile.takes[0].label}")
+
+    def inference_blocker(self):
+        if not self.model_ready():
+            if self.model_event is not None:
+                return ("모델 다운로드가 끝날 때까지 기다려 주세요." if self.model_online
+                        else "분리 모델을 확인하고 있어요.")
+            return "설정 → 음성 처리에서 분리 모델을 설치하세요."
+        if self.config().device == "gpu" and not self.gpu:
+            if not self.gpu_checked:
+                return "GPU 추론을 사용할 수 있는지 확인하고 있어요."
+            return "DirectML이 감지되지 않았어요. 추론 엔진에서 Auto 또는 CPU를 선택하세요."
+        return ""
+
+    def device_blocker(self):
+        if self.devices_checking:
+            return "오디오 장치를 확인하고 있어요."
+        if self.devices_failed:
+            return "오디오 장치를 확인하지 못했어요. 새로고침을 눌러 주세요."
+        return ""
+
+    def input_blocker(self):
+        return self.device_blocker() or ("" if self.selected_input() else
+                                       "마이크를 연결하고 입력 마이크에서 선택하세요.")
+
+    def output_blocker(self):
+        if self.cable_event is not None:
+            return "가상 마이크 설치가 끝날 때까지 기다려 주세요."
+        out = self.selected_output()
+        render, capture = vbcable.endpoints(self.device_map)
+        if out and (self.output.currentData() not in render or capture):
+            return ""
+        if self.cable_restart_required:
+            return "가상 마이크를 사용하려면 PC를 다시 시작하세요."
+        if out or self.cable_state == "registered":
+            return "가상 마이크가 연결되지 않았어요. 설정 → 음성 처리에서 상태를 확인하세요."
+        if any(d.outputs > 0 and VIRTUAL.search(d.name) for d in self.device_map.values()):
+            return "연결된 장치를 가상 출력에서 선택하세요."
+        return "설정 → 음성 처리에서 가상 마이크를 준비하세요."
+
+    def live_blocker(self):
+        return (self.inference_blocker() or self.input_blocker()
+                or self.reference_blocker() or self.output_blocker())
+
+    def mic_test_blocker(self, state):
+        if self.requested or state == "running":
+            return "" if state == "running" else "실시간 분리 상태가 안정될 때까지 기다려 주세요."
+        if self.busy_mode:
+            return "실시간 분리가 완전히 중지될 때까지 기다려 주세요."
+        return self.inference_blocker() or self.input_blocker() or self.reference_blocker()
+
+    def file_test_blocker(self):
+        if self.requested or self.busy_mode:
+            return "실시간 분리를 끈 뒤 파일 테스트를 실행하세요."
+        return self.inference_blocker()
+
+    def refresh_action_readiness(self, state=None):
+        state = self.engine.status().get("state") if state is None else state
+        self.last_live_state = state
+        locked = self.exiting or self.modal_active or self.settings_dialog is not None
+        live = "" if self.requested or self.busy_mode else self.live_blocker()
+        mic, file = self.mic_test_blocker(state), self.file_test_blocker()
+        can_toggle = not locked and self.busy_mode != "stopping" and (self.requested or not live)
+        self.toggle.setEnabled(can_toggle)
+        self.mic_test.setEnabled(not locked and not mic)
+        self.file_test.setEnabled(not locked and not file)
+        for button, reason in ((self.toggle, live), (self.mic_test, mic), (self.file_test, file)):
+            if button.toolTip() != reason:
+                button.setToolTip(reason)
+            button.setAccessibleDescription(reason)
+        show_hint(self.live_hint, live)
+        if mic and mic == file:
+            tests = f"테스트: {mic}"
+        else:
+            tests = "\n".join(f"{label}: {reason}" for label, reason in
+                              (("마이크", mic), ("파일", file)) if reason)
+        show_hint(self.tests_hint, tests)
+        if hasattr(self, "tray_toggle"):
+            self.tray_toggle.setEnabled(can_toggle)
+        if hasattr(self, "shortcut"):
+            self.shortcut.setEnabled(can_toggle and not self.hooks.hotkey)
+        if self.model_event is None and self.model_panel.isHidden() != self.model_ready():
+            self.refresh_model_panel()
+        self.fit_main_layout()
+
+    def fit_main_layout(self):
+        # Wrapped prerequisite text and the model card appear only when needed.
+        # Reserve space for them rather than squeezing the device controls.
+        minimum = max(607, self.centralWidget().minimumSizeHint().height())
+        previous = self.minimumHeight()
+        if minimum != previous:
+            shrink = minimum < previous and self.height() == previous and not self.isMaximized()
+            self.setMinimumHeight(minimum)
+            if shrink:
+                self.resize(self.width(), max(620, minimum))
 
     def guard_controls(self):
         busy = self.requested or bool(self.busy_mode)
         self.settings_btn.setEnabled(not busy)
-        for w in (self.input, self.output, self.profile, self.refresh_btn, self.profile_btn):
+        for w in (self.input, self.output, self.profile, self.profile_btn):
             w.setEnabled(not busy)
+        self.refresh_btn.setEnabled(not busy and not self.devices_checking and self.cable_event is None)
         self.preset.setEnabled(not busy and not self.model_online)
-        ready = self.model_ready()
-        self.file_test.setEnabled(not busy and ready)
-        self.file_test.setToolTip('실시간 분리를 끈 뒤 실행하세요.' if busy else
-                                 '' if ready else '먼저 모델을 다운로드하세요.')
-        self.mic_test.setEnabled(ready and not self.busy_mode and self.selected_input() is not None)
-        # Keep the button actionable when disabled prerequisites need explanation.
-        self.toggle.setEnabled(not self.exiting and self.busy_mode != "stopping" and not self.cable_event
-                               and not self.modal_active and self.settings_dialog is None)
+        self.refresh_action_readiness()
         self.sync_settings()
 
     def edit_profiles(self):
@@ -1972,17 +2356,17 @@ class MainWindow(QMainWindow):
                 self.notify_change()
 
     def test_mic(self):
-        if not self.model_ready():
-            self.refresh_model_panel()
-            return
-        self._run_modal(lambda: TestDialog(self, "mic").exec())
+        if not (self.exiting or self.modal_active or self.settings_dialog is not None
+                or self.mic_test_blocker(self.engine.status().get("state"))):
+            self._run_modal(lambda: TestDialog(self, "mic").exec())
+        else:
+            self.refresh_action_readiness()
 
     def test_file(self):
-        if not self.model_ready():
-            self.refresh_model_panel()
-            return
-        if not self.requested and not self.busy_mode:
+        if not (self.exiting or self.modal_active or self.settings_dialog is not None or self.file_test_blocker()):
             self._run_modal(lambda: TestDialog(self, "file").exec())
+        else:
+            self.refresh_action_readiness()
 
     def toggle_run(self):
         if self.exiting or self.modal_active or self.settings_dialog is not None:
@@ -1990,29 +2374,22 @@ class MainWindow(QMainWindow):
         if self.requested:
             self.resume_requested = False
             self.stop()
-        elif self.busy_mode != "stopping":
+        elif not self.busy_mode:
             self.start()
 
     def start(self):
-        if self.cable_event is not None:
+        if self.exiting or self.requested or self.busy_mode or self.modal_active or self.settings_dialog is not None:
             return
-        if not self.model_ready():
-            self.last_ui_error = "모델 확인을 기다리거나 위의 모델 설정을 열어 주세요."
-            if self.model_event is None:
-                self.refresh_model_panel()
-                self.guard_controls()
-            self.status_update()
+        if self.live_blocker():
+            self.refresh_action_readiness()
             return
         try:
             inp, out = self.selected_input(), self.selected_output()
-            if not inp:
-                raise ValueError("먼저 실제 입력 마이크를 선택하세요.")
-            if not out:
-                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 설정 → 음성 처리을 확인해 주세요.")
             refs = self.references()
             cfg = self.config()
         except (ValueError, OSError) as exc:
             self.last_ui_error = str(exc)
+            self.refresh_action_readiness()
             self.status_update()
             return
         self.generation += 1
@@ -2093,17 +2470,20 @@ class MainWindow(QMainWindow):
             self.refresh_devices()
         elif kind == "gpu":
             self.gpu = bool(value)
+            self.gpu_checked = True
+            self.guard_controls()
             if self.settings_dialog is not None:
                 combo = self.settings_dialog.preferences.dev
                 combo.setItemText(combo.findData("gpu"), "GPU (DirectML)" if self.gpu else "GPU (DirectML; 미감지)")
         elif kind == "devices":
             if gen != self.device_generation:
                 return
-            self.refresh_btn.setEnabled(not self.requested and not self.busy_mode)
+            self.devices_checking = False
+            self.devices_failed = error is not None
             if error:
                 self.cable_state = "error"
                 self.last_ui_error = f"장치를 찾지 못했어요: {error}"
-                self.sync_settings()
+                self.guard_controls()
                 self.status_update()
                 return
             rows, self.cable_state = value
@@ -2168,6 +2548,8 @@ class MainWindow(QMainWindow):
             self.guard_controls()
             if self.pending_refresh:
                 self.refresh_devices()
+        if status != self.last_live_state:
+            self.refresh_action_readiness(status)
         table = {"stopped": "중지", "starting": "준비 중", "stopping": "중지 중",
                  "running": "분리 중", "recovering": "장치 복구 중", "error": "음소거 · 오류"}
         label = table.get(status, "준비")
@@ -2227,7 +2609,7 @@ class MainWindow(QMainWindow):
             self.monitor_card.style().unpolish(self.monitor_card)
             self.monitor_card.style().polish(self.monitor_card)
         self.tray_toggle.setText(name)
-        self.tray_toggle.setEnabled(self.toggle.isEnabled())
+
     def hideEvent(self, event):
         if hasattr(self, "poll"):
             self.poll.setInterval(500)
@@ -2265,6 +2647,7 @@ class MainWindow(QMainWindow):
         if self.cable_event is not None:
             self.cable_event.set()
         self.poll.stop()
+        self.readiness_timer.stop()
         self.refresh_timer.stop()
         self.hooks.unregister()
         self.tray.hide()

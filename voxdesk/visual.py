@@ -46,6 +46,8 @@ QLabel {{ color: {c['text']}; }}
 QLabel[uiRole="secondary"] {{ color: {c['subtle']}; }}
 QLabel[uiRole="eyebrow"] {{ color: {c['accent']}; font-size: 10px; font-weight: 650; }}
 QLabel[uiRole="heading"] {{ font-size: 27px; font-weight: 750; }}
+QLabel[uiRole="prompter"] {{ background: {c['raised']}; color: {c['text']}; border-left: 2px solid {c['accent']};
+    padding: 9px 11px; font-size: 16px; font-weight: 650; }}
 QLabel[uiRole="section"] {{ font-size: 14px; font-weight: 700; }}
 QLabel[uiRole="state"] {{ background: transparent; border: 1px solid {c['line']};
     border-radius: 2px; padding: 4px 10px; color: {c['subtle']}; font-weight: 650; }}

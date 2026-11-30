@@ -38,6 +38,7 @@ class Profile:
     name: str
     takes: tuple[Take, ...] = ()
     selected: str = ""
+    archived: tuple[str, ...] = ()
 
 
 def clean_name(text: str) -> str:
@@ -78,6 +79,14 @@ def assess(x: np.ndarray) -> tuple[float, float, float]:
         raise ValueError("목소리가 너무 작거나 무음이 길어요. 혼자 말한 새 녹음을 사용하세요.")
     score = float(np.clip(q_peak / 0.05, 0, 1.0) + min(float(active), 0.82) * 1.8 - min(10.0, clip * 40))
     return float(active), clip, score
+
+
+def validate_voice(x: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+    x = np.asarray(x, np.float32)
+    if x.ndim != 1 or np.any(~np.isfinite(x)) or len(x) > MAX_SECONDS * RATE:
+        raise ValueError(f"유효하지 않은 샘플이거나 {MAX_SECONDS}초를 초과했어요.")
+    active, clip, score = assess(x)
+    return x, active, clip, score
 
 
 def write_wav(path: Path, raw: np.ndarray, rate: int = RATE) -> None:
@@ -126,8 +135,17 @@ class ProfileStore:
                     except (ValueError, TypeError):
                         continue
                 sel = record.get("selected", "")
-                self.items.append(Profile(key, name, tuple(takes),
-                                          sel if sel in {t.key for t in takes} else ""))
+                voice = next((take for take in takes if take.key == sel), None)
+                if takes and voice is None:
+                    voice = max(takes, key=lambda t: (t.score, -abs(t.seconds - TARGET_SECONDS)))
+                archived = record.get("archived", [])
+                if not isinstance(archived, list):
+                    archived = []
+                active = voice.key if voice else ""
+                backups = tuple(dict.fromkeys(
+                    k for k in [*archived, *(t.key for t in takes)]
+                    if isinstance(k, str) and ID.fullmatch(k) and k != active))
+                self.items.append(Profile(key, name, (voice,) if voice else (), active, backups))
                 seen.add(key)
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
@@ -167,64 +185,37 @@ class ProfileStore:
         name = clean_name(name)
         if not name:
             raise ValueError("프로필 이름을 입력하세요.")
-        self._replace(Profile(key, name, p.takes, p.selected))
+        self._replace(Profile(key, name, p.takes, p.selected, p.archived))
 
     def remove(self, key: str) -> None:
         p = self._need(key)
         self._save([i for i in self.items if i.key != key])
-        for t in p.takes:
-            self.path(key, t.key).unlink(missing_ok=True)
+        for take_key in (*p.archived, *(t.key for t in p.takes)):
+            self.path(key, take_key).unlink(missing_ok=True)
         try:
             (self.root / key).rmdir()
         except OSError:
             pass
 
-    def add(self, key: str, label: str, x: np.ndarray) -> Take:
+    def replace_voice(self, key: str, label: str, x: np.ndarray) -> Take:
         p = self._need(key)
-        if len(p.takes) >= MAX_TAKES:
-            raise ValueError(f"프로필마다 최대 {MAX_TAKES}개까지 등록할 수 있어요.")
-        x = np.asarray(x, np.float32)
-        if x.ndim != 1 or np.any(~np.isfinite(x)) or len(x) > MAX_SECONDS * RATE:
-            raise ValueError(f"유효하지 않은 샘플이거나 {MAX_SECONDS}초를 초과했어요.")
-        active, clip, score = assess(x)
+        x, active, clip, score = validate_voice(x)
         take = Take(uuid.uuid4().hex, clean_name(label) or "녹음", len(x) / RATE, active, clip, score)
         target = self.path(key, take.key)
         write_wav(target, x)
         try:
-            self._replace(Profile(key, p.name, (*p.takes, take), p.selected))
+            backups = (*p.archived, *(t.key for t in p.takes))
+            self._replace(Profile(key, p.name, (take,), take.key, backups))
         except Exception:
             target.unlink(missing_ok=True)
             raise
         return take
 
-    def select(self, key: str, take_key: str = "") -> None:
-        p = self._need(key)
-        if take_key and not any(t.key == take_key for t in p.takes):
-            raise ValueError("등록되지 않은 샘플입니다.")
-        self._replace(Profile(key, p.name, p.takes, take_key))
-
-    def remove_take(self, key: str, take_key: str) -> None:
-        p = self._need(key)
-        path = self.path(key, take_key)
-        self._replace(Profile(key, p.name, tuple(t for t in p.takes if t.key != take_key),
-                              "" if p.selected == take_key else p.selected))
-        path.unlink(missing_ok=True)
-
-    def audio(self, key: str, take_key: str) -> np.ndarray:
-        p = self._need(key)
-        if not any(t.key == take_key for t in p.takes):
-            raise ValueError("등록되지 않은 샘플입니다.")
-        return load_audio(self.path(key, take_key))
-
     def selected_take(self, key: str) -> Take:
         p = self._need(key)
         if not p.takes:
-            raise ValueError("먼저 혼자 말한 음성 샘플을 등록하세요.")
-        if p.selected:
-            t = next((t for t in p.takes if t.key == p.selected), None)
-            if t:
-                return t
-        return max(p.takes, key=lambda t: (t.score, -abs(t.seconds - TARGET_SECONDS)))
+            raise ValueError("먼저 혼자 말한 음성을 등록하세요.")
+        return p.takes[0]
 
     def reference(self, key: str) -> np.ndarray:
-        return self.audio(key, self.selected_take(key).key)
+        return load_audio(self.path(key, self.selected_take(key).key))
