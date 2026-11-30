@@ -1061,11 +1061,12 @@ class DeviceModelSections(QWidget):
         cable, cv = visual.card()
         self.device_card = cable
         layout.addWidget(cable)
-        cv.addWidget(visual.label("가상 마이크", "section"))
+        self.cable_summary, self.cable_more = self.section_header(cv, "가상 마이크", "가상 마이크")
+        self.cable_details, dv = self.details(cv)
         self.cable_status = QLabel()
         self.cable_status.setTextFormat(Qt.TextFormat.PlainText)
         self.cable_status.setWordWrap(True)
-        cv.addWidget(self.cable_status)
+        dv.addWidget(self.cable_status)
         self.cable_btn = QPushButton("VB-CABLE 설치")
         self.cable_btn.clicked.connect(window.install_cable)
         self.rescan_btn = QPushButton("장치 다시 확인")
@@ -1073,21 +1074,25 @@ class DeviceModelSections(QWidget):
         buttons = QHBoxLayout()
         buttons.addWidget(self.cable_btn)
         buttons.addWidget(self.rescan_btn)
-        cv.addLayout(buttons)
-        links = QLabel(f'<a href="{vbcable.PRODUCT}">VB-Audio 공식 안내</a> · '
-                       f'<a href="{vbcable.LICENSING}">라이선스 / 후원 안내</a>')
-        links.setOpenExternalLinks(True)
-        cv.addWidget(muted("VB-CABLE은 VB-Audio의 도네이션웨어이며 후원을 환영합니다."))
-        cv.addWidget(links)
+        dv.addLayout(buttons)
         guide = visual.label("VoxDesk 출력: CABLE Input  ·  Discord/게임 입력: CABLE Output", "chip")
         guide.setWordWrap(True)
         guide.setToolTip(HELP)
-        cv.addWidget(guide)
+        dv.addWidget(guide)
+        self.cable_attribution = muted(
+            f'VB-CABLE은 VB-Audio의 도네이션웨어예요. '
+            f'<a href="{vbcable.LICENSING}">라이선스 / 후원 안내</a> · '
+            f'<a href="{vbcable.PRODUCT}">공식 사이트</a>')
+        self.cable_attribution.setTextFormat(Qt.TextFormat.RichText)
+        self.cable_attribution.setOpenExternalLinks(True)
+        cv.addWidget(self.cable_attribution)
+
         model, mv = visual.card()
         self.model_card = model
         layout.addWidget(model)
-        mv.addWidget(visual.label("음성 분리 모델", "section"))
-        mv.addWidget(muted("현재 프리셋에서 사용할 모델을 선택하세요. 설치는 직접 눌러야 시작돼요."))
+        self.model_summary, self.model_more = self.section_header(mv, "음성 분리 모델", "분리 모델")
+        self.model_details, md = self.details(mv)
+        md.addWidget(muted("현재 프리셋에서 사용할 모델을 선택하세요. 설치는 직접 눌러야 시작돼요."))
         self.precision = visual.Select()
         add_combo(self.precision, [
             ("INT8 · 기본 추천", "int8"), ("INT8-full", "int8-full"),
@@ -1103,10 +1108,48 @@ class DeviceModelSections(QWidget):
         row = QHBoxLayout()
         row.addWidget(self.precision, 1)
         row.addWidget(self.model_btn)
-        mv.addLayout(row)
-        mv.addWidget(self.model_status)
-        mv.addWidget(self.progress)
+        md.addLayout(row)
+        md.addWidget(self.model_status)
+        md.addWidget(self.progress)
+        self.cable_more.toggled.connect(self.sync)
+        self.model_more.toggled.connect(self.sync)
         self.sync()
+
+    @staticmethod
+    def section_header(layout, title_text, short_name):
+        row = QHBoxLayout()
+        row.addWidget(visual.label(title_text, "section"))
+        row.addStretch()
+        status = visual.label("", "badge")
+        row.addWidget(status)
+        more = QPushButton("자세히")
+        more.setCheckable(True)
+        more.setAutoDefault(False)
+        more.setAccessibleName(f"{short_name} 자세히")
+        row.addWidget(more)
+        layout.addLayout(row)
+        return status, more
+
+    @staticmethod
+    def details(layout):
+        panel = QWidget()
+        body = QVBoxLayout(panel)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        layout.addWidget(panel)
+        return panel, body
+
+    @staticmethod
+    def detail_state(more, panel, ready, short_name):
+        if not ready:
+            # Missing, checking, failed or downloading: don't hide the action/status.
+            with QSignalBlocker(more):
+                more.setChecked(False)
+        opened = more.isChecked()
+        more.setText("접기" if opened else "자세히")
+        more.setAccessibleName(f"{short_name} {'접기' if opened else '자세히'}")
+        more.setVisible(ready)
+        panel.setVisible(not ready or opened)
 
     def select_effective(self):
         self.precision.setCurrentIndex(self.precision.findData(self.window.config().precision))
@@ -1122,6 +1165,10 @@ class DeviceModelSections(QWidget):
             "ready": "VB-CABLE을 찾았어요. Discord·게임에서는 CABLE Output을 선택하세요.",
             "error": "Windows에서 설치 여부를 확인하지 못했어요. 장치를 다시 확인해 주세요.",
         }
+        cable_ready = cable == "ready" and not busy
+        self.cable_summary.setText("VB-CABLE 연결됨" if cable_ready else "")
+        self.cable_summary.setVisible(cable_ready)
+        self.detail_state(self.cable_more, self.cable_details, cable_ready, "가상 마이크")
         self.cable_status.setText(w.cable_note or labels[cable])
         self.cable_btn.setEnabled(w.cable_available and cable == "missing" and not busy
                                   and not w.requested and not w.busy_mode)
@@ -1129,6 +1176,11 @@ class DeviceModelSections(QWidget):
         self.precision.setEnabled(not w.model_online)
         selected, effective = self.precision.currentData(), w.config().precision
         ready = w.models.ready(selected)
+        model_ready = (w.model_event is None and not w.model_error
+                       and (ready if selected == effective else w.model_ready()))
+        self.model_summary.setText(f"{effective.upper()} 사용 중" if model_ready else "")
+        self.model_summary.setVisible(model_ready)
+        self.detail_state(self.model_more, self.model_details, model_ready, "분리 모델")
         self.progress.setVisible(w.model_online)
         self.progress.setRange(w.model_bar.minimum(), w.model_bar.maximum())
         self.progress.setValue(w.model_bar.value())
@@ -1208,10 +1260,6 @@ class SettingsHub(QDialog):
         self.preferences = Preferences(window, self)
         self.setup = DeviceModelSections(window)
         self.preferences.processing.layout().insertWidget(0, self.setup)
-        self.processing_sections = {
-            "devices": self.setup.device_card, "model": self.setup.model_card,
-            "tuning": self.preferences.tuning_start,
-        }
         self.profiles = ProfilesPage(window)
         self.stack = QStackedWidget()
         self.nav = {}
@@ -1259,18 +1307,6 @@ class SettingsHub(QDialog):
         content.setSpacing(9)
         content.addWidget(self.heading)
         content.addWidget(self.description)
-        self.section_links = QWidget()
-        jumps = QHBoxLayout(self.section_links)
-        jumps.setContentsMargins(0, 0, 0, 0)
-        self.section_buttons = {}
-        for key, label in (("devices", "가상 마이크"), ("model", "분리 모델"), ("tuning", "세부 조정")):
-            button = QPushButton(label)
-            button.setAutoDefault(False)
-            button.clicked.connect(lambda checked=False, key=key: self.scroll_to_section(key))
-            jumps.addWidget(button)
-            self.section_buttons[key] = button
-        jumps.addStretch()
-        content.addWidget(self.section_links)
         content.addWidget(self.stack, 1)
         content.addWidget(visual.rule())
         content.addLayout(bar)
@@ -1292,7 +1328,6 @@ class SettingsHub(QDialog):
         self.heading.setText(self.PAGES[page][0])
         self.description.setText("먼저 가상 마이크와 모델을 준비하세요. 설치는 건너뛰어도 돼요."
                                  if self.first and page == "processing" else self.PAGES[page][1])
-        self.section_links.setVisible(page == "processing")
         self.nav[page].setChecked(True)
         self.nav[page].setFocus(Qt.FocusReason.OtherFocusReason)
         self.stack.setCurrentWidget(self.pages[page])
@@ -1301,12 +1336,12 @@ class SettingsHub(QDialog):
             add_combo(self.profiles.preview_out, self.window.preview_options(), previous)
         self.sync()
 
-    def scroll_to_section(self, section):
+    def scroll_to_model(self):
         if self.current_page != "processing":
             return
         scroll = self.pages["processing"]
         scroll.widget().layout().activate()
-        anchor = self.processing_sections[section]
+        anchor = self.setup.model_card
         y = anchor.mapTo(scroll.widget(), anchor.rect().topLeft()).y()
         scroll.verticalScrollBar().setValue(y)
 
@@ -1649,7 +1684,7 @@ class MainWindow(QMainWindow):
         dialog = self.settings_dialog
         if dialog is not None:
             # Scroll after the page has been laid out, including when first opened.
-            QTimer.singleShot(0, dialog, lambda: dialog.scroll_to_section("model"))
+            QTimer.singleShot(0, dialog, dialog.scroll_to_model)
 
     def open_settings(self, page="general", *, first=False):
         if self.exiting or self.requested or self.busy_mode or self.modal_active:

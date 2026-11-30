@@ -360,7 +360,7 @@ def test_setup_is_explicit_and_remembers_skip(desk, app, monkeypatch):
     monkeypatch.setattr(vbcable, "install", lambda *a, **k: pytest.fail("ran automatically"))
     window.first_setup()
     assert window.settings_dialog.isVisible()
-    assert "VB-CABLE을 찾았어요" in window.settings_dialog.setup.cable_status.text()
+    assert window.settings_dialog.setup.cable_summary.text() == "VB-CABLE 연결됨"
     assert not window.settings_dialog.setup.cable_btn.isEnabled()
     assert not engine.started
     window.settings_dialog.done_btn.click()
@@ -430,7 +430,8 @@ def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, t
     dialog.model_btn.click()
     wait(app, lambda: w.model_event is None)
     assert requested == ["enroll_fp16.onnx", "chunk_fp16.onnx"] and w.model_ready()
-    assert dialog.model_btn.text() == "사용 중"
+    assert dialog.model_summary.text() == "FP16 사용 중"
+    assert dialog.model_details.isHidden()
     assert Settings.load(w.settings_path).advanced["balanced"]["precision"] == "fp16"
     assert not engine.started
     dialog.window.settings_dialog.done_btn.click()
@@ -537,6 +538,7 @@ def test_settings_model_selection_does_not_overwrite_unsaved_draft(desk, app, mo
     wait(app, lambda: w.model_event is None)
     prefs = hub.preferences
     prefs.dark.setCurrentIndex(prefs.dark.findData("dark"))
+    hub.setup.model_more.click()
     hub.setup.precision.setCurrentIndex(hub.setup.precision.findData("fp32"))
     notice = Mock()
     monkeypatch.setattr(ui.QMessageBox, "information", notice)
@@ -608,16 +610,18 @@ def test_voice_processing_scroll_and_main_model_shortcut(desk, app):
     assert bar.value() == 0
     assert scroll.widget().isAncestorOf(hub.setup.model_card)
     assert scroll.widget().isAncestorOf(hub.preferences.tuning_start)
-    hub.section_buttons["tuning"].click()
-    assert bar.value() == bar.maximum() > 0
-    hub.section_buttons["devices"].click()
-    assert bar.value() == 0
+    labels = {button.text() for button in hub.findChildren(ui.QPushButton)}
+    assert not {"가상 마이크", "분리 모델", "세부 조정"} & labels
+    # Short window still scrolls with all ready cards collapsed.
+    hub.resize(720, 420)
+    app.processEvents()
+    bar.setValue(bar.maximum())
+    assert bar.value() > 0
+    bar.setValue(0)
     hub.nav["general"].click()
-    assert hub.section_links.isHidden()
     w.open_model_settings()
     wait(app, lambda: bar.value() > 0)
-    hub.section_buttons["devices"].click()
-    assert hub.section_links.isVisible() and bar.value() == 0
+    assert hub.current_page == "processing"
     hub.reject()
 
 
@@ -633,4 +637,46 @@ def test_model_choice_remains_when_tuning_is_disabled(desk, app):
     assert not hub.preferences.custom.isChecked()
     assert w.config().precision == "fp32"
     assert w.config().chunk_ms == api.PRESETS["balanced"].chunk_ms
+    hub.reject()
+
+
+def test_ready_sections_fold_independently_and_keep_attribution(desk, app):
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    cards = hub.setup
+    assert cards.cable_summary.text() == "VB-CABLE 연결됨"
+    assert cards.model_summary.text() == "INT8 사용 중"
+    assert cards.cable_details.isHidden() and cards.model_details.isHidden()
+    assert cards.cable_attribution.isVisible()
+    assert ui.vbcable.LICENSING in cards.cable_attribution.text()
+    cards.cable_more.click()
+    assert cards.cable_details.isVisible() and cards.model_details.isHidden()
+    cards.model_more.click()
+    assert cards.cable_details.isVisible() and cards.model_details.isVisible()
+    cards.cable_more.click()
+    assert cards.cable_details.isHidden() and cards.model_details.isVisible()
+    hub.reject()
+    w.open_settings("processing")
+    assert w.settings_dialog.setup.cable_details.isHidden()
+    assert w.settings_dialog.setup.model_details.isHidden()
+    w.settings_dialog.reject()
+
+
+def test_missing_or_partial_sections_reopen_and_show_status(desk, app):
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    cards = hub.setup
+    w.cable_state = "registered"
+    w.models.ready = lambda _: False
+    w.models.bytes_needed = lambda _: 122000000
+    w.model_error = "다운로드에 실패했어요."
+    hub.sync()
+    assert cards.cable_more.isHidden() and cards.cable_details.isVisible()
+    assert cards.rescan_btn.isEnabled() and cards.cable_attribution.isVisible()
+    assert cards.model_more.isHidden() and cards.model_details.isVisible()
+    assert cards.model_btn.isEnabled() and w.model_error in cards.model_status.text()
     hub.reject()
