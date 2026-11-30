@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from collections import deque
 from pathlib import Path
 import math
 import os
@@ -175,7 +176,7 @@ def create_model(model_dir, config, *, live=False):
 
 
 def warm_model(model, reference, config):
-    """Warm the CPU session before touching the mic."""
+    """Warm the inference session before touching the mic."""
     warm = model.stream(reference)
     n = config.chunk_ms * 16
     block = np.zeros(n, np.float32)
@@ -328,6 +329,22 @@ class _Pipeline:
         self.model_run_started = None
         self.model_error = ""
         self.model_debt = 0.
+        self.fixed_frames = getattr(model, 'fixed_frames', None)
+        self.processing_ms = deque(maxlen=4096)
+        self.inference_ms = deque(maxlen=4096)
+        self.capture_frames = deque(maxlen=4096)
+        self.playout_frames = deque(maxlen=4096)
+        self.capture_period_ms = deque(maxlen=4096)
+        self.playout_period_ms = deque(maxlen=4096)
+        self.latencies = deque(maxlen=4096)
+        self.queue_wait_ms = deque(maxlen=4096)
+        self.generated_samples = self.played_samples = self.stale_output_samples = 0
+        self.rendered_samples = 0
+        self.starved_samples = 0
+        self.buffer_dropped_samples = self.reset_output_samples = 0
+        self.captured_samples = self.requested_samples = self.empty_callbacks = 0
+        self.input_energy = self.output_energy = 0.
+        self._last_capture = self._last_playout = None
         self.stop_event = threading.Event()
         self.fault = threading.Event()
         self.reason = ""
@@ -351,6 +368,12 @@ class _Pipeline:
         self.test = None
         self.output_scratch = np.empty(RATE // 4 + 1, dtype=np.float32)
         self.max_age = max(.085, .060 + cfg.chunk_ms / 1000 + cfg.buffer_ms / 1000) + (.020 if cfg.denoise else 0.)
+        self.inference_debt_limit = self.max_age
+        # Fixed ONNX batches retain up to (batch - one hop) more source audio
+        # than the dynamic CPU graph. This is algorithmic age, not queued audio.
+        # Keep the output capacity and user buffer unchanged; still reject a
+        # genuinely late result (including a fast result after an input backlog).
+        self.max_age += max(0, (self.fixed_frames or 1) - 1) * HOP / MODEL_RATE
         self.ig = np.float32(10 ** (cfg.input_gain_db / 20))
         self.og = np.float32(10 ** (cfg.output_gain_db / 20))
 
@@ -361,6 +384,10 @@ class _Pipeline:
 
     def capture(self, indata, frames, timing, status):
         now = time.perf_counter()
+        self.capture_frames.append(frames)
+        if self._last_capture is not None:
+            self.capture_period_ms.append(1000 * (now - self._last_capture))
+        self._last_capture = now
         self.input_seen = now
         if not self.armed or self.stop_event.is_set():
             return
@@ -373,8 +400,10 @@ class _Pipeline:
         x = np.array(indata[:,0], dtype=np.float32, copy=True)
         start_pos = self.input_pos
         self.input_pos += frames
+        self.captured_samples += frames
         self.capture_clock = (self.input_pos, stamp + frames/RATE)
         self.input_db = meter_db(x)
+        self.input_energy += float(np.dot(x,x))
         with self.lock:
             if self.test:
                 self.test.write("raw",x,stamp)
@@ -391,6 +420,7 @@ class _Pipeline:
                 self.epoch += 1
                 self.overruns += 1
                 self.output_discarded += self.output.size
+                self.reset_output_samples += self.output.size
                 self.output.clear()
                 self.ready = False
                 while True:
@@ -403,11 +433,17 @@ class _Pipeline:
 
     def playout(self, outdata, frames, timing, status):
         now = time.perf_counter()
+        self.playout_frames.append(frames)
+        if self._last_playout is not None:
+            self.playout_period_ms.append(1000 * (now - self._last_playout))
+        self._last_playout = now
         self.output_seen = now
         outdata.fill(0)
         if not self.armed or self.stop_event.is_set():
             self.output_db = -90.
             return
+        self.requested_samples += frames
+        delivered = False
         stamp = now + _offset(timing, "outputBufferDacTime", 0.0)
         if frames + 1 > len(self.output_scratch):
             self.fail("오디오 장치의 버퍼가 허용 범위를 초과했습니다.")
@@ -420,16 +456,30 @@ class _Pipeline:
             if status and getattr(status, "output_underflow", False):
                 self.output_underflows += 1
                 self.output_discarded += self.output.size
+                self.reset_output_samples += self.output.size
                 self.output.clear()
                 self.ready = False
                 oldest = None
             if oldest is not None and stamp - oldest > self.max_age:
                 excess = round((stamp - oldest - self.max_age + .004) * RATE)
-                self.output_discarded += self.output.discard(excess)
+                dropped = self.output.discard(excess)
+                self.stale_output_samples += dropped
+                self.output_discarded += dropped
                 oldest = self.output.oldest()
             target = int(self.cfg.buffer_ms * RATE / 1000)
             if not self.ready and self.output.size >= frames + target:
-                self.ready = True
+                start_ready = True
+                batch = (self.fixed_frames or 0) * HOP * 3
+                ready_at = self.output.oldest_ready()
+                if ready_at is not None and self.output.size < batch:
+                    # STFT centre cropping makes the first fixed packet short.
+                    # Starting immediately can exhaust it before the next full
+                    # packet even when inference meets every deadline. Align
+                    # its runway with the batch cadence, without enlarging the
+                    # steady-state buffer or throwing away the first syllable.
+                    pause = (batch-self.output.size+max(frames,target)) / RATE
+                    start_ready = now-ready_at >= pause
+                self.ready = start_ready
             if self.ready:
                 # Drift correction: consume 1 extra/missing sample only at high/low queue edges.
                 # Resampling over the callback avoids a hard discontinuity.
@@ -439,24 +489,41 @@ class _Pipeline:
                     n += 1
                 elif self.output.size == frames - 1 and frames > 8:
                     n -= 1
-                if self.output.size >= n:
+                short = self.output.size < n
+                if short:
+                    self.underruns += 1
+                    n = min(frames,self.output.size)
+                    self.starved_samples += frames-n
+                if n:
                     buf = self.output_scratch[:n]
+                    ready_at = self.output.oldest_ready()
+                    if ready_at is not None:
+                        self.queue_wait_ms.append(max(0., (stamp-ready_at) * 1000))
                     self.output.read(buf, n)
-                    if n == frames:
+                    if short:
+                        # A callback can miss just part of one hop. Deliver its
+                        # valid separated prefix now, then leave the shortfall
+                        # muted. Clearing it and re-priming loses an entire
+                        # extra packet and can turn a small gap into starvation.
+                        outdata[:n] = buf[:,None]
+                        self.rendered_samples += n
+                    elif n == frames:
                         w = buf
                     else:
                         w = np.interp(np.linspace(0, n-1, frames), np.arange(n), buf)
-                    outdata[:] = w[:,None]  # render to all channels; VB-CABLE often stereo.
+                    if not short:
+                        outdata[:] = w[:,None]  # VB-CABLE is often stereo.
+                        self.rendered_samples += frames
+                    delivered = True
+                    self.played_samples += n
                     if oldest is not None:
                         raw = max(0., (stamp-oldest) * 1000)
+                        self.latencies.append(raw)
                         self.latency_ms = raw if self.latency_ms is None else .85*self.latency_ms+.15*raw
-                else:
-                    self.underruns += 1
-                    # Never replay a late fragment on the next callback.
-                    self.output_discarded += self.output.size
-                    self.output.clear()
-                    self.ready = False
+            if not delivered:
+                self.empty_callbacks += 1
             self.output_db = meter_db(outdata[:,0])
+            self.output_energy += float(np.dot(outdata[:,0], outdata[:,0]))
             if self.test:
                 self.test.write("proc",outdata[:,0],stamp)
 
@@ -490,10 +557,15 @@ class _Pipeline:
                         fifo = np.empty(0,np.float32)
                     epoch, out_pos = chunk_epoch,pos
                 fifo = np.concatenate((fifo,down.process(x*self.ig)))
-                while (len(fifo) >= block and epoch == self.epoch and
+                # A fixed Stream already waits for a complete ONNX batch. A
+                # second chunk-size gate here delays it by up to another batch.
+                # Feed partial chunks immediately; never pad recurrent input.
+                eager = self.fixed_frames is not None
+                while (len(fifo) >= (1 if eager else block) and epoch == self.epoch and
                        not self.stop_event.is_set() and not self.fault.is_set()):
-                    y = self._infer(fifo[:block])
-                    fifo = fifo[block:]
+                    n = min(len(fifo), block)
+                    y = self._infer(fifo[:n])
+                    fifo = fifo[n:]
                     if not len(y):
                         continue
                     y = up.process(y)
@@ -502,16 +574,22 @@ class _Pipeline:
                     if not np.isfinite(y).all():
                         raise FloatingPointError("후처리 결과에 유효하지 않은 샘플이 있습니다.")
                     y = np.clip(y*self.og,-.98,.98)
+                    self.generated_samples += len(y)
                     cap_pos, cap_time = self.capture_clock
-                    attrib = cap_time - (cap_pos - out_pos) / RATE
+                    attrib = cap_time - (cap_pos - out_pos + down.delay + up.delay) / RATE
                     out_pos += len(y)
                     with self.lock:
                         if not self.armed or self.stop_event.is_set() or self.fault.is_set():
+                            self.output_discarded += len(y)
+                            self.reset_output_samples += len(y)
                             continue
                         if epoch == self.epoch:
-                            self.output_discarded += self.output.append(y,attrib)
+                            dropped = self.output.append(y,attrib,time.perf_counter())
+                            self.buffer_dropped_samples += dropped
+                            self.output_discarded += dropped
                         else:
                             self.output_discarded += len(y)
+                            self.reset_output_samples += len(y)
         except Exception as e:
             self.fail(f"음성 분리 처리 오류: {e}")
         finally:
@@ -519,6 +597,7 @@ class _Pipeline:
                 reducer.close()
 
     def _infer(self, chunk):
+        started = time.perf_counter()
         directml = self.model_name == "DmlExecutionProvider"
         if directml:
             self.model_run_started = time.perf_counter()
@@ -532,9 +611,13 @@ class _Pipeline:
                 self.model_error = f"DirectML 추론 오류: {exc}"
             raise
         finally:
+            elapsed_ms = 1000 * (time.perf_counter() - started)
+            self.processing_ms.append(elapsed_ms)
+            # Empty pushes can just accumulate STFT context, with no ONNX Run.
+            self.inference_ms.extend(getattr(self.stream.inner, 'last_inference_ms', [elapsed_ms]))
             if directml:
                 elapsed = time.perf_counter() - self.model_run_started
-                budget = self.cfg.chunk_ms / 1000
+                budget = len(chunk) / MODEL_RATE
                 # Fast chunks can absorb a transient spike; sustained delay accumulates.
                 self.model_debt = max(0., self.model_debt + elapsed - budget)
                 self.model_run_started = None
@@ -584,7 +667,7 @@ class _Pipeline:
         started = self.model_run_started
         if started is not None and time.perf_counter() - started > .45:
             return "DirectML 추론이 응답하지 않아요."
-        if self.model_debt > self.max_age:
+        if self.model_debt > self.inference_debt_limit:
             return "DirectML이 실시간 청크 처리 속도를 따라가지 못했어요."
         return self.model_error
 
@@ -593,6 +676,36 @@ class _Pipeline:
             return dict(input_discarded=self.input_discarded, output_discarded=self.output_discarded,
                         capture_overflows=self.capture_overflows, output_underflows=self.output_underflows,
                         underruns=self.underruns)
+
+    def diagnostics(self):
+        """Bounded metadata only; silent but valid samples count as delivered."""
+        def summary(values):
+            a = np.asarray(list(values), dtype=np.float64)
+            return dict(count=len(a), p50=float(np.percentile(a, 50)),
+                        p95=float(np.percentile(a, 95)), max=float(a.max())) if len(a) else None
+        with self.lock:
+            result = dict(provider=self.model_name, notice=self.notice,
+                          statistics_window=4096,
+                          generated_samples=self.generated_samples, played_samples=self.played_samples,
+                          rendered_samples=self.rendered_samples,
+                          zero_filled_samples=self.requested_samples-self.rendered_samples,
+                          starved_samples=self.starved_samples,
+                          captured_samples=self.captured_samples, requested_samples=self.requested_samples,
+                          input_rms=float(np.sqrt(self.input_energy/max(1,self.captured_samples))),
+                          output_rms=float(np.sqrt(self.output_energy/max(1,self.requested_samples))),
+                          stale_output_samples=self.stale_output_samples, empty_callbacks=self.empty_callbacks,
+                          buffer_dropped_samples=self.buffer_dropped_samples,
+                          reset_output_samples=self.reset_output_samples,
+                          source_age_limit_ms=1000*self.max_age,
+                          output_queue_samples=self.output.size, input_queue_blocks=self.pending.qsize(),
+                          inference_ms=summary(self.inference_ms), latency_ms=summary(self.latencies),
+                          processing_ms=summary(self.processing_ms), queue_wait_ms=summary(self.queue_wait_ms),
+                          capture_frames=summary(self.capture_frames), playout_frames=summary(self.playout_frames),
+                          capture_period_ms=summary(self.capture_period_ms),
+                          playout_period_ms=summary(self.playout_period_ms), fault=self.reason,
+                          directml_problem=self.directml_problem())
+        result.update(self.losses())
+        return result
 
 
 class LiveEngine:

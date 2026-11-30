@@ -64,10 +64,10 @@ class SampleBlocks:
         self._blocks.clear()
         self.size = 0
 
-    def append(self, x, capture_time):
+    def append(self, x, capture_time, ready_time=None):
         if not len(x):
             return 0
-        self._blocks.append((x, capture_time))
+        self._blocks.append((x, capture_time, ready_time))
         self.size += len(x)
         return self.discard(max(0, self.size - self.capacity))
 
@@ -75,27 +75,30 @@ class SampleBlocks:
         before = self.size
         n = min(n, self.size)
         while n:
-            x, stamp = self._blocks.popleft()
+            x, stamp, ready = self._blocks.popleft()
             k = min(n, len(x))
             self.size -= k
             n -= k
             if k < len(x):
-                self._blocks.appendleft((x[k:], stamp + k / RATE))
+                self._blocks.appendleft((x[k:], stamp + k / RATE, ready))
         return before - self.size
 
     def oldest(self):
         return self._blocks[0][1] if self._blocks else None
 
+    def oldest_ready(self):
+        return self._blocks[0][2] if self._blocks else None
+
     def read(self, out, n):
         k = 0
         while k < n and self._blocks:
-            x, stamp = self._blocks.popleft()
+            x, stamp, ready = self._blocks.popleft()
             l = min(n - k, len(x))
             out[k:k+l] = x[:l]
             self.size -= l
             k += l
             if l < len(x):
-                self._blocks.appendleft((x[l:], stamp + l / RATE))
+                self._blocks.appendleft((x[l:], stamp + l / RATE, ready))
         return k
 
 

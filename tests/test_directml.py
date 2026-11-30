@@ -84,7 +84,8 @@ def live(monkeypatch):
         def close(self, **kwargs):
             self.closed = True
 
-    monkeypatch.setattr(engine, "_sd", lambda: SimpleNamespace(InputStream=AudioStream, OutputStream=AudioStream))
+    monkeypatch.setattr(engine, "_sd", lambda: SimpleNamespace(
+        InputStream=AudioStream, OutputStream=AudioStream, WasapiSettings=lambda **_: None))
     monkeypatch.setattr(engine, "devices", lambda **_: [
         engine.Device(1, "mic", 1, 0, "host", engine.RATE),
         engine.Device(2, "cable", 0, 2, "host", engine.RATE),

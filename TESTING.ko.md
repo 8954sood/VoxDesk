@@ -24,3 +24,82 @@
 4. VB-CABLE이 이미 설치된 PC에서는 설치 버튼이 비활성화되고, 이전에 선택한 다른 가상 출력은 그대로인지 확인한다. 모델 선택과 설치는 케이블 유무와 관계없이 작동해야 한다.
 
 - 런처 아이콘만 다시 빌드: `bash scripts/build_launcher.sh` (Zig; `ZIG`로 경로 지정 가능). `scripts/launcher.rc`가 앱과 동일한 `voxdesk/assets/icons/voxdesk.ico`를 EXE에 넣는다. 디자인 원본은 같은 폴더의 SVG이며, 바꾼 뒤 PySide6 환경에서 `python scripts/render_icon.py`로 ICO를 다시 생성한다.
+
+## 2026-11-30 Windows 11 / RTX 5070 Ti 검증
+
+기준은 원격 main `928d5bdd5c32a26d4a489487786f389aeda70d49`다. 비어 있던 작업 폴더에 새로 체크아웃했다. 이전 macOS 패치를 가져오지 않았다. 아래 결과는 Ryzen 7 7800X3D, RTX 5070 Ti 16 GB, NVIDIA 621.14, ONNX Runtime DirectML 1.24.4에서 얻었다. 고정 리비전 모델 6개의 SHA-256을 모두 확인했다. 개인 프로필과 음성은 로컬에서만 읽었으며 외부로 보내지 않았다.
+
+### DirectML의 고정 프레임 → 출력 버퍼 → 재생
+
+같은 로컬 WAV와 프로필, INT8, 2스레드, 32 ms 청크, 추가 버퍼 12 ms, clarity 켬, denoise 끔을 비교했다. 48 kHz 오디오 콜백은 10 ms다. 파일 분리 CPU/DirectML의 상관계수는 0.999978, 상대 L2 차이는 약 0.00721이었다. 두 결과 모두 유한하며 출력 길이가 입력과 같다. 실제 DirectML 고정 그래프와 CPU 고정 그래프의 INT8/FP16 비교 테스트도 통과했다. 이는 수치 비교이며 청취 평가나 다른 화자에 대한 분리율 측정은 아니다.
+
+| 검사 | 수정 전 | 수정 후 |
+| --- | ---: | ---: |
+| 실제 DirectML, 같은 WAV 6초: 생성 샘플 | 283,392 | 284,928 |
+| 실제 DirectML: 재생 샘플 | 239,520 | 284,160 |
+| 실제 DirectML: 오래되어 폐기한 샘플 | 19,977 | 0 |
+| 실제 DirectML: 전체 출력 폐기 샘플 | 43,872 | 0 |
+| 실제 DirectML: 앱 underrun | 91 | 0 |
+| 실제 DirectML: 추론 p50 / p95 | 10.85 / 16.35 ms | 11.19 / 12.45 ms |
+| 실제 DirectML: ADC→DAC 추정 p50 | 100.24 ms | 93.40 ms |
+| 실제 ONNX + 정확히 24 ms 완료 모사: 재생 콜백 | 0 | 190 |
+| 위 모사: 오래되어 폐기한 샘플 | 91,392 | 0 |
+
+24 ms 모사는 실제 모델 계산을 유지하고 계산 완료 시점만 가상 시계로 바꾼다. 2초 중 첫 100 ms는 준비 구간이며, 이후 190회의 콜백을 비교했다. DAC 타임스탬프는 콜백 시점보다 5 ms 뒤로 설정했다. DAC 대기 0 ms에서도 별도로 테스트했다. 수정 전에는 24회만 재생했고, 수정 후에는 190회 재생했다. 두 조건 모두 추론 watchdog 예산 내에서도 출력이 고갈될 수 있음을 보여 준다.
+
+원인은 고정 그래프 내부의 배치 대기에 엔진의 청크 대기가 겹치고, 고정 배치의 알고리즘상 보유 시간을 출력 만료 기준이 고려하지 않는 데 있었다. 40/48 ms 설정에는 STFT 정렬로 짧아진 첫 패킷을 너무 일찍 재생하는 문제도 있었다. 고정 스트림에 실제 도착한 입력을 바로 공급하고, 첫 패킷의 재생 시작을 다음 배치 주기에 맞췄다. 출력 용량(8,000샘플)과 사용자 버퍼는 그대로다. 32 ms 설정의 만료 한도는 알고리즘 보유분 24 ms를 구분해 104→128 ms로 계산하지만, 추론 부채 watchdog 한도는 104 ms로 유지한다. 느린 처리나 입력 적체로 생긴 실제 오래된 결과는 계속 폐기한다. 정상 무음은 샘플 재생 성공으로 집계한다.
+
+새 지연 추정에는 clarity FIR 왕복 그룹 지연 3.33 ms도 포함한다. 이전 표시값에 이를 보정하면 위 실제 DirectML p50 비교는 약 103.57→93.40 ms다. p50/p95는 최근 최대 4,096개 측정의 통계이고 샘플·폐기·underrun 카운터는 시작 이후 누계다. 입력 큐 폐기, PortAudio 입력 overflow, 앱 출력 부족, 장치 출력 underflow를 구분한다. 분리 완료→DAC 대기도 `queue_wait_ms`로 기록한다.
+
+출력 부족 시 이미 생성된 짧은 분리 패킷 전체를 지우던 처리도 수정했다. 유효한 접두부를 즉시 모든 출력 채널에 재생하고 부족한 부분만 무음으로 채우며 다시 버퍼를 채우느라 기다리지 않는다. 원본 마이크 우회나 큰 폭의 시간 늘이기는 사용하지 않는다. `rendered_samples`, `zero_filled_samples`, `starved_samples`로 시작 준비의 무음과 실제 부족분을 구분할 수 있다. 실제 사용자 설정인 DirectML INT8 8 ms / 버퍼 0 ms / 출력 게인 +2 dB의 65초 앱 경로 검사에서 DirectML이 계속 유지됐고, 입력·출력 폐기와 장치 underflow는 0이었다. 앱 underrun 1회의 부족분은 96샘플(2 ms)이었으며 지연 p50/p95는 51.75/55.21 ms였다. 원본 main의 같은 설정을 별도 재실행한 65초 검사에서는 출력 폐기 861샘플, underrun 2회였다. 그때 지연 48.73/51.81 ms에 누락됐던 FIR 3.33 ms를 보정하면 최종 값과 비슷하다. 이 PC의 현재 8 ms 설정에서 입력 드롭 증가나 완전 무음을 그대로 재현한 것은 아니며, 32 ms 고정 경로의 출력 폐기를 재현하고 수정한 결과와 구분한다. 실제 마이크 실행끼리는 동일한 음향 입력이 아니므로 타이밍 검증으로만 해석한다.
+
+DXGI 어댑터 0이 RTX 5070 Ti임을 확인했고, ORT 프로파일에 DmlExecutionProvider 커널 실행이 기록됐다. CPU에 배치된 일부 연산도 별도로 기록된다. [ORT의 장치 ID 정의](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html)에 따라 확인했으며, 제공자 이름만으로 전체 그래프의 GPU 실행을 주장하지 않는다.
+
+실제 fifine 마이크→DirectML→CABLE Input도 실행했다. 정상 앱 시작 검사와 watchdog을 포함한 10초 검사에서 제공자는 계속 DirectML이었고 입력 폐기·출력 폐기·앱 underrun·장치 underflow가 모두 0이었다. 별도 65초 검사에서는 오래된 출력 폐기와 장치 underflow는 0, 앱 underrun은 3회였다. 조용한 실내 입력이므로 실제 발화의 분리 품질을 확인한 결과로 해석하지 않는다.
+
+로컬 WAV→DirectML→실제 CABLE Input→CABLE Output 캡처 검사에서는 재생/캡처 상관계수 0.99969, 캡처 RMS 약 0.00826이었다. 이 실행의 소프트웨어 입력→케이블 캡처 상관 지연은 약 215 ms, 콜백 시각 기준 불확실성은 약 10 ms다. 앱의 ADC→DAC 추정에는 케이블 뒤쪽 전달 지연이 포함되지 않으므로 두 수치는 다르다. 물리 마이크 발화와 CABLE Output을 같은 시간축으로 녹음한 음향 지연은 아직 확인하지 않았다.
+
+### 이슈 #1: CPU INT8 8 ms 지연
+
+CPU INT8, 8 ms 청크, 추가 버퍼 0 ms, clarity 켬, denoise 끔으로 fifine→VB-CABLE을 65초씩 검사했다. 최종 2스레드 검사의 추론 p50/p95는 약 4.08/4.52 ms, ADC→DAC 추정 p50/p95는 45.66/48.75 ms였다. 입력 큐 폐기·출력 폐기·장치 underflow는 0이며 앱 underrun 3회의 총 부족분은 100샘플(약 2.08 ms)이었다. 부분 출력 보존 전에는 비슷한 지연에서 1,340샘플을 폐기했다. 1스레드 비교에서는 추론 5.19/5.95 ms, 지연 52.88/56.08 ms로 개선되지 않아 기존 2스레드 설정을 유지했다. 설정 파일은 수정하지 않았다. 05 clarity 필터 계수도 수정하지 않았다.
+
+마이크와 출력 콜백은 모두 480샘플(10 ms), PortAudio 보고 스트림 지연은 각각 22 ms였다. 요청 지연을 10/5/3 ms로 낮춰도 이 값은 같았다. 콜백을 128/240샘플로 나누어도 장치 지연 보고값은 같았다. IAudioClient3 조회 결과 fifine 마이크의 최소 공유 주기는 10 ms, CABLE Input 재생은 약 2.67 ms, CABLE Output 캡처는 10 ms였다. 현재 PortAudio 경로에서 30 ms 후반대 지연 달성은 확인하지 못했다. 지원 주기 조회만으로 짧은 주기에서의 실제 동작이나 음향 지연 개선을 주장하지 않는다. [IAudioClient3 주기 조회 정의](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient3).
+
+### 재현 명령과 자동 테스트
+
+Windows에서는 `requirements-windows.txt`와 `pytest`를 사용한다. 아래 명령은 저장소 루트에서 실행한다. `--reference`와 `--input`을 생략하면 합성 입력으로 동작하며 음질 평가를 의미하지 않는다.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$env:PYTHONUTF8 = '1'
+$env:VOXDESK_TEST_MODELS = (Resolve-Path models).Path
+$env:VOXDESK_TEST_DIRECTML = '1'
+
+# 실제 고정 ONNX + 정확히 24 ms 완료 + 32 ms 청크 + 10 ms 콜백
+& $py scripts/diagnose_live.py --mode deterministic --device cpu --fixed-cpu --seconds 2 --simulate-ms 24 --dac-ms 5 --json build/scheduler.json
+
+# 실제 DirectML, 벽시계로 10 ms마다 공급; --reference/--input에 로컬 WAV 지정 가능
+& $py scripts/diagnose_live.py --device gpu --seconds 6 --profile build/dml --json build/live-path.json
+
+# DXGI 순서 및 공유 모드 지원 주기 조회 (장치를 열거나 변경하지 않음)
+& $py scripts/probe_audio_periods.py --json build/windows-inventory.json
+
+# 실제 앱과 같은 시작 검사·watchdog·fallback까지 포함
+# 장치 인덱스는 다음 명령으로 먼저 확인한다.
+& $py -c "from voxdesk.engine import devices; print(devices())"
+$ref = 'C:\local\reference.wav'
+& $py scripts/diagnose_live.py --mode live --reference $ref --device gpu --chunk-ms 8 --buffer-ms 0 --inlet 26 --outlet 23 --seconds 65 --json build/device-live.json
+
+# 같은 입력으로 실제 파일 분리 CPU/DirectML 비교. 오디오는 지정한 로컬 폴더에만 저장.
+$inputWav = 'C:\local\input.wav'
+& $py scripts/diagnose_live.py --mode file --reference $ref --input $inputWav --save-audio-dir samples-local/comparison --json build/file-comparison.json
+
+# 실제 케이블 전달 검사 (8초, 메모리에서만 캡처)
+& $py scripts/diagnose_live.py --mode cable --reference $ref --input $inputWav --device gpu --outlet 23 --monitor 27 --seconds 8 --json build/cable.json
+
+& $py -m pytest tests/test_engine.py tests/test_directml.py tests/test_playout_timing.py tests/test_diagnostics.py -q
+```
+
+`hardware` 모드는 시작 probe/watchdog을 제외하고 단일 파이프라인을 격리해 검사하며, `live`는 앱의 실제 자동 복구 경로까지 검사한다. fallback 발생 시 최종 제공자, 이유, 관찰한 제공자/상태가 JSON에 남는다. 기본 진단은 음성 파일을 저장하지 않는다. 기존 Diagnostics.cmd의 ABI smoke test와 별도로 위 명령이 실제 고정 프레임·출력 버퍼·playout을 실행한다.
+
+관련 엔진/DirectML/진단 테스트 79개 통과. 부분 출력 보존을 포함한 실제 모델·RNNoise·진단 테스트 27개도 통과했다. 최종 전체 테스트는 148개 통과, 3개 생략, 1개 실패였다. 실패는 변경 전에도 존재한 `test_first_run_download_button_and_offline_reopen`의 Windows 오프스크린 UI 행 겹침 검사다. 생략은 한국어 혼합 WAV UI 테스트, 네이티브 C 컴파일러 검사, 공식 VB-CABLE ZIP 검사다. RNNoise DLL은 기존 로컬 설치본을 사용했다. 실제 발화의 청취 평가, 물리 마이크/케이블 동시 두 트랙 음향 지연, Discord 수신 측 검증은 수행하지 않았다.

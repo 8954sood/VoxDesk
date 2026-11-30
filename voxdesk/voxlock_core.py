@@ -4,6 +4,7 @@
 Streaming and file mode give the same output: only the LSTM state crosses frames, and it is carried over.
 """
 import warnings
+import time
 from pathlib import Path
 import numpy as np
 import onnxruntime as ort
@@ -41,7 +42,8 @@ def load_audio(path):
     return (soxr.resample(x, sr, SR) if sr != SR else x).astype(np.float32)
 
 class VoxLock:
-    def __init__(self, model_dir, precision="int8", threads=1, providers=None, *, fixed_frames=None):
+    def __init__(self, model_dir, precision="int8", threads=1, providers=None, *, fixed_frames=None,
+                 profile_prefix=None):
         if precision not in PRECISIONS:
             raise ValueError(f"Invalid precision: {precision}")
         if fixed_frames is not None and (type(fixed_frames) is not int or fixed_frames < 1):
@@ -66,6 +68,9 @@ class VoxLock:
         if fixed_frames is not None:
             fixed_samples = NFFT + (fixed_frames - 1) * HOP
             so.add_free_dimension_override_by_name("S", fixed_samples)
+        if profile_prefix is not None:
+            so.enable_profiling = True
+            so.profile_file_prefix = str(profile_prefix)
         self.chunk = ort.InferenceSession(str(model_dir / f"{names[1]}.onnx"), so, providers=providers)
         self.chunk.disable_fallback()
         if providers[0] not in self.chunk.get_providers():
@@ -107,6 +112,7 @@ class Stream:
         self.ola = np.zeros(NFFT, np.float32); self.env = np.zeros(NFFT, np.float32)
         self.dropped = 0                           # leading padded samples still to drop from the output
         self.n_in = self.n_out = 0
+        self.last_inference_ms = []
 
     def _run(self, frames_per_run):
         out = []
@@ -116,7 +122,9 @@ class Stream:
             # Wait for complete batches so synthetic padding never advances h/c.
             k = fixed or min(frames_per_run, 1 + (len(self.buf) - NFFT) // HOP)
             seg = self.buf[: (k - 1) * HOP + NFFT]
+            started = time.perf_counter()
             fr, self.h, self.c = self.vl.chunk.run(None, {"wav": seg[None], **self.voice, "h": self.h, "c": self.c})
+            self.last_inference_ms.append(1000 * (time.perf_counter() - started))
             ola = np.concatenate([self.ola, np.zeros(k * HOP, np.float32)])
             env = np.concatenate([self.env, np.zeros(k * HOP, np.float32)])
             for j in range(k):
@@ -132,6 +140,7 @@ class Stream:
     def push(self, chunk, frames_per_run=100):
         """Return ready isolated audio. Fixed batches can wait up to one extra batch minus one hop."""
         chunk = np.asarray(chunk, np.float32)
+        self.last_inference_ms = []
         self.n_in += len(chunk)
         if self.buf is None:
             self.head = np.concatenate([self.head, chunk])
