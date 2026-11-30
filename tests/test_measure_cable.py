@@ -1,7 +1,35 @@
 import numpy as np
 import pytest
 
-from scripts.measure_cable import RATE, detect, feed_microphone_clock, result_code
+from scripts.measure_cable import RATE, detect, feed_microphone_clock, result_code, trace_marker
+
+
+def test_stage_timing_uses_the_callback_containing_the_same_sample():
+    rng = np.random.default_rng(59)
+    template = rng.normal(size=1200).astype("float32")
+    wave = np.zeros(RATE, np.float32)
+    wave[5000:6200] = template
+    render_ends = np.arange(95, RATE, 96)
+    reader_ends = np.arange(479, RATE, 480)
+    # Callback time is shared by all samples in its packet, even if the
+    # best match begins partway through that packet.
+    render = (wave, render_ends, 2 + (render_ends + 1) / RATE)
+    reader = (wave, reader_ends, 2.040 + (reader_ends + 1) / RATE)
+    sent = 2.05
+    hit = detect(*reader, template, sent, with_index=True)
+    stages = trace_marker(render, reader, template, sent, hit)
+    assert stages["render_match"] and stages["reader_render_match"]
+    assert stages["input_to_render_ms"] == pytest.approx(56.)
+    assert stages["render_to_reader_ms"] == pytest.approx(44.)
+    assert hit["reader_callback_ms"] == pytest.approx(100.)
+
+    silent_reader = (np.zeros_like(wave), *reader[1:])
+    missing = detect(*silent_reader, template, sent, with_index=True)
+    stages = trace_marker(render, silent_reader, template, sent, missing)
+    assert stages["render_match"] and not stages["reader_render_match"]
+    assert "render_to_reader_ms" not in stages
+    silent = trace_marker(render, reader, np.zeros_like(template), sent, {"valid": False})
+    assert not silent["render_match"] and "input_to_render_ms" not in silent
 
 
 @pytest.mark.parametrize(("changes", "limit", "expected"), [

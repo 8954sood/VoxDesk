@@ -19,7 +19,7 @@ RATE = engine.RATE
 PACKET = 480
 
 
-def detect(wave, positions, arrivals, template, sent):
+def detect(wave, positions, arrivals, template, sent, *, with_index=False):
     start = int(np.interp(sent - .025, arrivals, positions))
     end = int(np.interp(sent + .6, arrivals, positions)) + len(template)
     region = wave[start:end]
@@ -43,8 +43,31 @@ def detect(wave, positions, arrivals, template, sent):
     packet = int(np.searchsorted(positions, sample))
     lag = arrivals[packet] - sent
     sample_lag = float(np.interp(sample, positions, arrivals) - sent)
-    return {"reader_callback_ms": round(1000 * lag, 2), "interpolated_ms": round(1000 * sample_lag, 2),
-            "correlation": round(corr, 4), "valid": corr >= .85 and lag >= 0}
+    result = {"reader_callback_ms": round(1000 * lag, 2), "interpolated_ms": round(1000 * sample_lag, 2),
+              "correlation": round(corr, 4), "valid": corr >= .85 and lag >= 0}
+    if with_index:
+        result["sample_index"] = sample
+    return result
+
+
+def trace_marker(render, capture, template, sent, hit):
+    """Measure both stages on the same marker, at the actual render callback."""
+    emitted = detect(*render, template, sent, with_index=True)
+    result = {"render_vs_file": emitted.get("correlation"), "render_match": emitted["valid"]}
+    if "sample_index" not in emitted:
+        return result
+    start = emitted["sample_index"]
+    live = render[0][start:start + len(template)]
+    received = detect(*capture, live, sent, with_index=True)
+    result["reader_vs_render"] = received.get("correlation")
+    result["reader_render_match"] = received["valid"]
+    if (hit["valid"] and emitted["valid"] and received["valid"]
+            and abs(received["sample_index"] - hit["sample_index"]) <= 1):
+        upstream = emitted["reader_callback_ms"]
+        downstream = round(hit["reader_callback_ms"] - upstream, 2)
+        if downstream >= 0:
+            result.update(input_to_render_ms=upstream, render_to_reader_ms=downstream)
+    return result
 
 
 def feed_microphone_clock(pipe, inlet, outlet, raw):
@@ -140,6 +163,18 @@ def measure(args):
                                        replace(cfg, device="cpu"), output_rate=RATE)
     live = engine.LiveEngine(args.models)
     pipe, _ = live._prepare_pipeline(voice, cfg, live._generation)
+    trace = getattr(args, "trace_render", False)
+    render_blocks, render_times = [], []
+    if trace:
+        playout = pipe.playout
+
+        def trace_playout(data, count, timing, status):
+            playout(data, count, timing, status)
+            if pipe.armed:
+                render_blocks.append(data[:, 0].copy())
+                render_times.append(time.perf_counter())
+
+        pipe.playout = trace_playout
     frames, arrivals, flags = [], [], []
     microphone = devices.get(args.microphone) if getattr(args, "microphone", None) is not None else None
     if getattr(args, "microphone", None) is not None and (
@@ -162,6 +197,10 @@ def measure(args):
         raise RuntimeError("No audio callbacks arrived from the selected recording device.")
     positions = np.cumsum([len(x) for x in frames]) - 1
     wave = np.concatenate(frames)
+    render = None
+    if render_blocks:
+        render = (np.concatenate(render_blocks), np.cumsum([len(x) for x in render_blocks]) - 1, render_times)
+        render_blocks.clear()
     results = []
     for start, path, utterance in markers:
         length = min(8640, len(utterance))
@@ -170,7 +209,13 @@ def measure(args):
         pos = start + min(offset, len(utterance) - length)
         packet = int(np.searchsorted(sent_positions, pos, side="right") - 1)
         sent = sent_times[packet] + (pos - sent_positions[packet]) / RATE
-        results.append(dict(clip=path.name, **detect(wave, positions, arrivals, gold[pos:pos + length], sent)))
+        template = gold[pos:pos + length]
+        hit = detect(wave, positions, arrivals, template, sent, with_index=trace)
+        if trace:
+            hit["stages"] = (trace_marker(render, (wave, positions, arrivals), template, sent, hit)
+                             if render is not None else {"render_match": False, "reason": "no_render_callbacks"})
+            hit.pop("sample_index", None)
+        results.append(dict(clip=path.name, **hit))
     valid = [r["reader_callback_ms"] for r in results if r and r["valid"]]
     silent = sum(r.get("reason") == "silent_reference" for r in results)
     expected = "DmlExecutionProvider" if args.engine == "gpu" else "CPUExecutionProvider"
@@ -214,6 +259,7 @@ if __name__ == "__main__":
     parser.add_argument("--chunk-ms", type=int, choices=[8, 16], default=8)
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--repeat", type=int, default=6)
+    parser.add_argument("--trace-render", action="store_true", help="Match each marker at the render callback and at the receiving endpoint.")
     parser.add_argument("--max-p95-ms", type=float, help="Fail if the measured receiving callback p95 exceeds this limit.")
     args = parser.parse_args()
     if args.list:
