@@ -140,8 +140,8 @@ def measure(args):
     if not out.outputs or not reader.inputs or "WASAPI" not in reader.api.upper():
         raise ValueError("Select a virtual render device and its WASAPI recording endpoint.")
     cfg = engine.EngineConfig(device=args.engine, precision=args.precision, threads=args.threads,
-                              chunk_ms=args.chunk_ms, buffer_ms=0, clarity=False, denoise=True,
-                              short_output_period=True, low_latency_denoise=args.low_latency)
+                              chunk_ms=args.chunk_ms, buffer_ms=0, clarity=getattr(args, "clarity", False),
+                              denoise=True, short_output_period=True, low_latency_denoise=args.low_latency)
     voice = engine.prepare_reference([args.reference])
     paths = args.speech if isinstance(args.speech, list) else [args.speech]
     utterances = [engine.read_audio(path, RATE) for path in paths]
@@ -222,7 +222,7 @@ def measure(args):
     return {"output": out.name, "reader": reader.name, "engine_requested": args.engine,
             "input_clock": microphone.name if microphone else "10 ms timer",
             "input_anchor": "callback arrival minus packet duration plus sample offset",
-            "precision": cfg.precision, "low_latency_denoise": cfg.use_low_latency_denoise,
+            "precision": cfg.precision, "clarity": cfg.clarity, "low_latency_denoise": cfg.use_low_latency_denoise,
             "threads": cfg.threads, "chunk_ms": cfg.chunk_ms, "provider_match": diagnostics["provider"] == expected,
             "provider": diagnostics["provider"], "diagnostics": diagnostics, "monitor_flags": flags,
             "reader_packet_frames_p50": int(np.median([len(frame) for frame in frames])),
@@ -257,6 +257,7 @@ if __name__ == "__main__":
     parser.add_argument("--precision", choices=engine.PRECISIONS, default="int8")
     parser.add_argument("--low-latency", action="store_true", help="Use early VoxLock synthesis with standard DeepFilterNet3.")
     parser.add_argument("--chunk-ms", type=int, choices=[8, 16], default=8)
+    parser.add_argument("--clarity", action="store_true", help="Enable the clarity filter in both the live path and file reference.")
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--repeat", type=int, default=6)
     parser.add_argument("--trace-render", action="store_true", help="Match each marker at the render callback and at the receiving endpoint.")

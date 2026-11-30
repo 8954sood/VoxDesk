@@ -172,6 +172,8 @@ Windows에서 VoxDesk의 출력 장치로 `Output (VB-Audio Point) · WDM-KS`를
 
 VAC Lite가 설치된 PC에서는 VoxDesk에서 `Line Out (Virtual Cable 1) · WDM-KS`를, 수신 앱에서 녹음 장치 `Line 1 (Virtual Audio Cable)`을 선택한다. VB-CABLE과 VAC Lite는 다른 드라이버다. VoxDesk는 VAC 드라이버를 포함하지 않는다. 설치 파일과 이용 조건은 [VAC 공식 배포 페이지](https://vac.muzychenko.net/en/download.htm)에서 확인할 수 있다.
 
+Windows 11에서 VAC Lite 4.71 설치 기본값, 48 kHz, WDM-KS 240프레임과 일반 WASAPI 수신으로 Fast.2를 측정했다. 같은 합성 단어 12개를 FIFINE 마이크 콜백에 넣었을 때 CPU INT8 2스레드의 수신 p95는 VB-CABLE 114.1 ms, VAC 82.9 ms였다. RTX 5070 Ti의 DirectML FP16은 각각 109.0 ms와 78.1 ms였다. 네 회차 모두 12/12개를 검출했다. 선명도 05를 켜고 VAC에서 24개로 늘리면 DirectML FP16은 24/24개에 82.3 ms였다. CPU INT8은 23/24개에 84.5 ms, 스트림을 다시 열어 24/24개에 84.1 ms였다. 헤드폰을 Windows 기본 재생으로 설정하고 스트림을 새로 연 최종 24개 시험에서도 모두 검출했다. CPU INT8은 p95 84.4 ms, DirectML FP16은 80.6 ms였다. 시스템 기본 재생이 Line 1이면 다른 앱의 소리도 가상 마이크에 들어갈 수 있으니 실제 듣는 장치를 확인한다.
+
 ```powershell
 python scripts/measure_cable.py --list
 python scripts/measure_cable.py --models models --speech speech.wav --reference enrollment.wav --output 29 --reader 27 --engine gpu --repeat 10
@@ -206,6 +208,8 @@ CPU를 4스레드로만 바꾼 WDM-KS에서는 18/18 검출, p50 126.0ms, p95 13
 .\runtime\python.exe .\app\measure_cable.py --list
 .\runtime\python.exe .\app\measure_cable.py --low-latency --engine cpu --precision int8 --threads 2 --reference ref.wav --speech word1.wav --speech word2.wav --models "$env:LOCALAPPDATA\VoxDesk-DeepFilterNet3-Fast\models" --microphone 26 --output 29 --reader 27 --repeat 6
 ```
+
+선명도 05를 사용하는 경우 `--clarity`를 추가하면 파일 기준과 실시간 경로에 같은 보정을 적용한다.
 
 같은 정밀도의 DirectML은 `--engine gpu --precision int8 --threads 1`로 비교한다. `--low-latency`를 빼면 표준 합성으로 측정한다. `reader_callback_ms`는 입력 블록의 샘플 시각부터 실제 수신 앱 콜백까지의 시간이다. `provider_match`, 검출/전체 개수, 상관, 입력 누락, 오래된 출력 폐기, 재생 부족, 장치 언더런을 지연과 함께 확인한다.
 
