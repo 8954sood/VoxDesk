@@ -7,9 +7,11 @@ from pathlib import Path
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import numpy as np
 import onnxruntime as ort
 
@@ -89,13 +91,23 @@ def devices(refresh=False):
         return _device_rows(sd)
 
 
+def _ks_render_period(name):
+    if name.casefold().endswith("(vb-audio point)"):
+        return 96
+    if re.search(r"\(virtual cable \d+\)$", name, re.I):
+        return 240
+    return None
+
+
 def _device_rows(sd):
     hosts = sd.query_hostapis()
     out = []
     for index, d in enumerate(sd.query_devices()):
         api = hosts[d["hostapi"]]["name"]
         if sys.platform == "win32" and "WASAPI" not in api.upper():
-            continue
+            if not ("WDM-KS" in api.upper() and d["max_output_channels"] >= 2
+                    and _ks_render_period(d["name"])):
+                continue
         if d["max_input_channels"] or d["max_output_channels"]:
             out.append(Device(index, d["name"], d["max_input_channels"],
                               d["max_output_channels"], api, d["default_samplerate"]))
@@ -640,6 +652,24 @@ class _Pipeline:
             raise ValueError("Unknown output backend")
         sd = _sd()
         callback = callback or self.playout
+        if "WDM-KS" in outlet.api.upper():
+            if backend == "wasapi":
+                raise ValueError("WASAPI 출력을 사용하려면 CABLE Input을 선택해 주세요.")
+            # The PortAudio KS backend may return unusable DAC timestamps.
+            # Estimate DAC lead from the negotiated stream latency in the callback clock.
+            period = _ks_render_period(outlet.name)
+            if period is None:
+                raise ValueError("지원되지 않는 WDM-KS 출력 장치입니다.")
+            lead = period / RATE
+            def render(data, frames, timing, status):
+                now = time.perf_counter()
+                callback(data, frames, SimpleNamespace(currentTime=now, outputBufferDacTime=now + lead), status)
+            stream = sd.OutputStream(device=outlet.index, channels=min(outlet.outputs, 2), callback=render,
+                                     samplerate=RATE, blocksize=0, dtype="float32", latency=lead)
+            lead = float(stream.latency)
+            self.output_backend = {"backend": "WDM-KS", "requested_frames": period, "stream_latency_s": lead,
+                                   "clock": "callback + reported output latency"}
+            return stream
         cfg = self.cfg
         cpu = cfg.device != "gpu"
         compatible = ((cfg.chunk_ms == 8 and (cpu or cfg.denoise)) or
@@ -649,8 +679,11 @@ class _Pipeline:
         if backend == "wasapi" or (backend == "auto" and native):
             try:
                 from .wasapi import SharedOutput
+                # VAC Lite advertises a 1 ms shared period that can distort
+                # the signal with its default cable interrupt interval.
+                period = 240 if outlet.name.casefold().endswith("(virtual audio cable)") else 0
                 output = SharedOutput(name=outlet.name, samplerate=RATE,
-                    channels=min(outlet.outputs,2),callback=callback,on_error=self.fail)
+                    channels=min(outlet.outputs,2),callback=callback,on_error=self.fail,period_frames=period)
                 self.output_backend = output.info
                 return output
             except (OSError, ValueError, TimeoutError) as exc:

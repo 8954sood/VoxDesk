@@ -63,6 +63,13 @@ MIC = engine.Device(1, "microphone", 1, 0, "Windows WASAPI", 48000)
 CFG = engine.EngineConfig(device="cpu", chunk_ms=8, buffer_ms=0, short_output_period=True)
 
 
+@pytest.mark.parametrize("name,period", [(OUT.name, 0), ("Line 1(Virtual Audio Cable)", 240)])
+def test_selects_shared_period_for_the_cable_driver(streams, name, period):
+    p = engine._Pipeline(FakeModel(), None, CFG)
+    stream = p.open_output(replace(OUT, name=name))
+    assert stream.kwargs["period_frames"] == period
+
+
 @pytest.mark.parametrize(
     "cfg,kind",
     [
@@ -157,3 +164,34 @@ def test_audio_threads_restore_switch_interval_after_last_close(monkeypatch):
     assert interval == [0.001]
     wasapi._audio_gil(False)
     assert interval == [0.005]
+
+
+@pytest.mark.parametrize("name,period", [("Output (VB-Audio Point)", 96), ("Line Out (Virtual Cable 1)", 240)])
+def test_wdmks_pin_uses_its_selected_index_and_estimates_dac_time(monkeypatch, name, period):
+    received = []
+    def output(**kwargs):
+        assert kwargs["device"] == 71 and kwargs["latency"] == period / engine.RATE
+        assert "extra_settings" not in kwargs
+        received.append(kwargs["callback"])
+        return SimpleNamespace(latency=.003)
+    monkeypatch.setattr(engine, "_sd", lambda: SimpleNamespace(OutputStream=output))
+    p = engine._Pipeline(FakeModel(), None, CFG)
+    pin = engine.Device(71, name, 0, 2, "Windows WDM-KS", 48000)
+    observed = []
+    p.open_output(pin, callback=lambda data, n, t, status: observed.append(t.outputBufferDacTime - t.currentTime))
+    received[0](None, 96, SimpleNamespace(currentTime=0, outputBufferDacTime=-100), None)
+    assert observed == pytest.approx([.003])
+    assert p.output_backend["backend"] == "WDM-KS"
+
+
+def test_only_virtual_render_pin_is_added_to_wasapi_choices(monkeypatch):
+    sd = SimpleNamespace(query_hostapis=lambda: [{"name": "Windows WDM-KS"}, {"name": "Windows WASAPI"}],
+                         query_devices=lambda: [dict(hostapi=api, name=name, max_input_channels=ins,
+                                                     max_output_channels=outs, default_samplerate=48000)
+                                               for api, name, ins, outs in [
+                                                   (0, "Headphones", 0, 2),
+                                                   (0, "CABLE Output (VB-Audio Point)", 16, 0),
+                                                   (0, "Output (VB-Audio Point)", 0, 16),
+                                                   (1, "physical microphone", 1, 0)]])
+    monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="win32"))
+    assert [d.index for d in engine._device_rows(sd)] == [2, 3]

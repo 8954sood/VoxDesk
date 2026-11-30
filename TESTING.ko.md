@@ -165,3 +165,33 @@ $cable = @('--mode','cable','--input',$wav,'--outlet','23','--monitor','27','--s
 | 짧은 주기 (128프레임) | 68.2 / 66.1 ms | 97.0 / 90.0 ms | 512 / 128 |
 
 네 번 모두 입력·출력 폐기와 장치 underflow는 0이었다. 분리 출력과 케이블 수신 신호의 상관은 모두 0.998 이상이었다. 원본 WAV와 케이블 수신 신호는 네 번 중 세 번의 상관이 낮아 종단 지연 비교에서 제외했다.
+
+#### DeepFilterNet3에서 실제 수신 앱까지의 지연
+
+Windows에서 VoxDesk의 출력 장치로 `Output (VB-Audio Point) · WDM-KS`를 선택할 수 있다. 게임이나 통화 앱의 마이크는 `CABLE Output`을 선택한다. 기존 WASAPI 출력도 같은 장치 목록에서 선택할 수 있다.
+
+VAC Lite가 설치된 PC에서는 VoxDesk에서 `Line Out (Virtual Cable 1) · WDM-KS`를, 수신 앱에서 녹음 장치 `Line 1 (Virtual Audio Cable)`을 선택한다. VB-CABLE과 VAC Lite는 다른 드라이버다. VoxDesk는 VAC 드라이버를 포함하지 않는다. 설치 파일과 이용 조건은 [VAC 공식 배포 페이지](https://vac.muzychenko.net/en/download.htm)에서 확인할 수 있다.
+
+```powershell
+python scripts/measure_cable.py --list
+python scripts/measure_cable.py --models models --speech speech.wav --reference enrollment.wav --output 29 --reader 27 --engine gpu --repeat 10
+```
+
+출력과 수신 장치 번호는 PC마다 다르므로 첫 명령의 목록에서 확인한다. CPU와 비교할 때는 같은 음성·등록 파일로 `--engine cpu`를 쓴다. 포터블에서는 `python scripts/measure_cable.py` 대신 `.\runtime\python.exe .\app\measure_cable.py`를 쓰고 `--models`에 설치한 모델 폴더를 지정한다.
+
+검사는 로컬 음성을 10ms 마이크 블록으로 모사해 실제 분리 엔진과 가상 케이블로 보낸다. 실행 중에는 해당 케이블을 사용하는 앱에 테스트 음성이 들어간다. 출력 JSON의 p50·p95는 모사한 입력 샘플 시각부터 해당 샘플을 받은 WASAPI 콜백까지의 시간이다. 파형 상관 0.85 이상인 표식만 집계하므로 검출 수, 요청·실제 엔진, 입력 드롭, 재생 부족 및 장치 underrun도 함께 확인한다. 실제 마이크 하드웨어와 게임의 추가 버퍼는 측정 범위 밖이다.
+
+등록 음성과 입력 음성의 조합이 정상적으로 무음을 만들면 `silent_reference`로 표시한다. 모든 기준 표식이 무음인 실행은 종료 코드 2로 끝나며 지연을 계산할 수 없다. 기준 음성은 있지만 수신 데이터가 무음인 경우는 `silent_capture`로 구분한다.
+
+Windows 11과 RTX 5070 Ti에서 같은 합성 음성, INT8·8ms·버퍼 0, 추론 스레드 1개, 표준 DeepFilterNet3, 선명도 끔으로 측정했다. VB-CABLE은 48kHz·3,072샘플이었다. 아래 네 조건 모두 입력 드롭, 오래된 출력 폐기, 장치 underrun은 0이었다. 재생 부족은 이미 준비된 출력 큐에서 요청한 수만큼 샘플을 꺼내지 못한 수량이다.
+
+| 엔진 | 출력 | 수신 p50 / p95 | 검출 | 재생 부족 샘플 |
+|---|---|---:|---:|---:|
+| CPU | 짧은 WASAPI | 155.8 / 157.0 ms | 6/6 | 0 |
+| CPU | WDM-KS | 128.9 / 136.7 ms | 18/18 | 2 |
+| DirectML | 짧은 WASAPI | 158.1 / 159.4 ms | 6/6 | 128 |
+| DirectML | WDM-KS | 130.2 / 140.5 ms | 18/18 | 768 |
+
+모든 표식의 상관은 0.999 이상이었다. RTX와 CPU를 쓰는 양쪽에서 가상 출력 경로를 바꿨을 때의 차이가 추론 엔진 사이의 차이보다 컸다.
+
+CPU를 4스레드로만 바꾼 WDM-KS에서는 18/18 검출, p50 126.0ms, p95 133.0ms, 재생 부족 288샘플이었다. 별도 고정 프레임 추론 실행의 프로세스별 Windows GPU 카운터를 DXGI 어댑터와 대조해 RTX 5070 Ti 사용을 확인했다.

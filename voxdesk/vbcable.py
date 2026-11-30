@@ -67,6 +67,11 @@ def supported():
     return sys.platform == "win32" and c.sizeof(c.c_void_p) == _x64only
 
 
+def is_ks_render(device):
+    return ("WDM-KS" in device.api.upper() and device.outputs >= 2 and
+            device.name.casefold().endswith("(vb-audio point)"))
+
+
 def endpoints(devices):
     """Match only the base cable's standard pair, not A/B, 16ch or lookalikes."""
     render, capture = [], []

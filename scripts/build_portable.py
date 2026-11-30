@@ -94,6 +94,7 @@ def main():
     app=stage/"app"; app.mkdir()
     shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll"))
     shutil.copy2(ROOT/"scripts"/"run.py",app/"run.py")
+    shutil.copy2(ROOT/"scripts"/"measure_cable.py",app/"measure_cable.py")
     shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
     shutil.copy2(ROOT/"README.ko.md",stage/"README.ko.md")

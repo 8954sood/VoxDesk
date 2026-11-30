@@ -2308,7 +2308,7 @@ class MainWindow(QMainWindow):
             return "가상 마이크 설치가 끝날 때까지 기다려 주세요."
         out = self.selected_output()
         render, capture = vbcable.endpoints(self.device_map)
-        if out and (self.output.currentData() not in render or capture):
+        if out and (capture or (self.output.currentData() not in render and not vbcable.is_ks_render(out))):
             return ""
         if self.cable_restart_required:
             return "가상 마이크를 사용하려면 PC를 다시 시작하세요."
@@ -2544,7 +2544,8 @@ class MainWindow(QMainWindow):
                 self.cable_state = "registered"
             self.device_map = endpoint_keys(rows)
             ins = [(d.name, k) for k, d in self.device_map.items() if d.inputs > 0 and not VIRTUAL.search(d.name)]
-            outs = [(d.name, k) for k, d in self.device_map.items() if d.outputs > 0 and VIRTUAL.search(d.name)]
+            outs = [(f"{d.name} · WDM-KS" if "WDM-KS" in d.api.upper() else d.name, k)
+                    for k, d in self.device_map.items() if d.outputs > 0 and VIRTUAL.search(d.name)]
             outs.sort(key=lambda row: (not bool(re.search(r"cable input", row[0], re.I)), row[0].casefold()))
             in_prev = self.settings.input_device
             out_prev = self.settings.output_device
@@ -2633,8 +2634,11 @@ class MainWindow(QMainWindow):
         self.route_hint.setText("내 마이크  →  음성 분리  →  가상 마이크" if inp and out else
                                 "내 마이크  →  음성 분리  →  출력 연결 필요")
         render, capture = vbcable.endpoints(self.device_map)
-        if out and any(self.device_map[key] is out for key in render) and capture:
+        if (out and capture and
+                (any(self.device_map[key] is out for key in render) or vbcable.is_ks_render(out))):
             self.route_detail.setText("Discord 입력에서 CABLE Output을 선택하세요.")
+        elif out and (line := re.search(r"\(virtual cable (\d+)\)$", out.name, re.I)):
+            self.route_detail.setText(f"Discord·게임 입력에서 Line {line[1]} (Virtual Audio Cable)을 선택하세요.")
         elif out:
             self.route_detail.setText("Discord·게임에서는 연결한 가상 장치의 녹음 쪽을 선택하세요.")
         else:
