@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+zig_bin="${ZIG:-zig}"
+"$zig_bin" rc /I . /FO build/VoxDesk.res scripts/launcher.rc
+"$zig_bin" cc -target x86_64-windows-gnu -Os -municode -Wl,--subsystem,windows \
+    scripts/launcher.c build/VoxDesk.res -luser32 -lshell32 -o build/VoxDesk.exe

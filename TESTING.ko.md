@@ -22,3 +22,5 @@
 2. **VB-CABLE 설치**를 눌러 먼저 앱 확인에서 거절한다. 다시 눌러 앱 확인 후 Windows UAC에서 취소한다. 둘 다 설치되지 않아야 한다.
 3. 설치를 승인한다. VB-Audio 설치 창의 **Install Driver** 버튼을 추가로 누르지 않고 진행되는지 확인한다. Windows 자체의 보안 확인은 검토 후 승인하고, 필요한 경우 재부팅한다. 이후 VoxDesk에 **CABLE Input**이 잡히는지, Discord에서 **CABLE Output**이 입력 후보에 나타나는지 확인한다. Windows 기본 출력이 예상과 다르면 실제 헤드셋을 다시 고른다.
 4. VB-CABLE이 이미 설치된 PC에서는 설치 버튼이 비활성화되고, 이전에 선택한 다른 가상 출력은 그대로인지 확인한다. 모델 선택과 설치는 케이블 유무와 관계없이 작동해야 한다.
+
+- 런처 아이콘만 다시 빌드: `bash scripts/build_launcher.sh` (Zig; `ZIG`로 경로 지정 가능). `scripts/launcher.rc`가 앱과 동일한 `voxdesk/assets/icons/voxdesk.ico`를 EXE에 넣는다. 디자인 원본은 같은 폴더의 SVG이며, 바꾼 뒤 PySide6 환경에서 `python scripts/render_icon.py`로 ICO를 다시 생성한다.

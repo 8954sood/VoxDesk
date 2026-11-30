@@ -753,3 +753,19 @@ def test_engine_card_shows_effective_config_not_unsaved_draft(desk, app):
     assert "추론 청크 8 ms" in prefs.preset_summary.text()
     wait(app, lambda: w.model_event is None)
     hub.reject()
+
+
+def test_brand_icon_loads_at_shell_and_tray_sizes(desk):
+    from PySide6.QtCore import QSize
+
+    w, _, _ = desk
+    icon = w.windowIcon()
+    assert not icon.isNull()
+    sizes = {size.width() for size in icon.availableSizes()}
+    assert {16, 24, 32, 48, 256} <= sizes
+    for size in (16, 32, 256):
+        image = icon.pixmap(QSize(size, size)).toImage()
+        assert image.width() == size
+        assert image.pixelColor(0, 0).alpha() == 0
+        assert any(image.pixelColor(x, size // 2).name() == "#b1e453" for x in range(size))
+    assert w.tray.icon().cacheKey() == icon.cacheKey()

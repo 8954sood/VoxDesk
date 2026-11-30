@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QAbstractNativeEventFilter, QLockFile, QObject, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
     QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -145,18 +145,7 @@ def apply_theme(app, name):
 
 
 def app_icon() -> QIcon:
-    pix = QPixmap(64, 64)
-    pix.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pix)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#315dbb"))
-    painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    painter.setBrush(QColor("#f4f7ff"))
-    for x, span in ((15, 12), (23, 23), (31, 34), (39, 23), (47, 12)):
-        painter.drawRoundedRect(x, 32 - span // 2, 4, span, 2, 2)
-    painter.end()
-    return QIcon(pix)
+    return QIcon(str(Path(__file__).with_name("assets") / "icons" / "voxdesk.ico"))
 
 
 def endpoint_keys(device_list):
