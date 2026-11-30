@@ -325,8 +325,12 @@ class Preferences(QObject):
         self.clarity = QCheckBox("음성 선명도 보정")
         self.clarity.setToolTip("비교 샘플 05: 입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다. 끄면 기존 필터를 사용합니다.")
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
+        self.short_output_period = QCheckBox("짧은 WASAPI 출력 주기 (CPU · INT8 · 8 ms · 버퍼 0)")
+        self.short_output_period.setToolTip("가상 출력 장치의 최소 공유 주기를 사용합니다. 끊김이 늘면 꺼 주세요.")
+        self.short_output_period.setVisible(sys.platform == "win32")
         self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,
-                                 self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm)
+                                 self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm,
+                                 self.short_output_period)
         self.general = QWidget()
         self.processing = QWidget()
         general = QVBoxLayout(self.general)
@@ -374,6 +378,7 @@ class Preferences(QObject):
             ("추론 청크", self.chunk), ("추가 버퍼", self.buffer),
         ]))
         ev.addWidget(muted("Auto는 CPU를 사용해요. 분리가 끊기면 CPU 또는 균형 프리셋으로 돌아오세요."))
+        ev.addWidget(self.short_output_period)
         processing.addWidget(engine)
         audio, au = visual.card()
         au.addWidget(visual.label("음량과 보정", "section"))
@@ -440,6 +445,21 @@ class Preferences(QObject):
             return {**(self.draft_custom or {}), **self.current_values()}
         return self.draft_custom
 
+    def cable_default_changed(self):
+        if not self.dirty():
+            self.reload()
+            return
+        if self.reset_all:
+            return
+        # Keep pending edits to other fields. Saving this open form must not
+        # write the old output preference back over the install result.
+        if self.draft_custom is not None:
+            self.draft_custom = {**self.draft_custom, "short_output_period": True}
+        self.short_output_period.setChecked(True)
+        previous = self.initial[-1]
+        if isinstance(previous, dict):
+            self.initial = (*self.initial[:-1], {**previous, "short_output_period": True})
+
     def preset_changed(self, *_):
         key = self.preset_select.currentData()
         previous = self.draft_preset
@@ -478,6 +498,7 @@ class Preferences(QObject):
         self.denoise.setChecked(config.denoise)
         self.clarity.setChecked(config.clarity)
         self.prewarm.setChecked(config.prewarm)
+        self.short_output_period.setChecked(config.short_output_period)
 
     def enable_fields(self, on):
         for w in getattr(self, "advanced_widgets", ()):
@@ -497,7 +518,8 @@ class Preferences(QObject):
                    threads=self.threads.value(), chunk_ms=self.chunk.currentData(),
                    buffer_ms=self.buffer.value(), input_gain_db=self.input_gain.value(),
                    output_gain_db=self.output_gain.value(), denoise=self.denoise.isChecked(),
-                   prewarm=self.prewarm.isChecked(), clarity=self.clarity.isChecked())
+                   prewarm=self.prewarm.isChecked(), clarity=self.clarity.isChecked(),
+                   short_output_period=self.short_output_period.isChecked())
 
     def apply(self):
         if self.window.model_online:
@@ -1387,6 +1409,8 @@ class DeviceModelSections(QWidget):
         self.cable_attribution.setTextFormat(Qt.TextFormat.RichText)
         self.cable_attribution.setOpenExternalLinks(True)
         cv.addWidget(self.cable_attribution)
+        self.cable_result = muted("")
+        cv.addWidget(self.cable_result)
 
         model, mv = visual.card()
         self.model_card = model
@@ -1471,6 +1495,8 @@ class DeviceModelSections(QWidget):
         self.cable_summary.setVisible(cable_ready)
         self.detail_state(self.cable_more, self.cable_details, cable_ready, "가상 마이크")
         self.cable_status.setText(w.cable_note or labels[cable])
+        self.cable_result.setText(w.cable_settings_note)
+        self.cable_result.setVisible(bool(w.cable_settings_note))
         self.cable_btn.setEnabled(w.cable_available and cable == "missing" and not busy
                                   and not w.requested and not w.busy_mode)
         self.rescan_btn.setEnabled(not (busy or w.requested or w.busy_mode))
@@ -1710,6 +1736,7 @@ class MainWindow(QMainWindow):
         self.cable_state = "checking"
         self.cable_restart_required = False
         self.cable_note = ""
+        self.cable_settings_note = ""
         self.cable_progress.connect(self.on_cable_progress, Qt.ConnectionType.QueuedConnection)
         self.model_progress.connect(self.on_model_progress, Qt.ConnectionType.QueuedConnection)
         self.settings_path = self.root / "settings.json"
@@ -2048,8 +2075,9 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             parent, "VB-CABLE 설치",
             "VB-Audio 공식 서버에서 VB-CABLE을 받아 설치할까요?\n\n"
-            "Windows 관리자 권한을 승인하면 설치가 진행돼요. Windows에서 보안 확인을 요청할 수 있어요. "
-            "재부팅이 필요하면 알려드리고, VoxDesk가 자동으로 재부팅하진 않아요.",
+            f"새 드라이버에 지연 {vbcable.RECOMMENDED_LATENCY:,}샘플과 내부 48 kHz를 저장해요. "
+            "CPU · INT8 · 8 ms · 추가 버퍼 0에서는 짧은 WASAPI 출력 주기를 사용해요.\n\n"
+            "Windows에서 드라이버 설치와 추천값 저장을 각각 승인해 주세요. 재부팅이 필요하면 알려드려요.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
@@ -2057,12 +2085,24 @@ class MainWindow(QMainWindow):
         event = self.cable_event = threading.Event()
         hwnd = int(self.winId())
         self.cable_note = "VB-CABLE 설치를 준비하는 중…"
+        self.cable_settings_note = ""
         self.guard_controls()
         self.sync_settings()
-        self.worker.run(("cable", event), lambda: vbcable.install(
+        self.worker.run(("cable", event), lambda: vbcable.install_with_settings(
             hwnd, cancel=event.is_set,
             status=lambda message: self.cable_progress.emit(event, message),
             endpoint_ready=self.cable_endpoints_ready))
+
+    def enable_installed_output_period(self):
+        advanced = {**self.settings.advanced, "cable_short_period_default": True}
+        custom = advanced.get("custom")
+        if isinstance(custom, dict) and custom:
+            advanced["custom"] = {**custom, "short_output_period": True}
+        updated = replace(self.settings, advanced=advanced)
+        updated.save(self.settings_path)
+        self.settings = updated
+        if self.settings_dialog is not None:
+            self.settings_dialog.preferences.cable_default_changed()
 
     def cable_endpoints_ready(self):
         try:
@@ -2198,6 +2238,8 @@ class MainWindow(QMainWindow):
     def config(self, preset=None, *, include_legacy=False):
         key = preset or self.settings.preset
         base = api.PRESETS.get(key, api.PRESETS["balanced"])
+        if self.settings.advanced.get("cable_short_period_default") is True:
+            base = replace(base, short_output_period=True)
         custom = self.settings.advanced.get(key, {})
         if not isinstance(custom, dict):
             return base
@@ -2211,6 +2253,7 @@ class MainWindow(QMainWindow):
             "input_gain_db": lambda v: type(v) in (int, float) and -24 <= v <= 18,
             "output_gain_db": lambda v: type(v) in (int, float) and -24 <= v <= 18,
             "clarity": lambda v: type(v) is bool,
+            "short_output_period": lambda v: type(v) is bool,
             "denoise": lambda v: type(v) is bool,
             "prewarm": lambda v: type(v) is bool,
         }
@@ -2450,6 +2493,13 @@ class MainWindow(QMainWindow):
             if gen is not self.cable_event:
                 return
             self.cable_event = None
+            if error is None:
+                value, self.cable_settings_note = value
+                if value in ("ready", "reboot"):
+                    try:
+                        self.enable_installed_output_period()
+                    except (OSError, ValueError):
+                        self.cable_settings_note += " VoxDesk의 짧은 출력 주기 설정을 저장하지 못했어요."
             if isinstance(error, vbcable.Cancelled):
                 self.cable_note = "VB-CABLE 설치를 취소했어요."
             elif isinstance(error, (RuntimeError, ValueError)):
@@ -2572,6 +2622,9 @@ class MainWindow(QMainWindow):
         shown_provider = {"CPUExecutionProvider": "CPU", "DmlExecutionProvider": "DirectML"}.get(prov, prov)
         self.timing.setText(f"지연 {delay}  ·  {shown_provider}  ·  {self.config().precision.upper()}"
                             if status == "running" else "지연 —  ·  추론 엔진 대기")
+        self.timing.setToolTip("마이크가 미래의 캡처 시각을 보고해 지연이 실제보다 짧게 표시될 수 있어요."
+                               if s.get("capture_clock_ahead") else
+                               "입력과 출력 장치의 콜백 시각으로 추정한 값입니다. 케이블 수신 지연은 별도예요.")
         inp, out = self.selected_input(), self.selected_output()
         for combo, device in ((self.input, inp), (self.output, out)):
             label = device.name if device else ""

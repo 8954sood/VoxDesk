@@ -167,3 +167,63 @@ def test_zero_exit_is_not_success_without_endpoints_or_pnp(pinned):
 def test_existing_active_pair_short_circuits_before_download(pinned):
     assert vb.install(0, endpoint_ready=lambda: True, registered=lambda: pytest.fail("not needed"),
                       fetch=lambda **kw: pytest.fail("not needed")) == "present"
+
+
+@pytest.mark.parametrize("state", ["present", "not_detected"])
+def test_tuning_only_follows_a_new_install(monkeypatch, state):
+    monkeypatch.setattr(vb, "install", lambda *a, **kw: state)
+    monkeypatch.setattr(vb, "_save_driver_defaults", lambda *_: pytest.fail("unexpected settings change"))
+    assert vb.install_with_settings(0) == (state, "")
+
+
+@pytest.mark.parametrize("state", ["ready", "reboot"])
+@pytest.mark.parametrize("result,note", [(0, "3,072"), (2, "유지"), (1, "저장하지 못")])
+def test_post_install_readback_is_independent_of_driver_state(monkeypatch, state, result, note):
+    monkeypatch.setattr(vb, "install", lambda *a, **kw: state)
+    monkeypatch.setattr(vb, "_save_driver_defaults", lambda hwnd: result)
+    actual, message = vb.install_with_settings(0)
+    assert actual == state and note in message
+
+
+def test_declining_settings_uac_keeps_successful_install(monkeypatch):
+    monkeypatch.setattr(vb, "install", lambda *a, **kw: "ready")
+    def decline(hwnd):
+        raise vb.Cancelled()
+    monkeypatch.setattr(vb, "_save_driver_defaults", decline)
+    state, note = vb.install_with_settings(0)
+    assert state == "ready" and "건너뛰" in note
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows registry integration")
+def test_actual_windows_settings_command_in_isolated_user_key(monkeypatch):
+    import subprocess
+    import uuid
+    import winreg
+
+    key = "Software\\VoxDesk-test-" + uuid.uuid4().hex
+    access = winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY
+    registry = winreg.HKEY_CURRENT_USER
+    def execute(path, hwnd, args, *, show):
+        assert path.is_absolute() and path.name == "powershell.exe" and not show
+        assert "'LocalMachine', 'Registry64'" in args
+        assert r"'SOFTWARE\VB-Audio\Cable'" in args
+        args = args.replace("'LocalMachine'", "'CurrentUser'").replace(r"SOFTWARE\VB-Audio\Cable", key)
+        return subprocess.run(subprocess.list2cmdline([str(path)]) + " " + args,
+                              executable=path, timeout=20, check=False).returncode
+    monkeypatch.setattr(vb, "_run_elevated", execute)
+    with winreg.CreateKeyEx(registry, key, 0, access) as h:
+        winreg.SetValueEx(h, "VBAudioCableWDM_Latency", 0, winreg.REG_DWORD, 7168)
+    try:
+        assert vb._save_driver_defaults(0) == 0
+        assert vb._save_driver_defaults(0) == 0  # retry is idempotent
+        with winreg.OpenKey(registry, key, 0, access) as h:
+            assert winreg.QueryValueEx(h, "VBAudioCableWDM_Latency") == (3072, winreg.REG_DWORD)
+            assert winreg.QueryValueEx(h, "VBAudioCableWDM_SR") == (48000, winreg.REG_DWORD)
+            winreg.SetValueEx(h, "VBAudioCableWDM_Latency", 0, winreg.REG_DWORD, 2304)
+            winreg.DeleteValue(h, "VBAudioCableWDM_SR")
+            assert vb._save_driver_defaults(0) == 2
+            assert winreg.QueryValueEx(h, "VBAudioCableWDM_Latency")[0] == 2304
+            with pytest.raises(FileNotFoundError):
+                winreg.QueryValueEx(h, "VBAudioCableWDM_SR")
+    finally:
+        winreg.DeleteKeyEx(registry, key, winreg.KEY_WOW64_64KEY)

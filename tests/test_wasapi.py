@@ -1,0 +1,154 @@
+"""Low-period selection and failure paths must never change inference engines."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+import pytest
+from voxdesk import engine, wasapi
+from test_engine import FakeModel
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ((128, 1, 480, 0), 128),
+        ((128, 8, 480, 130), 136),
+        ((480, 480, 480, 0), 480),
+    ],
+)
+def test_period_respects_driver_minimum_and_fundamental(args, expected):
+    assert wasapi.choose_period(*args) == expected
+
+
+@pytest.mark.parametrize("args", [(0, 1, 480), (128, 0, 480), (480, 1, 128), (128, 8, 480, 481)])
+def test_unsupported_period_is_rejected(args):
+    with pytest.raises(ValueError):
+        wasapi.choose_period(*args)
+
+
+@pytest.fixture
+def streams(monkeypatch):
+    opened = []
+
+    class Audio:
+        def __init__(self, kind, **kwargs):
+            self.kind, self.kwargs, self.closed, self.started = kind, kwargs, False, False
+            self.info = {"backend": "IAudioClient3", "period_frames": 128} if kind == "native" else {}
+            opened.append(self)
+
+        def start(self):
+            self.started = True
+
+        def abort(self, **kwargs):
+            pass
+
+        def close(self, **kwargs):
+            self.closed = True
+
+    monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(
+        engine,
+        "_sd",
+        lambda: SimpleNamespace(
+            OutputStream=lambda **kw: Audio("portaudio", **kw),
+            InputStream=lambda **kw: Audio("capture", **kw),
+            WasapiSettings=lambda **kw: None,
+        ),
+    )
+    monkeypatch.setattr(wasapi, "SharedOutput", lambda **kw: Audio("native", **kw))
+    return opened, Audio
+
+
+OUT = engine.Device(2, "CABLE Input(VB-Audio Virtual Cable)", 0, 2, "Windows WASAPI", 48000)
+MIC = engine.Device(1, "microphone", 1, 0, "Windows WASAPI", 48000)
+CFG = engine.EngineConfig(device="cpu", chunk_ms=8, buffer_ms=0, short_output_period=True)
+
+
+@pytest.mark.parametrize(
+    "cfg,kind",
+    [
+        (CFG, "native"),
+        (replace(CFG, short_output_period=False), "portaudio"),
+        (replace(CFG, device="gpu"), "portaudio"),
+        (replace(CFG, chunk_ms=32), "portaudio"),
+        (replace(CFG, buffer_ms=12), "portaudio"),
+    ],
+)
+def test_auto_applies_only_to_the_cpu_low_latency_setting(streams, cfg, kind):
+    p = engine._Pipeline(FakeModel(), None, cfg)
+    out = p.open_output(OUT)
+    assert out.kind == kind
+    assert out.kwargs["channels"] == 2 and out.kwargs["samplerate"] == 48000
+    assert p.model_name == "fake"
+    out.close()
+
+
+def test_unsupported_mix_format_falls_back_visibly_without_changing_model(monkeypatch, streams):
+    def unavailable(**kw):
+        raise OSError("unsupported mix format")
+
+    monkeypatch.setattr(wasapi, "SharedOutput", unavailable)
+    p = engine._Pipeline(FakeModel(), None, CFG)
+    out = p.open_output(OUT)
+    assert out.kind == "portaudio" and p.model_name == "fake"
+    assert "unsupported mix format" in p.notice
+    assert p.output_backend["fallback_reason"] == "unsupported mix format"
+    with pytest.raises(OSError, match="unsupported mix format"):
+        p.open_output(OUT, backend="wasapi")
+
+
+def test_explicit_legacy_backend_can_be_used_for_matched_baseline(monkeypatch, streams):
+    monkeypatch.setattr(wasapi, "SharedOutput", lambda **kw: pytest.fail("native opened"))
+    p = engine._Pipeline(FakeModel(), None, CFG)
+    assert p.open_output(OUT, backend="portaudio").kind == "portaudio"
+
+
+def test_start_failure_closes_native_and_starts_legacy_output(monkeypatch, streams):
+    opened, Audio = streams
+
+    def native(**kw):
+        out = Audio("native", **kw)
+
+        def start():
+            raise OSError("device period locked")
+
+        out.start = start
+        return out
+
+    monkeypatch.setattr(wasapi, "SharedOutput", native)
+    p = engine._Pipeline(FakeModel(), None, CFG)
+    try:
+        p.open(MIC, OUT)
+        assert opened[0].closed
+        assert p.audio_out.kind == "portaudio" and p.audio_out.started
+        assert p.audio_in.started and not p.fault.is_set()
+        assert "device period locked" in p.notice
+    finally:
+        p.close()
+    assert all(out.closed for out in opened)
+
+
+def test_runtime_native_failure_mutes_and_reports_device_fault(streams):
+    p = engine._Pipeline(FakeModel(), None, CFG)
+    p.armed = True
+    out = p.open_output(OUT)
+    out.kwargs["on_error"]("device disconnected")
+    assert p.fault.is_set() and not p.armed
+    assert p.stalled() == "device disconnected"
+
+
+def test_audio_threads_restore_switch_interval_after_last_close(monkeypatch):
+    interval = [0.005]
+    monkeypatch.setattr(
+        wasapi,
+        "sys",
+        SimpleNamespace(
+            getswitchinterval=lambda: interval[0], setswitchinterval=lambda v: interval.__setitem__(0, v)
+        ),
+    )
+    wasapi._audio_gil(True)
+    wasapi._audio_gil(True)
+    assert interval == [0.001]
+    wasapi._audio_gil(False)
+    assert interval == [0.001]
+    wasapi._audio_gil(False)
+    assert interval == [0.005]

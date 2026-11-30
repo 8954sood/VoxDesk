@@ -18,6 +18,11 @@ git push -u origin main
 
 ## Windows 실행 파일 배포
 
-포터블 ZIP은 소스에 커밋하지 말고 GitHub **Releases**의 `v1.0.6` 릴리스 자산으로 첨부하세요. 이 버전부터 모델 파일은 릴리스에 넣지 않아도 됩니다. 받는 사람은 ZIP 전체를 풀고 `VoxDesk.exe`를 연 뒤, 앱에서 모델을 받습니다. 배포 ZIP과 같이 SHA-256을 공개하면 다운로드 검증에 도움이 됩니다. 본 소스 ZIP은 실행용 배포본이 아닙니다.
+`voxdesk/__init__.py`와 한국어 README의 버전을 맞추고 변경을 main에 푸시한 다음 같은 버전의 태그를 푸시한다. 예를 들어 1.0.7의 태그는 `v1.0.7`이다.
 
-포터블 빌드는 `VoxDesk-Uninstall.exe`를 함께 만들고, ZIP에 포함됐는지 확인합니다. 앱 파일을 삭제하려면 ZIP과 함께 풀린 이 도구를 사용합니다.
+```sh
+git tag v1.0.7
+git push origin v1.0.7
+```
+
+GitHub Actions가 Windows x64 포터블 ZIP을 빌드하고 Windows 러너에서 ZIP 체크섬과 동봉된 EXE의 자체 진단을 검사한다. 검사를 통과하면 해당 태그의 GitHub Release에 ZIP과 SHA256SUMS.txt를 게시한다. 사용자는 ZIP 전체를 풀고 VoxDesk.exe를 실행한다. Python 런타임과 제거 도구는 ZIP에 포함되며 모델은 앱에서 설치한다.

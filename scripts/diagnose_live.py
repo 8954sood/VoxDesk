@@ -62,11 +62,11 @@ def paced(model, ref, cfg, raw, seconds, callback_ms=10, simulate_ms=None):
         model.chunk = original_chunk
 
 
-def hardware(model, ref, cfg, seconds, inlet, outlet):
+def hardware(model, ref, cfg, seconds, inlet, outlet, backend="auto"):
     p = engine._Pipeline(model, ref, cfg)
     rows = {d.index:d for d in engine.devices()}
     try:
-        p.open(rows[inlet], rows[outlet])
+        p.open(rows[inlet], rows[outlet],output_backend=backend)
         p.armed = True
         time.sleep(seconds)
         result = p.diagnostics()
@@ -77,25 +77,99 @@ def hardware(model, ref, cfg, seconds, inlet, outlet):
         p.close()
 
 
-def managed_live(models, references, cfg, seconds, inlet, outlet):
+class _LiveTracks:
+    """Bounded, memory-only, one writer per device stream."""
+    def __init__(self, seconds):
+        self.data = {key: np.empty(round(seconds * engine.RATE), np.float32)
+                     for key in ('raw', 'proc', 'cable')}
+        self.used = dict.fromkeys(self.data, 0)
+        self.origin = {}
+
+    def write(self, key, samples, stamp):
+        pos = self.used[key]
+        count = min(len(samples), len(self.data[key]) - pos)
+        if count:
+            self.origin.setdefault(key, stamp)
+            self.data[key][pos:pos+count] = samples[:count]
+            self.used[key] = pos + count
+
+    def delays(self):
+        result = {}
+        for key in ('raw', 'proc'):
+            label = 'microphone_to_cable' if key == 'raw' else 'render_to_cable'
+            if not self.used[key] or not self.used['cable']:
+                result[label] = {'status': 'insufficient signal'}
+                continue
+            # Match start times first. The host timestamps carry device error.
+            start = max(self.origin[key], self.origin['cable'])
+            def aligned(name):
+                skip = round((start - self.origin[name]) * engine.RATE)
+                return self.data[name][skip:self.used[name]]
+            result[label] = correlation_delay(aligned(key), aligned('cable'), max_ms=500)
+        return result
+
+
+def managed_live(models, references, cfg, seconds, inlet, outlet, backend="auto", monitor=None,
+                 measure_tracks=False):
     """Include the application's startup probe, watchdog and visible fallback."""
-    app = engine.LiveEngine(models)
+    app = engine.LiveEngine(models,output_backend=backend)
     providers, notices, states = set(),set(),set()
+    listener = None
+    monitored = {'samples':0,'flags':[]}
+    tracks = None
+    pipeline = None
+    latency_history = []
     try:
+        if monitor is not None:
+            sd = engine._sd()
+            extra = sd.WasapiSettings(exclusive=False,auto_convert=True) if sys.platform == 'win32' else None
+            def listen(x,n,t,status):
+                monitored['samples'] += n
+                if tracks is not None:
+                    stamp = time.perf_counter()+engine._offset(t,'inputBufferAdcTime',-n/engine.RATE)
+                    tracks.write('cable', x[:,0], stamp)
+                if status:
+                    monitored['flags'].append(str(status))
+            listener = sd.InputStream(device=monitor,samplerate=engine.RATE,channels=1,
+                dtype='float32',blocksize=0,latency='low',extra_settings=extra,callback=listen)
+            listener.start()
         app.start(inlet,outlet,references,cfg)
+        if measure_tracks:
+            pipeline = app._active
+            tracks = _LiveTracks(min(seconds, 10))
+            with pipeline.lock:
+                pipeline.test = tracks
         end = time.perf_counter()+seconds
         while time.perf_counter() < end:
             status = app.status()
             providers.add(status['provider'])
             notices.add(status['notice'])
             states.add(status['state'])
+            if status['latency_ms'] is not None:
+                latency_history.append(status['latency_ms'])
             time.sleep(.1)
         result = app._active.diagnostics() if app._active is not None else {}
         result.update(engine_status=app.status(),observed_providers=sorted(providers),
                       observed_notices=sorted(notices),observed_states=sorted(states))
-        return result
+        if listener is not None:
+            result['cable_monitor'] = monitored
+        if latency_history:
+            result['displayed_latency_ms'] = {
+                'poll_s': .1, 'count': len(latency_history),
+                'p50': float(np.median(latency_history)),
+                'p95': float(np.percentile(latency_history, 95)),
+                'min': min(latency_history), 'max': max(latency_history)}
+        same_pipeline = pipeline is app._active
+        rows = {d.index:d for d in engine.devices()}
+        result['devices'] = [asdict(rows[i]) for i in (inlet,outlet,monitor) if i is not None]
     finally:
         app.stop()
+        if listener is not None:
+            listener.close()
+    if tracks is not None:
+        result['live_tracks'] = tracks.delays() if same_pipeline else {'status': 'engine restarted'}
+        result['live_tracks']['timebase'] = 'host callback timestamps; device clock error is uncalibrated'
+    return result
 
 
 def correlation_delay(a, b, max_ms=250, offset_ms=0.):
@@ -114,7 +188,7 @@ def correlation_delay(a, b, max_ms=250, offset_ms=0.):
     return result
 
 
-def cable(model, ref, cfg, raw, seconds, outlet, monitor):
+def cable(model, ref, cfg, raw, seconds, outlet, monitor, backend="auto",save_audio_dir=None):
     """WAV -> real model -> actual WASAPI output -> CABLE Output capture."""
     if not 1 <= seconds <= 19:
         raise ValueError('cable capture duration must be 1..19 seconds')
@@ -141,7 +215,8 @@ def cable(model, ref, cfg, raw, seconds, outlet, monitor):
     opts = dict(samplerate=engine.RATE,blocksize=0,dtype='float32',latency='low',extra_settings=extra)
     listener = None
     try:
-        p.audio_out = sd.OutputStream(device=outlet,channels=2,callback=render,**opts)
+        rows = {d.index:d for d in engine.devices()}
+        p.audio_out = p.open_output(rows[outlet],callback=render,backend=backend)
         listener = sd.InputStream(device=monitor,channels=1,callback=listen,**opts)
         p.worker = threading.Thread(target=p.process,daemon=True)
         p.worker.start()
@@ -167,9 +242,15 @@ def cable(model, ref, cfg, raw, seconds, outlet, monitor):
             offset_ms=1000*(origins['received']-origins['rendered']))
         result['source_to_cable'] = correlation_delay(a,z,
             max_ms=500,offset_ms=1000*(origins['received']-origins['source']))
-        result['timestamp_uncertainty_ms'] = 10.  # callback-clock estimate, not a physical loopback
+        result['timestamp_uncertainty_ms'] = None
+        result['timebase'] = 'host callback timestamps; device clock error is uncalibrated'
         result['cable_rms'] = float(np.sqrt(np.mean(z.astype(float)**2)))
         result['cable_status_flags'] = flags
+        if save_audio_dir:
+            import soundfile as sf
+            save_audio_dir.mkdir(parents=True,exist_ok=True)
+            for label,values in (('source',a),('rendered',y),('captured',z)):
+                sf.write(save_audio_dir/f'{backend}-{label}.wav',values,engine.RATE,subtype='FLOAT')
         result['transport'] = 'local WAV -> model -> CABLE Input -> CABLE Output; not an acoustic mic measurement'
         return result
     finally:
@@ -234,6 +315,8 @@ def main(argv=None):
     ap.add_argument('--input', type=Path)
     ap.add_argument('--mode', choices=('paced','hardware','live','file','deterministic','cable'), default='paced')
     ap.add_argument('--device', choices=('cpu','gpu'), default='gpu')
+    ap.add_argument('--backend', choices=('auto','portaudio','wasapi'), default='auto')
+    ap.add_argument('--short-output-period', action='store_true', help='enable the app’s short shared output period')
     ap.add_argument('--precision', default='int8')
     ap.add_argument('--chunk-ms', type=int, default=32)
     ap.add_argument('--buffer-ms', type=int, default=12)
@@ -251,8 +334,12 @@ def main(argv=None):
     ap.add_argument('--inlet', type=int)
     ap.add_argument('--outlet', type=int)
     ap.add_argument('--monitor', type=int, help='CABLE Output input device, for cable mode')
+    ap.add_argument('--measure-tracks', action='store_true',
+                    help='correlate up to 10 s of microphone, render and CABLE Output in memory')
     ap.add_argument('--json', type=Path, default=Path('diagnostics.json'))
     args = ap.parse_args(argv)
+    if args.measure_tracks and (args.mode != 'live' or args.monitor is None):
+        ap.error('--measure-tracks requires --mode live and --monitor')
     if (not math.isfinite(args.seconds) or args.seconds <= 0 or
             not math.isfinite(args.callback_ms) or not 1 <= args.callback_ms <= 250 or
             (args.simulate_ms is not None and
@@ -261,7 +348,7 @@ def main(argv=None):
     cfg = engine.EngineConfig(device=args.device, precision=args.precision, threads=args.threads,
                               chunk_ms=args.chunk_ms, buffer_ms=args.buffer_ms,
                               input_gain_db=args.input_gain_db,output_gain_db=args.output_gain_db,
-                              denoise=args.denoise).checked()
+                              denoise=args.denoise,short_output_period=args.short_output_period).checked()
     ref = engine.prepare_reference(args.reference) if args.reference else synthetic()
     raw = engine.read_audio(args.input, engine.RATE) if args.input else np.repeat(ref,3)
     result = dict(config=asdict(cfg), mode=args.mode,
@@ -276,7 +363,8 @@ def main(argv=None):
     elif args.mode == 'live':
         if not args.reference or args.inlet is None or args.outlet is None:
             ap.error('live requires --reference, --inlet and --outlet')
-        result['pipeline'] = managed_live(args.models,args.reference,cfg,args.seconds,args.inlet,args.outlet)
+        result['pipeline'] = managed_live(args.models,args.reference,cfg,args.seconds,args.inlet,args.outlet,
+                                          args.backend,args.monitor,args.measure_tracks)
     else:
         if args.profile:
             args.profile.parent.mkdir(parents=True,exist_ok=True)
@@ -295,11 +383,11 @@ def main(argv=None):
         elif args.mode == 'cable':
             if args.outlet is None or args.monitor is None:
                 ap.error('cable requires --outlet CABLE Input and --monitor CABLE Output')
-            result['pipeline'] = cable(m,ref,cfg,raw,args.seconds,args.outlet,args.monitor)
+            result['pipeline'] = cable(m,ref,cfg,raw,args.seconds,args.outlet,args.monitor,args.backend,args.save_audio_dir)
         elif args.mode == 'hardware':
             if args.inlet is None or args.outlet is None:
                 ap.error('hardware requires --inlet and --outlet from engine.devices()')
-            result['pipeline'] = hardware(m, ref, cfg, args.seconds, args.inlet, args.outlet)
+            result['pipeline'] = hardware(m, ref, cfg, args.seconds, args.inlet, args.outlet,args.backend)
         else:
             result['pipeline'], y = paced(m, ref, cfg, raw, args.seconds, args.callback_ms, args.simulate_ms)
             result['output_rms'] = float(np.sqrt(np.mean(y.astype(float)**2)))

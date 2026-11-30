@@ -421,6 +421,7 @@ def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monke
         rows[:] = original
         return "reboot"
     monkeypatch.setattr(vbcable, "install", vendor)
+    monkeypatch.setattr(vbcable, "_save_driver_defaults", lambda hwnd: 0)
     dialog.cable_btn.click()
     assert not called and window.cable_event is None
     dialog.cable_btn.click()
@@ -537,6 +538,7 @@ def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
     hub.nav["processing"].click()
     prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
     prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    prefs.short_output_period.setChecked(True)
     w.edit_profiles()
     assert w.settings_dialog is hub and hub.current_page == "profiles"
     w.toggle_run()
@@ -548,6 +550,7 @@ def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
     hub.save_btn.click()
     assert not prefs.dirty()
     assert w.settings.theme != old and w.config().chunk_ms == 8
+    assert w.config().short_output_period is True
     assert Settings.load(w.settings_path).advanced["custom"]["chunk_ms"] == 8
     w.open_model_settings()
     assert w.settings_dialog is hub and hub.current_page == "processing"
@@ -749,6 +752,32 @@ def test_missing_or_partial_sections_reopen_and_show_status(desk, app):
     assert cards.model_more.isHidden() and cards.model_details.isVisible()
     assert cards.model_btn.isEnabled() and w.model_error in cards.model_status.text()
     hub.reject()
+
+
+def test_new_cable_install_enables_short_period_without_replacing_draft_or_preset(desk, app, monkeypatch):
+    w, _, _ = desk
+    w.open_settings("processing")
+    prefs = w.settings_dialog.preferences
+    previous = w.settings.preset
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+    prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    prefs.buffer.setValue(0)
+    prefs.output_gain.setValue(3)
+    w.cable_state, w.cable_available = "missing", True
+    monkeypatch.setattr(ui.QMessageBox, "question", lambda *args: ui.QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(ui.vbcable, "install", lambda *args, **kw: "ready")
+    monkeypatch.setattr(ui.vbcable, "_save_driver_defaults", lambda hwnd: 0)
+    w.install_cable()
+    wait(app, lambda: w.cable_event is None and not w.devices_checking)
+    assert w.settings.preset == previous
+    assert "3,072" in w.settings_dialog.setup.cable_result.text()
+    assert prefs.dirty() and prefs.short_output_period.isChecked()
+    prefs.apply()
+    cfg = w.config()
+    assert (cfg.chunk_ms, cfg.buffer_ms, cfg.output_gain_db, cfg.short_output_period) == (8, 0, 3, True)
+    prefs.short_output_period.setChecked(False)
+    prefs.apply()
+    assert not w.config().short_output_period  # a later manual choice takes precedence
 
 
 def test_engine_card_shows_effective_config_not_unsaved_draft(desk, app):

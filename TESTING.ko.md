@@ -103,3 +103,50 @@ $inputWav = 'C:\local\input.wav'
 `hardware` 모드는 시작 probe/watchdog을 제외하고 단일 파이프라인을 격리해 검사하며, `live`는 앱의 실제 자동 복구 경로까지 검사한다. fallback 발생 시 최종 제공자, 이유, 관찰한 제공자/상태가 JSON에 남는다. 기본 진단은 음성 파일을 저장하지 않는다. 기존 Diagnostics.cmd의 ABI smoke test와 별도로 위 명령이 실제 고정 프레임·출력 버퍼·playout을 실행한다.
 
 관련 엔진/DirectML/진단 테스트 79개 통과. 부분 출력 보존을 포함한 실제 모델·RNNoise·진단 테스트 27개도 통과했다. 최종 전체 테스트는 148개 통과, 3개 생략, 1개 실패였다. 실패는 변경 전에도 존재한 `test_first_run_download_button_and_offline_reopen`의 Windows 오프스크린 UI 행 겹침 검사다. 생략은 한국어 혼합 WAV UI 테스트, 네이티브 C 컴파일러 검사, 공식 VB-CABLE ZIP 검사다. RNNoise DLL은 기존 로컬 설치본을 사용했다. 실제 발화의 청취 평가, 물리 마이크/케이블 동시 두 트랙 음향 지연, Discord 수신 측 검증은 수행하지 않았다.
+
+### 이슈 #1 후속 검사 · CPU INT8, 청크 8 ms, 추가 버퍼 0 ms
+
+Windows 11, Ryzen 7 7800X3D에서 fifine 마이크 → CPU 2스레드 → CABLE Input → CABLE Output을 열었다. 출력 게인 +2 dB, 05 선명도 켬, RNNoise 끔으로 각 65초간 측정했다. `설정 → 음성 처리 → 사용자 설정 → 짧은 WASAPI 출력 주기`를 켜면 해당 구성에서 CABLE Input의 최소 공유 주기를 요청한다. 이 PC에서는 480프레임(10 ms)에서 128프레임(2.67 ms)으로 바뀌었다. VoxDesk에서 VB-CABLE을 새로 설치하면 호환 구성에서 이 옵션이 자동으로 켜진다. 이미 설치된 환경에서는 기존 설정을 따른다. 요청한 출력 형식이나 주기를 지원하지 않으면 앱에 이유를 표시하고 기본 출력을 사용한다.
+
+| 실시간 측정 | 기존 공유 출력 | 짧은 주기 1회차 | 짧은 주기 2회차 |
+|---|---:|---:|---:|
+| 65초 전체 앱 표시 p50 / p95 (ms) | 51.21 / 56.51 | 38.31 / 40.53 | 46.43 / 48.88 |
+| ONNX 추론 p50 / p95 (ms) | 5.38 / 6.48 | 5.42 / 6.54 | 5.56 / 6.38 |
+| 분리 완료 → 재생 예정 시각 p50 (ms) | 27.90 | 14.71 | 24.34 |
+| 앱 출력 부족 횟수 / 부족 샘플 | 3 / 112 | 11 / 667 | 5 / 449 |
+| 입력 큐 폐기 / 출력 폐기 / 장치 underflow | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+앱 표시 통계는 0.1초 간격으로 수집했다. 추론과 큐 통계는 마지막 최대 4,096개 관측값이다. 두 짧은 주기 실행에서 출력 콜백부터 장치 재생 예정 시각까지 p50은 각각 3.08 ms, 12.23 ms였다. 마이크의 PortAudio ADC 시각은 콜백보다 10 ms 미래로 보고되어 앱 수치만으로 물리 지연을 확정할 수 없다. 2회차의 마이크 → CABLE Output 동시 트랙에서는 시차 137.31 ms(상관 0.914), 분리 출력 → CABLE Output에서는 92.44 ms(상관 0.997)를 관측했다. 이 값은 호스트 콜백 시계로 정렬한 추정치다. 1회차 마이크 트랙의 상관은 0.564로 낮아 종단 지연 판정에서 제외했다.
+
+38 ms대 중앙값은 관측됐지만 반복 실행에서 유지되지 않았고 앱 출력 부족도 늘었다. 출력 192프레임, 마이크 독점 모드, 추론 스레드 우선순위 변경, 더 작은 큐 상한도 검사했으며 채택하지 않았다. 로컬 음성 두 개를 수정 전후 같은 INT8 모델과 05 필터로 파일 분리한 결과는 각각 384,000 및 276,480개 샘플 모두 일치했다. 실시간 끊김이나 사람의 청취 품질은 이 파일 비교로 평가할 수 없다.
+
+등록에 사용하지 않은 동일한 발화 WAV를 12초간 반복 공급해 가상 케이블도 비교했다. WAV 공급 → CABLE Output의 상관 시차는 기존 195.75 ms(상관 0.942), 짧은 주기 139.12 ms(0.998)였다. 분리된 렌더 신호 → 케이블 수신 신호의 상관은 양쪽 모두 0.99936이었다. 입력·출력 폐기와 장치 underflow는 양쪽 모두 0, 앱 부족은 각각 115샘플과 128샘플이었다. 이 검사에는 물리 마이크의 입력 장치 지연이 포함되지 않는다.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -c "from voxdesk.engine import devices; print(devices())"
+$ref = 'C:\local\reference.wav'
+$wav = 'C:\local\input.wav'
+$cpu = @('--device','cpu','--threads','2','--chunk-ms','8','--buffer-ms','0','--output-gain-db','2','--reference',$ref)
+$live = @('--mode','live','--inlet','26','--outlet','23','--monitor','27','--seconds','65','--measure-tracks')
+& $py scripts/diagnose_live.py @cpu @live --json build/issue1-before.json
+& $py scripts/diagnose_live.py @cpu @live --short-output-period --json build/issue1-after.json
+$cable = @('--mode','cable','--input',$wav,'--outlet','23','--monitor','27','--seconds','12')
+& $py scripts/diagnose_live.py @cpu @cable --json build/issue1-wav-before.json
+& $py scripts/diagnose_live.py @cpu @cable --short-output-period --json build/issue1-wav-after.json
+```
+
+26/23/27은 이 PC에서 각각 물리 마이크, CABLE Input, CABLE Output이었다. 다른 장치 목록에서는 번호를 바꿔야 한다. `--measure-tracks`는 시작 후 최대 10초의 세 트랙을 메모리에 보관하고 JSON에는 시차와 상관만 기록한다. 정상 무음과 상관이 낮은 구간은 지연 측정에서 제외한다.
+
+#### VB-CABLE 신규 설치와 재측정
+
+새 Windows Sandbox에서 공식 Pack46을 설치해 장치 등록과 3,072샘플·48,000 Hz 저장을 확인했다. 재호출은 기존 장치를 감지했다. Sandbox에서는 드라이버 재시작 후의 실시간 출력을 측정하지 않았다.
+
+호스트에서는 해당 값이 저장된 상태에서 위 cable 명령의 측정 시간을 14초로 바꿔 기본·짧은 주기를 번갈아 두 번씩 측정했다. CPU INT8, 8 ms, 버퍼 0, 05 선명도, 같은 로컬 WAV를 사용했다.
+
+| 출력 | 앱 지연 p50 (1회 / 2회) | 분리 출력 → CABLE Output 시차 (1회 / 2회) | 앱 출력 부족 샘플 (1회 / 2회) |
+|---|---|---|---|
+| 기본 | 73.0 / 71.8 ms | 96.1 / 78.8 ms | 0 / 417 |
+| 짧은 주기 (128프레임) | 68.2 / 66.1 ms | 97.0 / 90.0 ms | 512 / 128 |
+
+네 번 모두 입력·출력 폐기와 장치 underflow는 0이었다. 분리 출력과 케이블 수신 신호의 상관은 모두 0.998 이상이었다. 원본 WAV와 케이블 수신 신호는 네 번 중 세 번의 상관이 낮아 종단 지연 비교에서 제외했다.

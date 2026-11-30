@@ -41,8 +41,11 @@ class EngineConfig:
     denoise: bool = False
     prewarm: bool = False
     clarity: bool = True
+    short_output_period: bool = False
 
     def checked(self):
+        if type(self.short_output_period) is not bool:
+            raise ValueError("출력 주기 설정이 올바르지 않습니다.")
         if self.precision not in PRECISIONS or self.device not in ("auto", "cpu", "gpu"):
             raise ValueError("유효한 모델과 추론 장치를 선택해 주세요.")
         if (self.threads not in range(1, 9) or self.chunk_ms not in (8,16,24,32,40,48)
@@ -336,6 +339,8 @@ class _Pipeline:
         self.playout_frames = deque(maxlen=4096)
         self.capture_period_ms = deque(maxlen=4096)
         self.playout_period_ms = deque(maxlen=4096)
+        self.capture_age_ms = deque(maxlen=4096)
+        self.dac_lead_ms = deque(maxlen=4096)
         self.latencies = deque(maxlen=4096)
         self.queue_wait_ms = deque(maxlen=4096)
         self.generated_samples = self.played_samples = self.stale_output_samples = 0
@@ -352,6 +357,8 @@ class _Pipeline:
         self.output = SampleBlocks(RATE // 6)
         self.lock = threading.Lock()
         self.audio_in = self.audio_out = None
+        self.output_backend = {"backend": "unopened"}
+        self.input_backend = {"backend": "unopened"}
         self.worker = None
         self.armed = False
         self.ready = False
@@ -365,6 +372,7 @@ class _Pipeline:
         self.epoch = 0
         self.overruns = 0
         self.capture_clock = (0,self.created)
+        self.capture_clock_ahead_blocks = 0
         self.test = None
         self.output_scratch = np.empty(RATE // 4 + 1, dtype=np.float32)
         self.max_age = max(.085, .060 + cfg.chunk_ms / 1000 + cfg.buffer_ms / 1000) + (.020 if cfg.denoise else 0.)
@@ -397,6 +405,9 @@ class _Pipeline:
             self.fail("마이크 입력이 밀렸습니다. 다시 연결하는 중입니다.")
             return
         stamp = now + _offset(timing, "inputBufferAdcTime", -frames / RATE)
+        self.capture_age_ms.append(1000*(now-stamp))
+        if stamp > now + .001:
+            self.capture_clock_ahead_blocks += 1
         x = np.array(indata[:,0], dtype=np.float32, copy=True)
         start_pos = self.input_pos
         self.input_pos += frames
@@ -445,6 +456,7 @@ class _Pipeline:
         self.requested_samples += frames
         delivered = False
         stamp = now + _offset(timing, "outputBufferDacTime", 0.0)
+        self.dac_lead_ms.append(1000*(stamp-now))
         if frames + 1 > len(self.output_scratch):
             self.fail("오디오 장치의 버퍼가 허용 범위를 초과했습니다.")
             return
@@ -485,7 +497,8 @@ class _Pipeline:
                 # Resampling over the callback avoids a hard discontinuity.
                 n = frames
                 band = max(384, int(self.cfg.chunk_ms * RATE / 1000))
-                if self.output.size > frames + target + band * 2:
+                high = frames + target + band * 2
+                if self.output.size > high:
                     n += 1
                 elif self.output.size == frames - 1 and frames > 8:
                     n -= 1
@@ -622,18 +635,60 @@ class _Pipeline:
                 self.model_debt = max(0., self.model_debt + elapsed - budget)
                 self.model_run_started = None
 
-    def open(self, inlet, outlet):
+    def open_output(self, outlet, *, callback=None, backend="auto"):
+        """Select low-period shared output for the CPU INT8 8 ms setting."""
+        if backend not in ("auto", "portaudio", "wasapi"):
+            raise ValueError("Unknown output backend")
+        sd = _sd()
+        callback = callback or self.playout
+        native = (self.cfg.short_output_period and sys.platform == "win32" and "WASAPI" in outlet.api.upper() and
+                  self.cfg.device != "gpu" and self.cfg.precision == "int8" and
+                  self.cfg.chunk_ms == 8 and self.cfg.buffer_ms == 0)
+        if backend == "wasapi" or (backend == "auto" and native):
+            try:
+                from .wasapi import SharedOutput
+                output = SharedOutput(name=outlet.name, samplerate=RATE,
+                    channels=min(outlet.outputs,2),callback=callback,on_error=self.fail)
+                self.output_backend = output.info
+                return output
+            except (OSError, ValueError, TimeoutError) as exc:
+                if backend == "wasapi":
+                    raise
+                self._output_fallback(exc)
+        extra = sd.WasapiSettings(exclusive=False, auto_convert=True) if sys.platform == "win32" else None
+        self.output_backend = {"backend":"PortAudio", **(
+            {"fallback_reason":self.output_backend["fallback_reason"]}
+            if "fallback_reason" in self.output_backend else {})}
+        return sd.OutputStream(device=outlet.index,channels=min(outlet.outputs,2),callback=callback,
+            samplerate=RATE,blocksize=0,dtype="float32",latency="low",extra_settings=extra)
+
+    def _output_fallback(self, reason):
+        reason = (str(reason).strip() or type(reason).__name__).splitlines()[0][:180]
+        self.output_backend = {"backend":"PortAudio", "fallback_reason":reason}
+        notice = f"짧은 공유 주기 → 기본 오디오 출력 · {reason}"
+        self.notice = f"{self.notice} / {notice}" if self.notice else notice
+
+    def open(self, inlet, outlet, *, output_backend="auto"):
         sd = _sd()
         extra = sd.WasapiSettings(exclusive=False, auto_convert=True) if sys.platform == "win32" else None
         # Input and output use separate WASAPI clocks. Use the host's callback period.
         args = dict(samplerate=RATE, blocksize=0, dtype="float32", latency="low", extra_settings=extra)
-        self.audio_out = sd.OutputStream(device=outlet.index, channels=min(outlet.outputs,2), callback=self.playout, **args)
+        self.audio_out = self.open_output(outlet,backend=output_backend)
         try:
             self.audio_in = sd.InputStream(device=inlet.index, channels=1, callback=self.capture, **args)
+            self.input_backend = {"backend":"PortAudio shared"}
             self.worker = threading.Thread(target=self.process, name="VoxDesk inference", daemon=True)
             self.worker.start()
             self.input_seen = self.output_seen = time.perf_counter()
-            self.audio_out.start()
+            try:
+                self.audio_out.start()
+            except Exception as exc:
+                if output_backend != "auto" or self.output_backend["backend"] != "IAudioClient3":
+                    raise
+                self.audio_out.close()
+                self._output_fallback(exc)
+                self.audio_out = self.open_output(outlet,backend="portaudio")
+                self.audio_out.start()
             self.audio_in.start()
         except BaseException:
             self.close()
@@ -685,6 +740,9 @@ class _Pipeline:
                         p95=float(np.percentile(a, 95)), max=float(a.max())) if len(a) else None
         with self.lock:
             result = dict(provider=self.model_name, notice=self.notice,
+                          output_backend=dict(self.output_backend),
+                          input_backend=dict(self.input_backend),
+                          capture_clock_ahead_blocks=self.capture_clock_ahead_blocks,
                           statistics_window=4096,
                           generated_samples=self.generated_samples, played_samples=self.played_samples,
                           rendered_samples=self.rendered_samples,
@@ -700,6 +758,7 @@ class _Pipeline:
                           output_queue_samples=self.output.size, input_queue_blocks=self.pending.qsize(),
                           inference_ms=summary(self.inference_ms), latency_ms=summary(self.latencies),
                           processing_ms=summary(self.processing_ms), queue_wait_ms=summary(self.queue_wait_ms),
+                          capture_age_ms=summary(self.capture_age_ms),dac_lead_ms=summary(self.dac_lead_ms),
                           capture_frames=summary(self.capture_frames), playout_frames=summary(self.playout_frames),
                           capture_period_ms=summary(self.capture_period_ms),
                           playout_period_ms=summary(self.playout_period_ms), fault=self.reason,
@@ -711,8 +770,9 @@ class _Pipeline:
 class LiveEngine:
     DIRECTML_START_TIMEOUT = 12.0
 
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, *, output_backend="auto"):
         self.models = Path(model_dir)
+        self.output_backend = output_backend
         self._lock = threading.RLock()
         self._generation = 0
         self._active = None
@@ -812,7 +872,7 @@ class LiveEngine:
             with self._lock:
                 if self._generation != epoch:
                     return
-            p.open(i,o)
+            p.open(i,o,output_backend=self.output_backend)
             with self._lock:
                 if self._generation == epoch:
                     p.armed = True
@@ -892,7 +952,7 @@ class LiveEngine:
                     if self._generation != epoch:
                         return
                 try:
-                    candidate.open(i,o)
+                    candidate.open(i,o,output_backend=self.output_backend)
                     with self._lock:
                         if self._generation == epoch:
                             candidate.armed = True
@@ -927,6 +987,7 @@ class LiveEngine:
             result.update(self._retired_losses)
             if p:
                 result.update(provider=p.model_name, notice=p.notice, latency_ms=p.latency_ms,
+                              capture_clock_ahead=bool(p.capture_clock_ahead_blocks),
                               input_db=p.input_db, output_db=p.output_db)
                 for name, count in p.losses().items():
                     result[name] += count

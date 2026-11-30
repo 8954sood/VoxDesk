@@ -1,0 +1,74 @@
+name: Windows portable release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check release version
+        run: |
+          version=$(python -c 'from voxdesk import __version__; print(__version__)')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Build x64 launcher, uninstaller, audio DLL and portable ZIP
+        run: |
+          python -m pip install ziglang==0.14.1
+          export ZIG="$(python -c 'from pathlib import Path; import ziglang; print(Path(ziglang.__file__).with_name("zig"))')"
+          bash scripts/cross_build.sh
+          cd dist
+          sha256sum VoxDesk-*-Windows-x64-Portable.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+      - name: Verify checksum and launch packaged EXE on Windows
+        shell: pwsh
+        run: |
+          $archive = Get-Item "VoxDesk-$($env:GITHUB_REF_NAME.Substring(1))-Windows-x64-Portable.zip"
+          $expected = (Get-Content SHA256SUMS.txt -Raw).Split(' ')[0]
+          if ((Get-FileHash $archive).Hash -ne $expected) { throw 'ZIP checksum mismatch' }
+          Expand-Archive $archive -DestinationPath package
+          $env:VOXDESK_DATA_DIR = Join-Path $env:RUNNER_TEMP 'VoxDesk-test'
+          $exe = (Resolve-Path package/VoxDesk/VoxDesk.exe).Path
+          $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Self-test exited with $($process.ExitCode)" }
+          $report = Get-Content "$env:VOXDESK_DATA_DIR/diagnostics.json" -Raw | ConvertFrom-Json
+          if ($report.providers -notcontains 'DmlExecutionProvider') { throw 'Missing DirectML provider' }
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+      - name: Publish verified Windows portable and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxDesk ${GITHUB_REF_NAME#v}" \
+            --notes 'Windows 11 x64용 포터블입니다. ZIP 전체를 압축 해제하고 VoxDesk.exe를 실행하세요. 모델과 VB-CABLE은 앱 설정에서 설치할 수 있습니다.'

@@ -24,6 +24,36 @@ INSTALLER = "VBCABLE_Setup_x64.exe"
 # Explicit install + hidden vendor UI, confirmed in the pinned Pack46 binary.
 # Do not request reboot, modify certificate stores or bypass Windows prompts.
 INSTALL_ARGS = "-i -h"
+RECOMMENDED_LATENCY = 3072
+INTERNAL_RATE = 48000
+# The Pack46 x64 driver reads these DWORDs on initialization. Recheck the
+# vendor defaults *after* elevation so an intervening control-panel edit wins.
+# Only this fixed command is elevated, never a script from a staging folder.
+_SAVE_DEFAULTS = rf"""
+$ErrorActionPreference = 'Stop'
+$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+try {{
+    $key = $base.CreateSubKey('SOFTWARE\VB-Audio\Cable')
+    $wanted = @{{VBAudioCableWDM_SR = {INTERNAL_RATE}; VBAudioCableWDM_Latency = {RECOMMENDED_LATENCY}}}
+    foreach ($name in $wanted.Keys) {{
+        if ($key.GetValueNames() -contains $name) {{
+            $old = $key.GetValue($name)
+            if ($key.GetValueKind($name) -ne 'DWord') {{ exit 2 }}
+            if ($old -ne $wanted[$name] -and !($name -eq 'VBAudioCableWDM_Latency' -and $old -eq 7168)) {{ exit 2 }}
+        }}
+    }}
+    foreach ($name in $wanted.Keys) {{
+        if ($key.GetValue($name) -ne $wanted[$name]) {{ $key.SetValue($name, $wanted[$name], 'DWord') }}
+    }}
+    foreach ($name in $wanted.Keys) {{
+        if ($key.GetValue($name) -ne $wanted[$name]) {{ exit 1 }}
+    }}
+}} catch {{ exit 1 }} finally {{
+    if ($key) {{ $key.Close() }}
+    $base.Close()
+}}
+exit 0
+""".strip()
 _x64only = 8
 _RENDER = re.compile(r"^cable input\s*\(\s*(?:\d+\s*-\s*)?vb[- ]audio virtual cable\s*\)$", re.I)
 _CAPTURE = re.compile(r"^cable output\s*\(\s*(?:\d+\s*-\s*)?vb[- ]audio virtual cable\s*\)$", re.I)
@@ -224,7 +254,7 @@ class _SHELLEXECUTEINFOW(c.Structure):
                 ("dwHotKey", w.DWORD), ("hIconOrMonitor", w.HANDLE), ("hProcess", w.HANDLE)]
 
 
-def _elevated_setup(path, hwnd):
+def _run_elevated(path, hwnd, arguments, *, show=True):
     shell = c.WinDLL("shell32", use_last_error=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
     ole = c.WinDLL("ole32", use_last_error=True)
@@ -240,9 +270,9 @@ def _elevated_setup(path, hwnd):
     entry.hwnd = hwnd
     entry.lpVerb = "runas"
     entry.lpFile = str(path)
-    entry.lpParameters = INSTALL_ARGS
+    entry.lpParameters = arguments
     entry.lpDirectory = str(path.parent)
-    entry.nShow = 1
+    entry.nShow = 1 if show else 0
     rc = init(None, 0x2 | 0x4)  # COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
     if rc < 0:
         raise RuntimeError("Windows 설치 창을 초기화하지 못했어요.")
@@ -265,6 +295,43 @@ def _elevated_setup(path, hwnd):
             close(entry.hProcess)
     finally:
         uninit()
+
+
+def _elevated_setup(path, hwnd):
+    return _run_elevated(path, hwnd, INSTALL_ARGS)
+
+
+def _save_driver_defaults(hwnd):
+    # Resolve Windows PowerShell from the OS, independent of PATH and the
+    # working directory. The driver setup retains its own vendor UAC prompt.
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    directory = c.create_unicode_buffer(32768)
+    size = _fn(kernel, "GetSystemDirectoryW", w.UINT, w.LPWSTR, w.UINT)(directory, len(directory))
+    if not 0 < size < len(directory):
+        raise OSError("Windows 시스템 폴더를 확인하지 못했어요.")
+    path = Path(directory.value) / "WindowsPowerShell/v1.0/powershell.exe"
+    args = f'-NoLogo -NoProfile -NonInteractive -Command "{_SAVE_DEFAULTS}"'
+    return _run_elevated(path, hwnd, args, show=False)
+
+
+def install_with_settings(hwnd, *, status=lambda _: None, cancel=lambda: False, endpoint_ready=None):
+    """Keep driver detection and post-install configuration outcomes separate."""
+    state = install(hwnd, status=status, cancel=cancel, endpoint_ready=endpoint_ready)
+    if state not in ("ready", "reboot"):
+        return state, ""
+    try:
+        _check(cancel)
+        status("VB-CABLE 지연과 내부 샘플레이트를 저장하는 중… Windows 관리자 승인이 필요해요.")
+        code = _save_driver_defaults(hwnd)
+    except Cancelled:
+        return state, "드라이버 추천값 저장을 건너뛰었어요."
+    except (OSError, RuntimeError):
+        code = 1
+    if code == 2:
+        return state, "VB-CABLE에 이미 저장된 사용자 설정을 유지했어요."
+    if code:
+        return state, "드라이버 추천값을 저장하지 못했어요. VB-CABLE 제어판에서 조정할 수 있어요."
+    return state, f"VB-CABLE에 {RECOMMENDED_LATENCY:,}샘플 · 48 kHz를 저장했어요. 드라이버가 다음에 시작할 때 적용돼요."
 
 
 def install(hwnd, *, status=lambda _: None, cancel=lambda: False,
