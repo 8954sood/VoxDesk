@@ -687,6 +687,23 @@ def test_custom_is_seeded_once_and_builtins_stay_unchanged(desk, app):
     assert w.config().chunk_ms == 8 and w.config().precision == "fp32"
 
 
+def test_low_latency_denoise_saved_in_settings_drives_the_engine_config(desk, app):
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    prefs = hub.preferences
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+    prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    prefs.buffer.setValue(0)
+    prefs.denoise.setChecked(True)
+    prefs.low_latency_denoise.setChecked(True)
+    hub.save_btn.click()
+    w.settings = Settings.load(w.settings_path)
+    assert w.config().use_low_latency_denoise
+    assert not w.config("balanced").use_low_latency_denoise
+
+
 def test_legacy_active_tuning_becomes_custom_before_audio_starts(desk, app):
     base, _, _ = desk
     path = base.settings_path.parent / "legacy"

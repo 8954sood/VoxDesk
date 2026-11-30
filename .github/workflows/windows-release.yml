@@ -92,6 +92,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt \
+          options=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt "${options[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxDesk ${GITHUB_REF_NAME#v}" \
             --notes 'Windows 11 x64용 포터블입니다. ZIP 전체를 압축 해제하고 VoxDesk.exe를 실행하세요. 모델과 VB-CABLE은 앱 설정에서 설치할 수 있습니다.'

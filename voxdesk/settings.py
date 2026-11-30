@@ -10,7 +10,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from subprocess import list2cmdline
 
-APP = "VoxDesk"
+FAST_PREVIEW = (Path(__file__).resolve().parents[2] / "Fast.preview").is_file()
+APP = "VoxDesk-DeepFilterNet3-Fast" if FAST_PREVIEW else "VoxDesk"
 ID = re.compile(r"^[0-9a-f]{32}$")
 STARTUP = r"Software\Microsoft\Windows\CurrentVersion\Run"
 

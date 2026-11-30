@@ -195,3 +195,20 @@ Windows 11과 RTX 5070 Ti에서 같은 합성 음성, INT8·8ms·버퍼 0, 추�
 모든 표식의 상관은 0.999 이상이었다. RTX와 CPU를 쓰는 양쪽에서 가상 출력 경로를 바꿨을 때의 차이가 추론 엔진 사이의 차이보다 컸다.
 
 CPU를 4스레드로만 바꾼 WDM-KS에서는 18/18 검출, p50 126.0ms, p95 133.0ms, 재생 부족 288샘플이었다. 별도 고정 프레임 추론 실행의 프로세스별 Windows GPU 카운터를 DXGI 어댑터와 대조해 RTX 5070 Ti 사용을 확인했다.
+
+#### 저지연 음성 분리 측정
+
+고급 설정에서 마이크 소음 억제와 **저지연 음성 분리 (실험)**를 켜고 청크 8ms, 추가 버퍼 0을 선택한다. 표준 DeepFilterNet3가 걸러낸 신호를 VoxLock에 보낸다. VoxLock은 같은 가중치에서 더 일찍 합성한 샘플을 사용한다. 출력은 등록 화자 분리 결과에서만 가져온다.
+
+포터블 폴더의 PowerShell에서 다음처럼 재현할 수 있다. 장치 번호와 파일 경로는 PC에 맞춘다. 등록 음성과 같은 화자의 0.25~10초 음원을 사용한다. 여러 음원을 지정하면 한 세션 안에서 번갈아 재생한다.
+
+```powershell
+.\runtime\python.exe .\app\measure_cable.py --list
+.\runtime\python.exe .\app\measure_cable.py --low-latency --engine cpu --precision int8 --threads 2 --reference ref.wav --speech word1.wav --speech word2.wav --models "$env:LOCALAPPDATA\VoxDesk-DeepFilterNet3-Fast\models" --microphone 26 --output 29 --reader 27 --repeat 6
+```
+
+같은 정밀도의 DirectML은 `--engine gpu --precision int8 --threads 1`로 비교한다. `--low-latency`를 빼면 표준 합성으로 측정한다. `reader_callback_ms`는 입력 블록의 샘플 시각부터 실제 수신 앱 콜백까지의 시간이다. `provider_match`, 검출/전체 개수, 상관, 입력 누락, 오래된 출력 폐기, 재생 부족, 장치 언더런을 지연과 함께 확인한다.
+
+`--microphone 장치번호`를 추가하면 실제 마이크의 콜백 크기와 시계를 쓰고, 녹음 버퍼 대신 지정한 WAV를 엔진에 전달한다. 측정 기준은 콜백 도착 시각에서 블록 길이를 뺀 뒤 표식의 샘플 위치를 더한 값이다. 마이크 캡슐과 ADC 사이의 지연, 수신 앱의 후속 처리는 따로 측정해야 한다.
+
+표준 DeepFilterNet3와 같은 VoxLock 가중치로 출력 창의 겹침을 288샘플(16 kHz에서 18 ms) 줄였다. 로컬 두 화자 혼합물에서 등록 화자가 12 dB 작을 때 출력의 신호 투영으로 추정한 화자 분리비는 표준 1.27 dB, Fast 1.31 dB였다. 같은 크기의 혼합에서는 24.72 dB와 24.60 dB였다. 이 값은 해당 음원과 등록 프로필에 대한 결과다.

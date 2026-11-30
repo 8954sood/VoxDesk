@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from scripts.measure_cable import RATE, detect
+from scripts.measure_cable import RATE, detect, feed_microphone_clock
 
 
 def test_marker_reports_the_packet_arrival_and_the_sample_time():
@@ -24,3 +24,33 @@ def test_silent_reference_is_inconclusive():
     positions = np.arange(479, RATE, 480)
     assert detect(wave, positions, positions / RATE, wave[:2400], .1)["reason"] == "silent_reference"
     assert detect(wave, positions, positions / RATE, np.ones(2400), .1)["reason"] == "silent_capture"
+
+
+def test_real_callback_clock_injects_only_test_samples_and_handles_short_tail():
+    import threading
+    from unittest.mock import Mock
+
+    pipe = Mock()
+    pipe.armed = False
+    pipe.fault = threading.Event()
+    capture = pipe.capture
+    counts = [37, 23, 96]
+    signal = np.linspace(0., .2, 123, dtype=np.float32)
+
+    def start(inlet, outlet):
+        def input_callbacks():
+            import time
+            while not pipe.armed:
+                time.sleep(.001)
+            for count in counts:
+                pipe.capture(np.full((count, 1), .99), count, None, None)
+        worker = threading.Thread(target=input_callbacks, daemon=True)
+        worker.start()
+
+    pipe.open.side_effect = start
+    offsets, stamps, _ = feed_microphone_clock(pipe, 1, 2, signal)
+    assert offsets == [0, 37, 60] and len(stamps) == 3
+    samples = np.concatenate([call.args[0][:, 0] for call in capture.call_args_list])
+    np.testing.assert_array_equal(samples, np.pad(signal, (0, sum(counts) - len(signal))))
+    assert not pipe.armed and pipe.capture is capture
+    pipe.close.assert_called_once()

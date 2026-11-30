@@ -26,7 +26,7 @@ from . import engine as api
 from . import vbcable, visual
 from .model_store import Cancelled, ModelStore
 from .profiles import TARGET_SECONDS, ProfileStore, load_audio, mono16, validate_voice, write_wav
-from .settings import Settings, data_dir, set_startup, startup_state
+from .settings import FAST_PREVIEW, Settings, data_dir, set_startup, startup_state
 
 PRESET_NAMES = {"low": "저지연", "balanced": "균형", "strong": "강력한 분리", "custom": "사용자 설정"}
 VIRTUAL = re.compile(r"cable|vb.audio|voicemeeter|virtual|loopback|blackhole|vac\b|"
@@ -326,11 +326,13 @@ class Preferences(QObject):
         self.clarity.setToolTip("비교 샘플 05: 입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다. 끄면 기존 필터를 사용합니다.")
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
         self.short_output_period = QCheckBox("짧은 WASAPI 출력 주기")
+        self.low_latency_denoise = QCheckBox("저지연 음성 분리 (실험)")
+        self.low_latency_denoise.setToolTip("마이크 소음 억제, 8 ms 청크, 추가 버퍼 0에서 적용해요. 표준 DeepFilterNet3로 소음을 줄인 뒤 VoxLock의 출력 합성을 18 ms 앞당겨요.")
         self.short_output_period.setToolTip("INT8 · 버퍼 0에서 CPU 8 ms에 적용합니다. DeepFilterNet3를 켜면 DirectML 8 ms와 CPU 16 ms도 지원합니다. 끊김이 늘면 꺼 주세요.")
         self.short_output_period.setVisible(sys.platform == "win32")
         self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,
                                  self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm,
-                                 self.short_output_period)
+                                 self.short_output_period, self.low_latency_denoise)
         self.general = QWidget()
         self.processing = QWidget()
         general = QVBoxLayout(self.general)
@@ -379,6 +381,7 @@ class Preferences(QObject):
         ]))
         ev.addWidget(muted("Auto는 CPU를 사용해요. 분리가 끊기면 CPU 또는 균형 프리셋으로 돌아오세요."))
         ev.addWidget(self.short_output_period)
+        ev.addWidget(self.low_latency_denoise)
         processing.addWidget(engine)
         audio, au = visual.card()
         au.addWidget(visual.label("음량과 보정", "section"))
@@ -499,6 +502,7 @@ class Preferences(QObject):
         self.clarity.setChecked(config.clarity)
         self.prewarm.setChecked(config.prewarm)
         self.short_output_period.setChecked(config.short_output_period)
+        self.low_latency_denoise.setChecked(config.low_latency_denoise)
 
     def enable_fields(self, on):
         for w in getattr(self, "advanced_widgets", ()):
@@ -519,7 +523,8 @@ class Preferences(QObject):
                    buffer_ms=self.buffer.value(), input_gain_db=self.input_gain.value(),
                    output_gain_db=self.output_gain.value(), denoise=self.denoise.isChecked(),
                    prewarm=self.prewarm.isChecked(), clarity=self.clarity.isChecked(),
-                   short_output_period=self.short_output_period.isChecked())
+                   short_output_period=self.short_output_period.isChecked(),
+                   low_latency_denoise=self.low_latency_denoise.isChecked())
 
     def apply(self):
         if self.window.model_online:
@@ -1765,7 +1770,7 @@ class MainWindow(QMainWindow):
         self.exiting = False
         self.pending_refresh = False
         self.main_delay = None
-        self.setWindowTitle("VoxDesk")
+        self.setWindowTitle("VoxDesk · DeepFilterNet3 Fast" if FAST_PREVIEW else "VoxDesk")
         self.setWindowIcon(app_icon())
         self.setMinimumSize(480, 607)
         self.resize(500, 620)
@@ -2254,6 +2259,7 @@ class MainWindow(QMainWindow):
             "output_gain_db": lambda v: type(v) in (int, float) and -24 <= v <= 18,
             "clarity": lambda v: type(v) is bool,
             "short_output_period": lambda v: type(v) is bool,
+            "low_latency_denoise": lambda v: type(v) is bool,
             "denoise": lambda v: type(v) is bool,
             "prewarm": lambda v: type(v) is bool,
         }
@@ -2265,7 +2271,9 @@ class MainWindow(QMainWindow):
     def refresh_preset_hint(self):
         cfg = self.config()
         desc = f"{cfg.precision.upper()} · {cfg.chunk_ms}ms 청크 + {cfg.buffer_ms}ms 추가 버퍼"
-        if cfg.denoise:
+        if cfg.use_low_latency_denoise:
+            desc += " · 저지연 음성 분리"
+        elif cfg.denoise:
             desc += " · DeepFilterNet3 켬"
         if cfg.prewarm:
             desc += ' · 등록 음성으로 준비'
@@ -2555,6 +2563,10 @@ class MainWindow(QMainWindow):
             if auto_out:
                 outs = [("CABLE Input" if k == auto_out else name, k) for name, k in outs]
             preferred_out = out_prev if out_prev else auto_out
+            if FAST_PREVIEW and auto_out and not out_prev:
+                ks = [key for key, device in self.device_map.items() if vbcable.is_ks_render(device)]
+                if len(ks) == 1:
+                    preferred_out = ks[0]
             add_combo(self.input, [("실제 마이크 선택", "")] + ins, preferred_in)
             add_combo(self.output, [(("가상 출력 선택" if outs else "CABLE 설치 후 새로고침"), "")] + outs,
                       preferred_out)
@@ -2623,7 +2635,7 @@ class MainWindow(QMainWindow):
         shown_provider = {"CPUExecutionProvider": "CPU", "DmlExecutionProvider": "DirectML"}.get(prov, prov)
         self.timing.setText(f"지연 {delay}  ·  {shown_provider}  ·  {self.config().precision.upper()}"
                             if status == "running" else "지연 —  ·  추론 엔진 대기")
-        self.timing.setToolTip("마이크가 미래의 캡처 시각을 보고해 지연이 실제보다 짧게 표시될 수 있어요."
+        self.timing.setToolTip("마이크가 미래 시각을 보고해 콜백 도착 시각과 블록 길이로 입력 시각을 추정했어요. 가상 케이블 수신 지연은 별도예요."
                                if s.get("capture_clock_ahead") else
                                "입력과 출력 장치의 콜백 시각으로 추정한 값입니다. 케이블 수신 지연은 별도예요.")
         inp, out = self.selected_input(), self.selected_output()

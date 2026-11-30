@@ -7,8 +7,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 if (ROOT.parent / "voxdesk").is_dir():
     sys.path.insert(0,str(ROOT.parent))
-DATA = Path(os.environ.get("VOXDESK_DATA_DIR", "").strip() or
-            Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "VoxDesk")
+from voxdesk.settings import FAST_PREVIEW, Settings, data_dir
+
+DATA = data_dir()
 DATA.mkdir(parents=True, exist_ok=True)
 MODELS = ROOT.parent / "models"
 
@@ -33,6 +34,13 @@ def self_test():
         y = vc.isolate(np.r_[ref[:2048],ref[:2048]],sample=ref)
         assert len(y)==4096 and np.isfinite(y).all()
         result["cpu_inference"]="ok"
+        fast = EngineConfig(device="cpu", precision="int8", chunk_ms=8, buffer_ms=0,
+                            denoise=True, low_latency_denoise=True)
+        voice = create_model(store.root, fast).stream(ref)
+        fast_audio = np.concatenate((voice.push(ref[:4096]), voice.finish_file()))
+        if len(fast_audio) != 4096 or not np.isfinite(fast_audio).all() or not fast_audio.any():
+            raise RuntimeError("Low latency synthesis self-test failed")
+        result["low_latency_synthesis"] = "ok"
     else:
         result["cpu_inference"]="미실행: VoxDesk에서 INT8 모델을 먼저 다운로드하세요."
     if gpu_available() and store.prepare("fp16"):
@@ -62,6 +70,10 @@ def main():
         if "--self-test" in sys.argv:
             self_test()
             return 0
+        if FAST_PREVIEW and not (DATA / "settings.json").exists():
+            defaults = dict(device="cpu", precision="int8", threads=2, chunk_ms=8, buffer_ms=0,
+                            denoise=True, low_latency_denoise=True, clarity=False, short_output_period=True)
+            Settings(preset="custom", advanced={"custom": defaults}).save(DATA / "settings.json")
         from voxdesk.ui import run
         return run(argv=sys.argv[1:],model_dir=MODELS)
     finally:

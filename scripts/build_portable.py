@@ -32,7 +32,7 @@ def verify_pe(path):
         assert int.from_bytes(f.read(2),"little")==0x8664,path
         f.seek(off+24+68)
         assert int.from_bytes(f.read(2),"little")==2,path
-def finalize_portable(stage, dest):
+def finalize_portable(stage, dest, *, fast_preview=False):
     manifest=stage/"SHA256SUMS.txt"
     manifest.write_text("".join(f"{digest(f)}  {f.relative_to(stage).as_posix()}\n"
                                 for f in sorted(stage.rglob("*")) if f.is_file() and f != manifest),
@@ -42,8 +42,11 @@ def finalize_portable(stage, dest):
             if f.is_file(): z.write(f,f.relative_to(stage.parent).as_posix())
     with ZipFile(dest) as z:
         assert not any(x.lower().endswith(".onnx") or x.startswith("VoxDesk/models/") for x in z.namelist())
-        if "VoxDesk/VoxDesk-Uninstall.exe" not in z.namelist():
+        if not fast_preview and "VoxDesk/VoxDesk-Uninstall.exe" not in z.namelist():
             raise RuntimeError("Missing portable uninstaller")
+        if fast_preview and ("VoxDesk/Fast.preview" not in z.namelist() or
+                                 "VoxDesk/VoxDesk-Uninstall.exe" in z.namelist()):
+            raise RuntimeError("Invalid standalone preview package")
         err=z.testzip()
         if err:raise RuntimeError(f"Archive CRC failed for {err}")
 
@@ -95,20 +98,28 @@ def main():
     shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll"))
     shutil.copy2(ROOT/"scripts"/"run.py",app/"run.py")
     shutil.copy2(ROOT/"scripts"/"measure_cable.py",app/"measure_cable.py")
-    shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
+    shutil.copy2(build/"vox_df3.dll", app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
     shutil.copy2(ROOT/"README.ko.md",stage/"README.ko.md")
+    shutil.copy2(ROOT/"TESTING.ko.md",stage/"TESTING.ko.md")
     (stage/"Diagnostics.cmd").write_bytes(b'@echo off\r\nstart "" /wait "%~dp0VoxDesk.exe" --self-test\r\nif errorlevel 1 ( type "%LOCALAPPDATA%\\VoxDesk\\startup-error.log" ) else ( type "%LOCALAPPDATA%\\VoxDesk\\diagnostics.json" )\r\npause\r\n')
     launcher=args.launcher or build/"VoxDesk.exe"
     verify_pe(launcher)
     shutil.copy2(launcher,stage/"VoxDesk.exe")
-    add_uninstaller(stage,args.uninstaller or build/"VoxDesk-Uninstall.exe")
     packages=["CPython "+CPYTHON+" "+digest(embed)]
     packages += [wh[k].name+" "+digest(wh[k]) for k in WHEEL_PINS]
     (stage/"licenses"/"dependencies.txt").write_text("\n".join(packages)+"\n",encoding="utf-8")
     version=next(line.split('"')[1] for line in (ROOT/"voxdesk"/"__init__.py").read_text().splitlines()
                  if line.startswith("__version__ = "))
+    preview = "-fast." in version
+    if preview:
+        (stage/"Fast.preview").write_text(version + "\n", encoding="utf-8")
+        diagnostics = stage/"Diagnostics.cmd"
+        diagnostics.write_bytes(diagnostics.read_bytes().replace(b"%LOCALAPPDATA%\\VoxDesk\\",
+                                                               b"%LOCALAPPDATA%\\VoxDesk-DeepFilterNet3-Fast\\"))
+    else:
+        add_uninstaller(stage,args.uninstaller or build/"VoxDesk-Uninstall.exe")
     dest=out/f"VoxDesk-{version}-Windows-x64-Portable.zip"
-    finalize_portable(stage,dest)
+    finalize_portable(stage,dest,fast_preview=preview)
     print(f"{dest.name} {dest.stat().st_size} bytes sha256={digest(dest)}")
 if __name__=="__main__":main()
