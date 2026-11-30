@@ -43,8 +43,8 @@ def main():
     ui.apply_theme(app, "dark")
     devices = [
         api.Device(1, "USB Microphone (HyperX QuadCast)", 1, 0, "Windows WASAPI", 48000),
-        api.Device(2, "CABLE Input (VB-Audio Virtual Cable)", 0, 2, "Windows WASAPI", 48000),
-        api.Device(3, "CABLE Output (VB-Audio Virtual Cable)", 2, 0, "Windows WASAPI", 48000),
+        api.Device(2, "Line 1 (Virtual Audio Cable)", 0, 2, "Windows WASAPI", 48000),
+        api.Device(3, "Line 1 (Virtual Audio Cable)", 2, 0, "Windows WASAPI", 48000),
         api.Device(4, "헤드폰 (Realtek Audio)", 0, 2, "Windows WASAPI", 48000),
     ]
     api.devices = lambda **_: devices[:]

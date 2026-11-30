@@ -34,9 +34,9 @@ DeepFilterNet3 켬, 선명도 보정 끔, 1스레드. 짧은 주기는 이 기�
 ## Windows에서 추가 확인할 항목
 
 1. 클린 Windows 11 x64에서 처음 실행해 창만 열리고 권한 요청이나 다운로드가 뜨지 않는지 확인한다.
-2. **VB-CABLE 설치**를 눌러 먼저 앱 확인에서 거절한다. 다시 눌러 앱 확인 후 Windows UAC에서 취소한다. 둘 다 설치되지 않아야 한다.
-3. 설치를 승인한다. VB-Audio 설치 창의 **Install Driver** 버튼을 추가로 누르지 않고 진행되는지 확인한다. Windows 자체의 보안 확인은 검토 후 승인하고, 필요한 경우 재부팅한다. 이후 VoxDesk에 **CABLE Input**이 잡히는지, Discord에서 **CABLE Output**이 입력 후보에 나타나는지 확인한다. Windows 기본 출력이 예상과 다르면 실제 헤드셋을 다시 고른다.
-4. VB-CABLE이 이미 설치된 PC에서는 설치 버튼이 비활성화되고, 이전에 선택한 다른 가상 출력은 그대로인지 확인한다. 모델 선택과 설치는 케이블 유무와 관계없이 작동해야 한다.
+2. **VAC Lite 설치**에서 앱 확인과 Windows 관리자 승인을 각각 취소하고 결과를 확인한다.
+3. 설치를 승인하고 공식 설치 창에서 라이선스와 Install을 확인한다. 설치 후 VoxDesk에 Line Out (Virtual Cable 1)이, 수신 앱에 Line 1 (Virtual Audio Cable)이 나타나는지 확인한다. Windows 기본 재생은 실제 헤드폰을 선택한다.
+4. VAC가 이미 설치된 PC에서는 설치 버튼이 비활성화되고, 이전에 선택한 다른 가상 출력은 그대로인지 확인한다. 모델 선택과 설치는 케이블 유무와 관계없이 작동해야 한다.
 
 - 런처 아이콘만 다시 빌드: `bash scripts/build_launcher.sh` (Zig; `ZIG`로 경로 지정 가능). `scripts/launcher.rc`가 앱과 동일한 `voxdesk/assets/icons/voxdesk.ico`를 EXE에 넣는다. 디자인 원본은 같은 폴더의 SVG이며, 바꾼 뒤 PySide6 환경에서 `python scripts/render_icon.py`로 ICO를 다시 생성한다.
 

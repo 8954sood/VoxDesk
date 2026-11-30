@@ -1,0 +1,6 @@
+Virtual Audio Cable is a product of Eugene Muzychenko.
+VoxDesk downloads the official VAC Lite package when installation is requested.
+The vendor installer displays its license agreement. The Lite edition is for
+private home use unrelated to income generation.
+https://vac.muzychenko.net/en/download.htm
+https://vac.muzychenko.net/en/license.txt
