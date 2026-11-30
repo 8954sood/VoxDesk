@@ -6,3 +6,5 @@ zig_bin="${ZIG:-zig}"
 "$zig_bin" rc /I . /FO build/VoxDesk.res scripts/launcher.rc
 "$zig_bin" cc -target x86_64-windows-gnu -Os -municode -Wl,--subsystem,windows \
     scripts/launcher.c build/VoxDesk.res -luser32 -lshell32 -o build/VoxDesk.exe
+"$zig_bin" cc -target x86_64-windows-gnu -Os -municode -Wl,--subsystem,windows \
+    scripts/uninstall.c build/VoxDesk.res -luser32 -lshell32 -ladvapi32 -o build/VoxDesk-Uninstall.exe

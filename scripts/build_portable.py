@@ -32,11 +32,31 @@ def verify_pe(path):
         assert int.from_bytes(f.read(2),"little")==0x8664,path
         f.seek(off+24+68)
         assert int.from_bytes(f.read(2),"little")==2,path
+def finalize_portable(stage, dest):
+    manifest=stage/"SHA256SUMS.txt"
+    manifest.write_text("".join(f"{digest(f)}  {f.relative_to(stage).as_posix()}\n"
+                                for f in sorted(stage.rglob("*")) if f.is_file() and f != manifest),
+                        encoding="utf-8")
+    with ZipFile(dest,"w",compression=ZIP_DEFLATED,compresslevel=5,allowZip64=True) as z:
+        for f in sorted(stage.rglob("*")):
+            if f.is_file(): z.write(f,f.relative_to(stage.parent).as_posix())
+    with ZipFile(dest) as z:
+        assert not any(x.lower().endswith(".onnx") or x.startswith("VoxDesk/models/") for x in z.namelist())
+        if "VoxDesk/VoxDesk-Uninstall.exe" not in z.namelist():
+            raise RuntimeError("Missing portable uninstaller")
+        err=z.testzip()
+        if err:raise RuntimeError(f"Archive CRC failed for {err}")
+
+def add_uninstaller(stage, uninstaller):
+    verify_pe(uninstaller)
+    shutil.copy2(uninstaller, stage/"VoxDesk-Uninstall.exe")
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--inputs",type=Path,default=ROOT/"build")
     p.add_argument("--output",type=Path,default=ROOT/"dist")
     p.add_argument("--launcher",type=Path)
+    p.add_argument("--uninstaller",type=Path)
     args=p.parse_args()
     build=args.inputs.resolve()
     out=args.output.resolve()
@@ -81,20 +101,13 @@ def main():
     launcher=args.launcher or build/"VoxDesk.exe"
     verify_pe(launcher)
     shutil.copy2(launcher,stage/"VoxDesk.exe")
+    add_uninstaller(stage,args.uninstaller or build/"VoxDesk-Uninstall.exe")
     packages=["CPython "+CPYTHON+" "+digest(embed)]
     packages += [wh[k].name+" "+digest(wh[k]) for k in WHEEL_PINS]
     (stage/"licenses"/"dependencies.txt").write_text("\n".join(packages)+"\n",encoding="utf-8")
-    manifest=stage/"SHA256SUMS.txt"
-    manifest.write_text("".join(f"{digest(f)}  {f.relative_to(stage).as_posix()}\n" for f in sorted(stage.rglob("*")) if f.is_file()),encoding="utf-8")
     version=next(line.split('"')[1] for line in (ROOT/"voxdesk"/"__init__.py").read_text().splitlines()
                  if line.startswith("__version__ = "))
     dest=out/f"VoxDesk-{version}-Windows-x64-Portable.zip"
-    with ZipFile(dest,"w",compression=ZIP_DEFLATED,compresslevel=5,allowZip64=True) as z:
-        for f in sorted(stage.rglob("*")):
-            if f.is_file(): z.write(f,f.relative_to(out).as_posix())
-    with ZipFile(dest) as z:
-        assert not any(x.endswith(".onnx") or x.startswith("VoxDesk/models/") for x in z.namelist())
-        err=z.testzip()
-        if err:raise RuntimeError(f"Archive CRC failed for {err}")
+    finalize_portable(stage,dest)
     print(f"{dest.name} {dest.stat().st_size} bytes sha256={digest(dest)}")
 if __name__=="__main__":main()
