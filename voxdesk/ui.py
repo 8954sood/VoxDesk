@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 import soxr
 
 from . import engine as api
-from . import vbcable, visual
+from . import vac, vbcable, visual
 from .model_store import Cancelled, ModelStore
 from .profiles import TARGET_SECONDS, ProfileStore, load_audio, mono16, validate_voice, write_wav
 from .settings import FAST_PREVIEW, Settings, data_dir, set_startup, startup_state
@@ -43,9 +43,9 @@ VOICE_LINES = (
     "방금 뭐라고 했어? 소리가 잠깐 끊겼어. 다시 한 번만 말해 줄래?",
 )
 HELP = (
-    "VoxDesk 입력은 실제 마이크, 출력은 CABLE Input을 선택하세요. "
-    "Discord·게임의 입력은 CABLE Output, 출력은 평소 쓰는 헤드폰을 선택하세요. "
-    "VoxDesk는 Windows나 Discord의 기본 장치를 바꾸지 않아요. "
+    "VoxDesk 입력은 실제 마이크, 출력은 Line Out (Virtual Cable 1)을 선택하세요. "
+    "Discord·게임의 입력은 Line 1 (Virtual Audio Cable), 출력은 평소 쓰는 헤드폰을 선택하세요. "
+    "드라이버 설치 뒤 Windows 기본 재생이 헤드폰인지 확인하세요. "
     "분리를 켜기 전까지 마이크는 송출되지 않아요."
 )
 
@@ -1395,7 +1395,7 @@ class DeviceModelSections(QWidget):
         self.cable_status.setTextFormat(Qt.TextFormat.PlainText)
         self.cable_status.setWordWrap(True)
         dv.addWidget(self.cable_status)
-        self.cable_btn = QPushButton("VB-CABLE 설치")
+        self.cable_btn = QPushButton("VAC Lite 설치")
         self.cable_btn.clicked.connect(window.install_cable)
         self.rescan_btn = QPushButton("장치 다시 확인")
         self.rescan_btn.clicked.connect(window.refresh_devices)
@@ -1403,14 +1403,14 @@ class DeviceModelSections(QWidget):
         buttons.addWidget(self.cable_btn)
         buttons.addWidget(self.rescan_btn)
         dv.addLayout(buttons)
-        guide = visual.label("VoxDesk 출력: CABLE Input  ·  Discord/게임 입력: CABLE Output", "chip")
+        guide = visual.label("VoxDesk 출력: Line Out  ·  Discord/게임 입력: Line 1", "chip")
         guide.setWordWrap(True)
         guide.setToolTip(HELP)
         dv.addWidget(guide)
         self.cable_attribution = muted(
-            f'VB-CABLE은 VB-Audio의 도네이션웨어예요. '
-            f'<a href="{vbcable.LICENSING}">라이선스 / 후원 안내</a> · '
-            f'<a href="{vbcable.PRODUCT}">공식 사이트</a>')
+            f'VAC Lite는 수익 활동과 관계없는 가정용이에요. '
+            f'<a href="{vac.LICENSING}">이용 조건</a> · '
+            f'<a href="{vac.PRODUCT}">공식 사이트</a>')
         self.cable_attribution.setTextFormat(Qt.TextFormat.RichText)
         self.cable_attribution.setOpenExternalLinks(True)
         cv.addWidget(self.cable_attribution)
@@ -1490,13 +1490,13 @@ class DeviceModelSections(QWidget):
         cable = w.cable_state
         labels = {
             "checking": "Windows에서 장치를 확인하는 중…",
-            "missing": "VB-CABLE이 없어요. 설치하면 PC 재부팅이 필요할 수 있어요.",
+            "missing": "VAC Lite가 없어요. 설치하면 PC 재부팅이 필요할 수 있어요.",
             "registered": "가상 장치 일부만 보이거나 이름이 달라요. 재설치하지 않고, Windows 소리 설정이나 재부팅 후 다시 확인해 주세요.",
-            "ready": "VB-CABLE을 찾았어요. Discord·게임에서는 CABLE Output을 선택하세요.",
+            "ready": "VAC Line 1을 찾았어요. 게임의 마이크로 Line 1을 선택하세요.",
             "error": "Windows에서 설치 여부를 확인하지 못했어요. 장치를 다시 확인해 주세요.",
         }
         cable_ready = cable == "ready" and not busy
-        self.cable_summary.setText("VB-CABLE 연결됨" if cable_ready else "")
+        self.cable_summary.setText("VAC 연결됨" if cable_ready else "")
         self.cable_summary.setVisible(cable_ready)
         self.detail_state(self.cable_more, self.cable_details, cable_ready, "가상 마이크")
         self.cable_status.setText(w.cable_note or labels[cable])
@@ -1736,7 +1736,7 @@ class MainWindow(QMainWindow):
         self.model_error = ""
         self.settings_dialog = None
         self.modal_active = False
-        self.cable_available = vbcable.supported()
+        self.cable_available = vac.supported()
         self.cable_event = None
         self.cable_state = "checking"
         self.cable_restart_required = False
@@ -1789,9 +1789,9 @@ class MainWindow(QMainWindow):
         self.statusline = QLabel("분리를 켜기 전에 마이크, CABLE, 음성 프로필을 선택하세요.")
         self.statusline.setWordWrap(True)
         self.statusline.setMinimumHeight(22)
-        self.route_hint = visual.label("내 마이크  →  음성 분리  →  CABLE Input", "chip")
+        self.route_hint = visual.label("내 마이크  →  음성 분리  →  가상 마이크", "chip")
         self.route_hint.setWordWrap(True)
-        self.route_detail = visual.label("Discord 입력에서 CABLE Output을 선택하세요.", "caption")
+        self.route_detail = visual.label("게임 입력에서 Line 1 (Virtual Audio Cable)을 선택하세요.", "caption")
         self.route_detail.setWordWrap(True)
         self.input = visual.Select()
         self.output = visual.Select()
@@ -2078,22 +2078,22 @@ class MainWindow(QMainWindow):
             return
         parent = self.settings_dialog or self
         reply = QMessageBox.question(
-            parent, "VB-CABLE 설치",
-            "VB-Audio 공식 서버에서 VB-CABLE을 받아 설치할까요?\n\n"
-            f"새 드라이버에 지연 {vbcable.RECOMMENDED_LATENCY:,}샘플과 내부 48 kHz를 저장해요. "
-            "호환되는 INT8 · 버퍼 0 설정에서는 짧은 WASAPI 출력 주기를 사용해요.\n\n"
-            "Windows에서 드라이버 설치와 추천값 저장을 각각 승인해 주세요. 재부팅이 필요하면 알려드려요.",
+            parent, "VAC Lite 설치",
+            "공식 서버에서 VAC Lite 4.71을 내려받아 설치할까요?\n\n"
+            "VAC Lite는 수익 활동과 관계없는 가정용입니다. Windows 관리자 승인을 거쳐 "
+            "공식 설치 창에서 라이선스와 Install을 확인하세요.\n\n"
+            "설치 후 Windows 기본 재생이 Line 1로 바뀌면 평소 쓰는 헤드폰을 선택하세요.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
         event = self.cable_event = threading.Event()
         hwnd = int(self.winId())
-        self.cable_note = "VB-CABLE 설치를 준비하는 중…"
+        self.cable_note = "VAC Lite 설치를 준비하는 중…"
         self.cable_settings_note = ""
         self.guard_controls()
         self.sync_settings()
-        self.worker.run(("cable", event), lambda: vbcable.install_with_settings(
+        self.worker.run(("cable", event), lambda: vac.install(
             hwnd, cancel=event.is_set,
             status=lambda message: self.cable_progress.emit(event, message),
             endpoint_ready=self.cable_endpoints_ready))
@@ -2111,10 +2111,10 @@ class MainWindow(QMainWindow):
 
     def cable_endpoints_ready(self):
         try:
-            render, capture = vbcable.endpoints(endpoint_keys(api.devices(refresh=True)))
+            render, capture = vac.endpoints(endpoint_keys(api.devices(refresh=True)))
         except (RuntimeError, OSError):
             return False
-        return vbcable.endpoint_state(render, capture) == "ready"
+        return vac.endpoint_state(render, capture) == "ready"
 
     def on_cable_progress(self, event, message):
         if event is self.cable_event and not self.exiting:
@@ -2123,11 +2123,11 @@ class MainWindow(QMainWindow):
 
     def probe_devices(self):
         rows = api.devices(refresh=True)
-        render, capture = vbcable.endpoints(endpoint_keys(rows))
-        state = vbcable.endpoint_state(render, capture)
+        render, capture = vac.endpoints(endpoint_keys(rows))
+        state = vac.endpoint_state(render, capture)
         if state == "missing" and self.cable_available:
             try:
-                if vbcable.driver_registered():
+                if vac.driver_registered():
                     state = "registered"
             except OSError:
                 state = "error"
@@ -2315,8 +2315,13 @@ class MainWindow(QMainWindow):
         if self.cable_event is not None:
             return "가상 마이크 설치가 끝날 때까지 기다려 주세요."
         out = self.selected_output()
-        render, capture = vbcable.endpoints(self.device_map)
-        if out and (capture or (self.output.currentData() not in render and not vbcable.is_ks_render(out))):
+        if out:
+            for cable in (vac, vbcable):
+                render, capture = cable.endpoints(self.device_map)
+                if self.output.currentData() in render or cable.is_ks_render(out):
+                    if not capture:
+                        return "가상 마이크의 녹음 장치가 연결되지 않았어요. Windows 소리 설정을 확인하세요."
+                    break
             return ""
         if self.cable_restart_required:
             return "가상 마이크를 사용하려면 PC를 다시 시작하세요."
@@ -2502,22 +2507,22 @@ class MainWindow(QMainWindow):
                 return
             self.cable_event = None
             if error is None:
-                value, self.cable_settings_note = value
                 if value in ("ready", "reboot"):
+                    self.cable_settings_note = "Windows 기본 재생은 평소 쓰는 헤드폰으로 설정하세요."
                     try:
                         self.enable_installed_output_period()
                     except (OSError, ValueError):
                         self.cable_settings_note += " VoxDesk의 짧은 출력 주기 설정을 저장하지 못했어요."
-            if isinstance(error, vbcable.Cancelled):
-                self.cable_note = "VB-CABLE 설치를 취소했어요."
+            if isinstance(error, vac.Cancelled):
+                self.cable_note = "VAC Lite 설치를 취소했어요."
             elif isinstance(error, (RuntimeError, ValueError)):
                 self.cable_note = str(error)
             elif error:
-                self.cable_note = "VB-CABLE을 설치하지 못했어요. 공식 페이지에서 수동 설치할 수 있어요."
+                self.cable_note = "VAC Lite를 설치하지 못했어요. 공식 페이지에서 수동 설치할 수 있어요."
             elif value == "present":
-                self.cable_note = "이미 설치된 VB-CABLE을 찾았어요. 장치를 다시 확인할게요."
+                self.cable_note = "이미 설치된 VAC를 찾았어요. 장치를 다시 확인할게요."
             elif value == "ready":
-                self.cable_note = "VB-CABLE 장치를 확인했어요."
+                self.cable_note = "VAC 장치를 확인했어요. 기본 재생은 헤드폰, 게임 마이크는 Line 1을 선택하세요."
             elif value == "reboot":
                 self.cable_restart_required = True
                 self.cable_state = "registered"
@@ -2554,21 +2559,17 @@ class MainWindow(QMainWindow):
             ins = [(d.name, k) for k, d in self.device_map.items() if d.inputs > 0 and not VIRTUAL.search(d.name)]
             outs = [(f"{d.name} · WDM-KS" if "WDM-KS" in d.api.upper() else d.name, k)
                     for k, d in self.device_map.items() if d.outputs > 0 and VIRTUAL.search(d.name)]
-            outs.sort(key=lambda row: (not bool(re.search(r"cable input", row[0], re.I)), row[0].casefold()))
+            outs.sort(key=lambda row: (not vac.is_ks_render(self.device_map[row[1]]), row[0].casefold()))
             in_prev = self.settings.input_device
             out_prev = self.settings.output_device
             preferred_in = in_prev if in_prev else (ins[0][1] if ins else "")
-            render, capture = vbcable.endpoints(self.device_map)
-            auto_out = render[0] if len(render) == len(capture) == 1 else ""
-            if auto_out:
-                outs = [("CABLE Input" if k == auto_out else name, k) for name, k in outs]
-            preferred_out = out_prev if out_prev else auto_out
-            if FAST_PREVIEW and auto_out and not out_prev:
-                ks = [key for key, device in self.device_map.items() if vbcable.is_ks_render(device)]
-                if len(ks) == 1:
-                    preferred_out = ks[0]
+            render, capture = vac.endpoints(self.device_map)
+            preferred_out = out_prev
+            if not preferred_out and vac.endpoint_state(render, capture) == "ready":
+                ks = [key for key, device in self.device_map.items() if vac.is_ks_render(device)]
+                preferred_out = ks[0] if len(ks) == 1 else render[0]
             add_combo(self.input, [("실제 마이크 선택", "")] + ins, preferred_in)
-            add_combo(self.output, [(("가상 출력 선택" if outs else "CABLE 설치 후 새로고침"), "")] + outs,
+            add_combo(self.output, [(("가상 출력 선택" if outs else "VAC 설치 후 새로고침"), "")] + outs,
                       preferred_out)
             # Retain a missing saved selection; do not silently select a different endpoint.
             if self.input.currentData():
@@ -2649,6 +2650,8 @@ class MainWindow(QMainWindow):
         if (out and capture and
                 (any(self.device_map[key] is out for key in render) or vbcable.is_ks_render(out))):
             self.route_detail.setText("Discord 입력에서 CABLE Output을 선택하세요.")
+        elif out and self.output.currentData() in vac.endpoints(self.device_map)[0]:
+            self.route_detail.setText("Discord·게임 입력에서 Line 1 (Virtual Audio Cable)을 선택하세요.")
         elif out and (line := re.search(r"\(virtual cable (\d+)\)$", out.name, re.I)):
             self.route_detail.setText(f"Discord·게임 입력에서 Line {line[1]} (Virtual Audio Cable)을 선택하세요.")
         elif out:
@@ -2706,7 +2709,7 @@ class MainWindow(QMainWindow):
 
     def request_shutdown(self):
         if self.cable_event is not None:
-            QMessageBox.information(self.settings_dialog or self, "VB-CABLE 설치 중",
+            QMessageBox.information(self.settings_dialog or self, "VAC Lite 설치 중",
                                     "설치가 끝난 뒤 VoxDesk를 종료해 주세요.")
             return False
         self.shutdown()

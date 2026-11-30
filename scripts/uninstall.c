@@ -230,7 +230,7 @@ int WINAPI wWinMain(HINSTANCE a,HINSTANCE b,PWSTR cmd,int show) {
         erase_data=choice==IDYES;
     }
     wchar_t confirm[CAP+320];
-    wsprintfW(confirm,L"다음 폴더 안의 VoxDesk 앱 파일을 삭제할까요?\n%s\n\n%s\nVB-CABLE과 일반 파일은 건드리지 않아요.",
+    wsprintfW(confirm,L"다음 폴더 안의 VoxDesk 앱 파일을 삭제할까요?\n%s\n\n%s\n가상 오디오 드라이버와 일반 파일은 건드리지 않아요.",
               root,erase_data?L"등록 음성, 설정, 모델도 삭제합니다.":L"등록 음성, 설정, 모델은 유지합니다.");
     if (MessageBoxW(NULL,confirm,title,MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return 0;
     if (running()) return error(L"VoxDesk가 실행 중이라 삭제하지 않았어요. 트레이에서 종료하고 다시 실행하세요.");

@@ -81,9 +81,9 @@ class FakeEngine:
 def desk(monkeypatch, tmp_path, app):
     e = FakeEngine()
     microphone = api.Device(11, "Microphone (Blue USB)", 1, 0, "Windows WASAPI", 48000)
-    fake_mic = api.Device(12, "CABLE Output (VB-Audio Virtual Cable)", 2, 0, "Windows WASAPI", 48000)
+    fake_mic = api.Device(12, "Line 1 (Virtual Audio Cable)", 2, 0, "Windows WASAPI", 48000)
     speaker = api.Device(13, "Headphones (Realtek)", 0, 2, "Windows WASAPI", 48000)
-    cable = api.Device(14, "CABLE Input (VB-Audio Virtual Cable)", 0, 2, "Windows WASAPI", 48000)
+    cable = api.Device(14, "Line 1 (Virtual Audio Cable)", 0, 2, "Windows WASAPI", 48000)
     rows = [microphone, fake_mic, speaker, cable]
     monkeypatch.setattr(api, "devices", lambda **_: rows[:])
     monkeypatch.setattr(api, "gpu_available", lambda: False)
@@ -163,7 +163,7 @@ def test_no_automatic_capture_and_start_with_stable_route(desk, app, tmp_path):
     wait(app, lambda: "분리 중" in w.state.text())
     assert e.started[0][:2] == (11, 14)
     assert e.started[0][4] == ("Microphone (Blue USB)", "Windows WASAPI",
-                                "CABLE Input (VB-Audio Virtual Cable)", "Windows WASAPI")
+                                "Line 1 (Virtual Audio Cable)", "Windows WASAPI")
     assert "37 ms" in w.timing.text()
     assert w.in_meter.value() != 0
     w.toggle.click()
@@ -381,12 +381,12 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
 
 
 def test_setup_is_explicit_and_remembers_skip(desk, app, monkeypatch):
-    from voxdesk import vbcable
+    from voxdesk import vac
     window, engine, _ = desk
-    monkeypatch.setattr(vbcable, "install", lambda *a, **k: pytest.fail("ran automatically"))
+    monkeypatch.setattr(vac, "install", lambda *a, **k: pytest.fail("ran automatically"))
     window.first_setup()
     assert window.settings_dialog.isVisible()
-    assert window.settings_dialog.setup.cable_summary.text() == "VB-CABLE 연결됨"
+    assert window.settings_dialog.setup.cable_summary.text() == "VAC 연결됨"
     assert not window.settings_dialog.setup.cable_btn.isEnabled()
     assert not engine.started
     window.settings_dialog.done_btn.click()
@@ -401,12 +401,12 @@ def test_setup_is_explicit_and_remembers_skip(desk, app, monkeypatch):
 
 
 def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monkeypatch):
-    from voxdesk import vbcable
+    from voxdesk import vac
     window, engine, rows = desk
     original = rows[:]
     rows[:] = [rows[0], rows[2]]
     window.cable_available = True
-    monkeypatch.setattr(vbcable, "driver_registered", lambda: False)
+    monkeypatch.setattr(vac, "driver_registered", lambda: False)
     window.refresh_devices()
     wait(app, lambda: window.cable_state == "missing")
     window.open_model_settings()
@@ -420,8 +420,7 @@ def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monke
         called.append(hwnd)
         rows[:] = original
         return "reboot"
-    monkeypatch.setattr(vbcable, "install", vendor)
-    monkeypatch.setattr(vbcable, "_save_driver_defaults", lambda hwnd: 0)
+    monkeypatch.setattr(vac, "install", vendor)
     dialog.cable_btn.click()
     assert not called and window.cable_event is None
     dialog.cable_btn.click()
@@ -735,11 +734,11 @@ def test_ready_sections_fold_independently_and_keep_attribution(desk, app):
     w.open_settings("processing")
     hub = w.settings_dialog
     cards = hub.setup
-    assert cards.cable_summary.text() == "VB-CABLE 연결됨"
+    assert cards.cable_summary.text() == "VAC 연결됨"
     assert cards.model_summary.text() == "INT8 사용 중"
     assert cards.cable_details.isHidden() and cards.model_details.isHidden()
     assert cards.cable_attribution.isVisible()
-    assert ui.vbcable.LICENSING in cards.cable_attribution.text()
+    assert ui.vac.LICENSING in cards.cable_attribution.text()
     cards.cable_more.click()
     assert cards.cable_details.isVisible() and cards.model_details.isHidden()
     cards.model_more.click()
@@ -782,12 +781,11 @@ def test_new_cable_install_enables_short_period_without_replacing_draft_or_prese
     prefs.output_gain.setValue(3)
     w.cable_state, w.cable_available = "missing", True
     monkeypatch.setattr(ui.QMessageBox, "question", lambda *args: ui.QMessageBox.StandardButton.Yes)
-    monkeypatch.setattr(ui.vbcable, "install", lambda *args, **kw: "ready")
-    monkeypatch.setattr(ui.vbcable, "_save_driver_defaults", lambda hwnd: 0)
+    monkeypatch.setattr(ui.vac, "install", lambda *args, **kw: "ready")
     w.install_cable()
     wait(app, lambda: w.cable_event is None and not w.devices_checking)
     assert w.settings.preset == previous
-    assert "3,072" in w.settings_dialog.setup.cable_result.text()
+    assert "헤드폰" in w.settings_dialog.setup.cable_result.text()
     assert prefs.dirty() and prefs.short_output_period.isChecked()
     prefs.apply()
     cfg = w.config()
@@ -970,7 +968,7 @@ def test_action_readiness_updates_when_profile_and_endpoints_change(desk, app, m
     pid, take = register(desk)
     assert w.toggle.isEnabled() and w.tray_toggle.isEnabled() and w.mic_test.isEnabled()
     assert w.live_hint.isHidden() and w.tests_hint.isHidden()
-    rows[:] = [d for d in rows if d.index != 12]  # VB-CABLE playback port without its record port.
+    rows[:] = [d for d in rows if d.index != 12]  # VAC playback port without its record port.
     w.refresh_devices()
     wait(app, lambda: not w.devices_checking)
     assert w.selected_output() is not None and not w.toggle.isEnabled()
@@ -1146,3 +1144,26 @@ def test_file_test_selects_any_registered_profile_without_changing_main(desk, ap
     d.ref_source.setCurrentIndex(d.ref_source.findData(""))
     assert d.file_reference() == external and d.go.isEnabled()
     d.reject()
+
+def test_fresh_vac_selection_and_saved_vb_selection_when_both_are_installed(desk, app):
+    window, _, rows = desk
+    rows.extend([
+        api.Device(15, "Output (VB-Audio Point)", 0, 16, "Windows WDM-KS", 48000),
+        api.Device(16, "Line Out (Virtual Cable 1)", 0, 2, "Windows WDM-KS", 48000),
+        api.Device(17, "CABLE Output (VB-Audio Virtual Cable)", 2, 0, "Windows WASAPI", 48000),
+    ])
+    window.settings.output_device = ""
+    window.refresh_devices()
+    wait(app, lambda: not window.devices_checking)
+    assert window.selected_output().index == 16
+    assert not window.output_blocker()
+    keys = ui.endpoint_keys(rows)
+    saved = next(k for k, d in keys.items() if d.index == 15)
+    window.output.setCurrentIndex(window.output.findData(saved))
+    window.refresh_devices()
+    wait(app, lambda: not window.devices_checking)
+    assert window.selected_output().index == 15 and not window.output_blocker()
+    rows[:] = [d for d in rows if d.index != 17]
+    window.refresh_devices()
+    wait(app, lambda: not window.devices_checking)
+    assert window.output_blocker()  # The VAC reader cannot complete a VB-CABLE route.
