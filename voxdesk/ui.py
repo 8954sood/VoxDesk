@@ -14,9 +14,9 @@ import numpy as np
 from PySide6.QtCore import QAbstractNativeEventFilter, QLockFile, QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QSpinBox, QStyleFactory,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QStyleFactory,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 import soxr
@@ -274,23 +274,22 @@ class Playback:
         return play
 
 
-class SettingsDialog(QDialog):
-    def __init__(self, window):
-        super().__init__(window)
-        self.setWindowTitle("설정")
-        self.setMinimumWidth(370)
+class Preferences(QObject):
+    def __init__(self, window, dialog):
+        super().__init__(dialog)
+        self.dialog = dialog
         self.window = window
-        self.dark = QComboBox()
+        self.dark = visual.Select()
         add_combo(self.dark, [("시스템", "system"), ("라이트", "light"), ("다크", "dark")],
                   window.settings.theme)
-        self.custom = QCheckBox("선택한 프리셋의 고급 설정을 직접 조정")
+        self.custom = QCheckBox("이 프리셋을 직접 조정")
         self.custom.toggled.connect(self.enable_fields)
         self.startup = QCheckBox("Windows 시작 시 트레이에서 실행")
         self.startup.setEnabled(sys.platform == "win32")
         self.startup.setChecked(startup_state())
         self.startup_initial = self.startup.isChecked()
         self.reset_all = False
-        self.dev = QComboBox()
+        self.dev = visual.Select()
         gpu_hint = "GPU (DirectML)" if window.gpu else "GPU (DirectML; 미감지)"
         add_combo(self.dev, [("Auto", "auto"), ("CPU", "cpu"), (gpu_hint, "gpu")])
         self.precision = visual.Select()
@@ -298,7 +297,7 @@ class SettingsDialog(QDialog):
         add_combo(self.precision, configs)
         self.threads = QSpinBox()
         self.threads.setRange(1, 8)
-        self.chunk = QComboBox()
+        self.chunk = visual.Select()
         add_combo(self.chunk, [(f"{i} ms", i) for i in (8, 16, 24, 32, 40, 48)])
         self.buffer = QSpinBox()
         self.buffer.setRange(0, 60)
@@ -318,34 +317,94 @@ class SettingsDialog(QDialog):
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
         self.advanced_widgets = (self.dev, self.precision, self.threads, self.chunk, self.buffer,
                                  self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm)
-        self.hint = muted("Ctrl + Alt + F9: 음성 분리 켜기/끄기. "
-                          "Auto는 CPU를 사용해요. GPU는 DirectML 제공자가 있을 때만 선택하세요. "
-                          "오디오 이상이 있으면 우선 균형 프리셋으로 돌아오세요.")
-        form = QFormLayout()
-        for name, widget in [("테마", self.dark), ("추론 장치", self.dev), ("모델 정밀도", self.precision),
-                             ("CPU 스레드", self.threads), ("추론 청크", self.chunk),
-                             ("추가 버퍼", self.buffer), ("입력 게인", self.input_gain),
-                             ("출력 게인", self.output_gain)]:
-            form.addRow(name, widget)
-        form.addRow(self.clarity)
-        form.addRow(self.denoise)
-        form.addRow(self.prewarm)
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        btns.button(QDialogButtonBox.StandardButton.Save).setText("저장")
-        btns.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
-        reset = btns.addButton("설정 초기화", QDialogButtonBox.ButtonRole.ResetRole)
-        reset.clicked.connect(self.reset)
-        btns.accepted.connect(self.accept_settings)
-        btns.rejected.connect(self.reject)
-        v = QVBoxLayout(self)
-        v.addWidget(self.startup)
-        v.addWidget(self.custom)
-        v.addLayout(form)
-        v.addWidget(self.hint)
-        v.addWidget(btns)
-        self.set_fields(window.config())
-        self.custom.setChecked(window.settings.preset in window.settings.advanced)
+        self.general = QWidget()
+        self.processing = QWidget()
+        general = QVBoxLayout(self.general)
+        general.setContentsMargins(0, 0, 0, 0)
+        appearance, av = visual.card()
+        av.addWidget(visual.label("화면 및 시작", "section"))
+        appearance_form = QFormLayout()
+        appearance_form.addRow("테마", self.dark)
+        av.addLayout(appearance_form)
+        av.addWidget(self.startup)
+        general.addWidget(appearance)
+        shortcuts, sv = visual.card()
+        sv.addWidget(visual.label("단축키", "section"))
+        sv.addWidget(muted("Ctrl + Alt + F9 · 음성 분리 켜기 / 끄기"))
+        general.addWidget(shortcuts)
+        reset, rv = visual.card()
+        rv.addWidget(visual.label("기본값으로 되돌리기", "section"))
+        rv.addWidget(muted("테마, 자동 실행, 모든 프리셋의 사용자 조정을 초기화합니다. 모델과 음성 프로필은 그대로예요."))
+        reset_btn = QPushButton("설정 초기화")
+        reset_btn.clicked.connect(self.reset)
+        rv.addWidget(reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        general.addWidget(reset)
+        general.addStretch()
+        processing = QVBoxLayout(self.processing)
+        processing.setContentsMargins(0, 0, 0, 0)
+        marker = visual.label(f"현재 프리셋  ·  {PRESET_NAMES[window.settings.preset]}", "chip")
+        processing.addWidget(marker)
+        processing.addWidget(self.custom)
+        engine, ev = visual.card()
+        ev.addWidget(visual.label("추론 엔진", "section"))
+        ev.addLayout(self.control_grid([
+            ("추론 장치", self.dev), ("모델 정밀도", self.precision),
+            ("추론 청크", self.chunk), ("추가 버퍼", self.buffer),
+            ("CPU 스레드", self.threads),
+        ]))
+        ev.addWidget(muted("Auto는 CPU를 사용해요. 분리가 끊기면 CPU 또는 균형 프리셋으로 돌아오세요."))
+        processing.addWidget(engine)
+        audio, au = visual.card()
+        au.addWidget(visual.label("음량과 보정", "section"))
+        au.addLayout(self.control_grid([
+            ("입력 게인", self.input_gain), ("출력 게인", self.output_gain),
+        ]))
+        for widget in (self.clarity, self.denoise, self.prewarm):
+            au.addWidget(widget)
+        processing.addWidget(audio)
+        processing.addStretch()
+        self.reload()
+        for widget in (self.dark, self.custom, self.startup, *self.advanced_widgets):
+            if isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(dialog.sync)
+            elif isinstance(widget, QCheckBox):
+                widget.toggled.connect(dialog.sync)
+            else:
+                widget.valueChanged.connect(dialog.sync)
+
+    @staticmethod
+    def control_grid(entries):
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
+        for i, (label, widget) in enumerate(entries):
+            field = QHBoxLayout()
+            field.setSpacing(9)
+            caption = QLabel(label)
+            caption.setBuddy(widget)
+            field.addWidget(caption)
+            field.addWidget(widget, 1)
+            grid.addLayout(field, i // 2, i % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        return grid
+
+    def reload(self):
+        self.reset_all = False
+        self.dark.setCurrentIndex(self.dark.findData(self.window.settings.theme))
+        self.startup.setChecked(startup_state())
+        self.startup_initial = self.startup.isChecked()
+        self.set_fields(self.window.config())
+        self.custom.setChecked(self.window.settings.preset in self.window.settings.advanced)
         self.enable_fields(self.custom.isChecked())
+        self.initial = self.snapshot()
+
+    def snapshot(self):
+        return (self.dark.currentData(), self.startup.isChecked(), self.custom.isChecked(),
+                self.reset_all, self.current_values() if self.custom.isChecked() else None)
+
+    def dirty(self):
+        return self.snapshot() != self.initial
 
     def set_fields(self, config):
         for combo, data in ((self.dev, config.device), (self.precision, config.precision),
@@ -371,13 +430,19 @@ class SettingsDialog(QDialog):
         self.set_fields(api.PRESETS[self.window.settings.preset])
         self.dark.setCurrentIndex(self.dark.findData("system"))
         self.startup.setChecked(False)
+        self.dialog.sync()
 
-    def accept_settings(self):
-        cfg = dict(device=self.dev.currentData(), precision=self.precision.currentData(),
+    def current_values(self):
+        return dict(device=self.dev.currentData(), precision=self.precision.currentData(),
                    threads=self.threads.value(), chunk_ms=self.chunk.currentData(),
                    buffer_ms=self.buffer.value(), input_gain_db=self.input_gain.value(),
                    output_gain_db=self.output_gain.value(), denoise=self.denoise.isChecked(),
                    prewarm=self.prewarm.isChecked(), clarity=self.clarity.isChecked())
+
+    def apply(self):
+        if self.window.model_online:
+            return
+        cfg = self.current_values()
         try:
             if self.startup.isChecked() != self.startup_initial:
                 set_startup(self.startup.isChecked())
@@ -390,26 +455,27 @@ class SettingsDialog(QDialog):
             updated = replace(old, theme=self.dark.currentData(), advanced=overrides)
             updated.save(self.window.settings_path)
         except (OSError, ValueError) as exc:
-            say_error(self, exc)
+            say_error(self.dialog, exc)
             return
         self.window.settings = updated
         apply_theme(QApplication.instance(), updated.theme)
         self.window.refresh_preset_hint()
-        self.accept()
+        self.reload()
+        self.dialog.setup.select_effective()
+        self.window.check_models()
+        self.window.refresh_model_panel()
 
 
-class ProfilesDialog(QDialog):
+class ProfilesPage(QWidget):
     def __init__(self, window):
         super().__init__(window)
-        self.setWindowTitle("음성 프로필")
-        self.setMinimumWidth(440)
         self.window = window
         self.store = window.profiles
         self.changed = False
         self.recording = False
-        self.profile = QComboBox()
+        self.profile = visual.Select()
         self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.take = QComboBox()
+        self.take = visual.Select()
         self.take.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.info = muted("")
         self.worker = Worker(self.result, self)
@@ -417,7 +483,7 @@ class ProfilesDialog(QDialog):
         self.status = QLabel("")
         self.status.setWordWrap(True)
         self.preview = Playback()
-        self.preview_out = QComboBox()
+        self.preview_out = visual.Select()
         add_combo(self.preview_out, window.preview_options())
         self.profile.currentIndexChanged.connect(self.refresh_takes)
         self.take.currentIndexChanged.connect(self.update_info)
@@ -439,8 +505,6 @@ class ProfilesDialog(QDialog):
         self.select_take.clicked.connect(self.set_reference)
         self.play.clicked.connect(self.play_take)
         self.cancel_play.clicked.connect(self.preview.stop)
-        self.close_btn = QPushButton("완료")
-        self.close_btn.clicked.connect(self.accept)
         profile_buttons = QHBoxLayout()
         for b in (self.new, self.rename, self.remove):
             profile_buttons.addWidget(b)
@@ -458,21 +522,27 @@ class ProfilesDialog(QDialog):
         form.addRow("재생 장치", self.preview_out)
         form.addRow(play_buttons)
         v = QVBoxLayout(self)
-        v.addWidget(muted("평소 게임 톤으로 혼자 6~10초 말해 주세요. 최소 3초 필요. "
-                          "다른 사람, 음악, 키보드 소리 없이 녹음하는 게 좋아요. 샘플은 PC에만 보관됩니다."))
-        v.addLayout(form)
-        v.addWidget(self.info)
-        v.addWidget(self.status)
-        v.addWidget(self.close_btn)
+        v.setContentsMargins(0, 0, 0, 0)
+        card, fields = visual.card()
+        fields.addWidget(visual.label("등록 음성 관리", "section"))
+        fields.addWidget(muted("평소 게임 톤으로 혼자 6~10초 말해 주세요. 최소 3초가 필요해요. 샘플은 이 PC에만 저장됩니다."))
+        fields.addLayout(form)
+        fields.addWidget(self.info)
+        fields.addWidget(self.status)
+        v.addWidget(card)
+        v.addStretch()
         self.refresh(window.settings.profile)
 
     def toggle_busy(self, on):
         self.recording = on
         for w in (self.profile, self.take, self.new, self.rename, self.remove, self.import_, self.record,
-                  self.remove_take, self.select_take, self.play, self.close_btn):
+                  self.remove_take, self.select_take, self.play, self.preview_out):
             w.setEnabled(not on)
         if not on:
             self.update_info()
+            if self.window.pending_refresh:
+                self.window.notify_change()
+        self.window.sync_settings()
 
     def refresh(self, key=None):
         if key is None:
@@ -618,13 +688,9 @@ class ProfilesDialog(QDialog):
         except Exception as exc:
             self.status.setText(str(exc))
 
-    def done(self, code):
-        if self.recording:
-            self.status.setText("녹음 또는 가져오기가 끝나면 닫을 수 있어요.")
-            return
+    def stop_preview(self):
         self.cancel.set()
         self.preview.stop()
-        super().done(code)
 
 
 class TestDialog(QDialog):
@@ -983,19 +1049,13 @@ class NativeHooks(QAbstractNativeEventFilter):
         return False, 0
 
 
-class SetupDialog(QDialog):
+class SetupPage(QWidget):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
-        self.setWindowTitle("VoxDesk 환경 설정")
-        self.setMinimumWidth(495)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(11)
-        layout.addWidget(visual.label("V O X D E S K   /   SETUP", "eyebrow"))
-        layout.addWidget(title("사용 준비"))
-        layout.addWidget(muted("필요한 항목만 설치하세요. 설치를 누르기 전에는 아무것도 내려받지 않아요."))
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(9)
         cable, cv = visual.card()
         layout.addWidget(cable)
         cv.addWidget(visual.label("01  가상 마이크", "section"))
@@ -1041,15 +1101,11 @@ class SetupDialog(QDialog):
         guide.setWordWrap(True)
         guide.setToolTip(HELP)
         layout.addWidget(guide)
-        self.done_btn = QPushButton()
-        self.done_btn.clicked.connect(self.accept)
-        footer = QHBoxLayout()
-        footer.addStretch()
-        footer.addWidget(self.done_btn)
-        layout.addLayout(footer)
-        for button in (self.cable_btn, self.rescan_btn, self.model_btn, self.done_btn):
-            button.setAutoDefault(False)
+        layout.addStretch()
         self.sync()
+
+    def select_effective(self):
+        self.precision.setCurrentIndex(self.precision.findData(self.window.config().precision))
 
     def sync(self, *_):
         w = self.window
@@ -1093,9 +1149,6 @@ class SetupDialog(QDialog):
                                    else "모델 사용" if ready else "모델 설치")
             self.model_btn.setEnabled(not w.requested and not w.busy_mode and
                                       not (ready and selected == effective))
-        self.done_btn.setText("닫기" if busy or (cable == "ready" and w.model_ready())
-                              else "나중에 / 메인으로")
-
     def prepare_model(self):
         w = self.window
         if w.model_online:
@@ -1106,15 +1159,160 @@ class SetupDialog(QDialog):
             return
         precision = self.precision.currentData()
         if precision != w.config().precision:
+            if w.settings_dialog.preferences.dirty():
+                QMessageBox.information(self, "저장하지 않은 설정",
+                                        "모델을 바꾸기 전에 설정을 저장하거나 변경 취소를 눌러 주세요.")
+                return
             overrides = dict(w.settings.advanced)
             preset = w.settings.preset
             old = overrides.get(preset)
             overrides[preset] = {**(old if isinstance(old, dict) else {}), "precision": precision}
-            w.settings = replace(w.settings, advanced=overrides)
-            w.save()
+            updated = replace(w.settings, advanced=overrides)
+            try:
+                updated.save(w.settings_path)
+            except (OSError, ValueError) as exc:
+                say_error(self, exc)
+                return
+            w.settings = updated
             w.refresh_preset_hint()
+            w.settings_dialog.preferences.reload()
         w.check_models(online=True)
         self.sync()
+
+
+class SettingsHub(QDialog):
+    PAGES = {
+        "general": ("일반", "화면 테마와 Windows 시작 동작을 설정해요."),
+        "setup": ("장치 및 모델", "필요한 항목만 설치하세요. 직접 누르기 전에는 다운로드하지 않아요."),
+        "profiles": ("음성 프로필", "등록 화자와 음성 샘플을 관리해요."),
+        "processing": ("음성 처리", "지금 선택한 프리셋의 지연시간과 음질을 조정해요."),
+    }
+
+    def __init__(self, window, page, *, first=False):
+        super().__init__(window)
+        self.window = window
+        self.first = first
+        self.visited_setup = False
+        self.setWindowTitle("VoxDesk 설정")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.resize(720, 595)
+        self.setMinimumSize(630, 390)
+        screen = self.screen()
+        if screen:
+            area = screen.availableGeometry()
+            self.resize(min(self.width(), area.width()-30), min(self.height(), area.height()-55))
+        self.preferences = Preferences(window, self)
+        self.setup = SetupPage(window)
+        self.profiles = ProfilesPage(window)
+        self.stack = QStackedWidget()
+        self.nav = {}
+        self.pages = {}
+        self.group = QButtonGroup(self)
+        sidebar = visual.role(QWidget(), "settingsRail")
+        sidebar.setFixedWidth(140)
+        rail = QVBoxLayout(sidebar)
+        rail.setContentsMargins(9, 14, 9, 10)
+        rail.addWidget(visual.label("V O X D E S K", "eyebrow"))
+        rail.addSpacing(10)
+        for key, widget in (("general", self.preferences.general), ("setup", self.setup),
+                            ("profiles", self.profiles), ("processing", self.preferences.processing)):
+            btn = visual.role(QPushButton(self.PAGES[key][0]), "settingsNav")
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            self.group.addButton(btn)
+            btn.clicked.connect(lambda checked=False, key=key: self.navigate(key))
+            rail.addWidget(btn)
+            self.nav[key] = btn
+            scroll = QScrollArea()
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setWidget(widget)
+            self.stack.addWidget(scroll)
+            self.pages[key] = scroll
+        rail.addStretch()
+        self.heading = title("")
+        self.description = muted("")
+        self.note = visual.label("", "caption")
+        self.note.setWordWrap(True)
+        self.save_btn = visual.role(QPushButton("저장"), "primary")
+        self.save_btn.clicked.connect(self.preferences.apply)
+        self.discard_btn = QPushButton("변경 취소")
+        self.discard_btn.clicked.connect(self.discard)
+        self.done_btn = QPushButton()
+        self.done_btn.clicked.connect(self.accept)
+        bar = QHBoxLayout()
+        bar.addWidget(self.note, 1)
+        for btn in (self.discard_btn, self.save_btn, self.done_btn):
+            btn.setAutoDefault(False)
+            bar.addWidget(btn)
+        content = QVBoxLayout()
+        content.setSpacing(9)
+        content.addWidget(self.heading)
+        content.addWidget(self.description)
+        content.addWidget(self.stack, 1)
+        content.addWidget(visual.rule())
+        content.addLayout(bar)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 13)
+        root.setSpacing(17)
+        root.addWidget(sidebar)
+        root.addLayout(content, 1)
+        self.current_page = ""
+        self.navigate(page)
+
+    def navigate(self, page):
+        if self.profiles.recording and page != self.current_page:
+            return
+        if self.current_page == "profiles" and page != "profiles":
+            self.profiles.preview.stop()
+        self.current_page = page
+        self.visited_setup |= page == "setup"
+        self.heading.setText("사용 준비" if self.first and page == "setup" else self.PAGES[page][0])
+        self.description.setText(self.PAGES[page][1])
+        self.nav[page].setChecked(True)
+        self.nav[page].setFocus(Qt.FocusReason.OtherFocusReason)
+        self.stack.setCurrentWidget(self.pages[page])
+        if page == "profiles":
+            previous = self.profiles.preview_out.currentData()
+            add_combo(self.profiles.preview_out, self.window.preview_options(), previous)
+        self.sync()
+
+    def discard(self):
+        self.preferences.reload()
+        self.sync()
+
+    def sync(self, *_):
+        if not hasattr(self, "done_btn"):
+            return
+        self.setup.sync()
+        busy = self.profiles.recording
+        for key, button in self.nav.items():
+            button.setEnabled(not busy or key == self.current_page)
+        dirty = self.preferences.dirty()
+        self.save_btn.setEnabled(dirty and not (busy or self.window.model_online))
+        self.discard_btn.setVisible(dirty)
+        self.discard_btn.setEnabled(not busy)
+        self.save_btn.setVisible(dirty)
+        self.done_btn.setEnabled(not busy)
+        self.note.setText("다운로드가 끝난 뒤 저장할 수 있어요." if dirty and self.window.model_online else
+                          "저장하지 않은 변경이 있어요." if dirty else
+                          "이 PC에만 저장" if self.current_page == "profiles" else "")
+        deferred = self.first and self.current_page == "setup" and (
+            not self.window.model_ready() or self.window.cable_state != "ready")
+        self.done_btn.setText("나중에 / 메인으로" if deferred else "닫기")
+
+    def done(self, code):
+        if self.profiles.recording:
+            self.profiles.status.setText("녹음 또는 가져오기가 끝나면 닫을 수 있어요.")
+            return
+        if self.preferences.dirty() and QMessageBox.question(
+                self, "저장하지 않은 설정", "저장하지 않은 설정 변경을 버릴까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self.profiles.stop_preview()
+        super().done(code)
 
 
 class MainWindow(QMainWindow):
@@ -1132,7 +1330,8 @@ class MainWindow(QMainWindow):
         self.model_checked = None
         self.model_online = False
         self.model_error = ""
-        self.setup_dialog = None
+        self.settings_dialog = None
+        self.modal_active = False
         self.cable_available = vbcable.supported()
         self.cable_event = None
         self.cable_state = "checking"
@@ -1189,13 +1388,12 @@ class MainWindow(QMainWindow):
             cb.setMinimumContentsLength(21)
         add_combo(self.preset, [(name, key) for key, name in PRESET_NAMES.items()], self.settings.preset)
         self.refresh_btn = QPushButton("새로고침")
-        self.help_btn = QPushButton("환경 설정")
+        self.settings_btn = QPushButton("설정")
         self.profile_btn = QPushButton("관리")
-        self.config_btn = QPushButton("고급 설정")
         self.refresh_btn.clicked.connect(self.refresh_devices)
-        self.help_btn.clicked.connect(self.open_setup)
+        self.settings_btn.clicked.connect(lambda: self.open_settings())
+        header.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.profile_btn.clicked.connect(self.edit_profiles)
-        self.config_btn.clicked.connect(self.open_settings)
         self.input.currentIndexChanged.connect(self.selection_changed)
         self.output.currentIndexChanged.connect(self.selection_changed)
         self.profile.currentIndexChanged.connect(self.selection_changed)
@@ -1204,16 +1402,17 @@ class MainWindow(QMainWindow):
         self.form.setVerticalSpacing(7)
         self.form.setLabelAlignment(Qt.AlignmentFlag.AlignVCenter)
         for label, combo, button in (("입력 마이크", self.input, self.refresh_btn),
-                                     ("가상 출력", self.output, self.help_btn),
+                                     ("가상 출력", self.output, None),
                                      ("음성 프로필", self.profile, self.profile_btn),
-                                     ("프리셋", self.preset, self.config_btn)):
+                                     ("프리셋", self.preset, None)):
             host = QWidget()
             host.setMinimumHeight(32)
             row = QHBoxLayout(host)
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(7)
             row.addWidget(combo, 1)
-            row.addWidget(button)
+            if button:
+                row.addWidget(button)
             self.form.addRow(label, host)
         self.profile_hint = muted("")
         self.preset_hint = muted("")
@@ -1239,7 +1438,7 @@ class MainWindow(QMainWindow):
         self.model_bar = QProgressBar()
         self.model_bar.setAccessibleName("모델 다운로드 진행률")
         self.model_button = QPushButton("모델 다운로드")
-        self.model_button.clicked.connect(self.click_model)
+        self.model_button.clicked.connect(self.open_setup)
         for widget in (self.model_hint, self.model_bar, self.model_button):
             model_layout.addWidget(widget)
         self.toggle = visual.role(QPushButton("음성 분리 켜기"), "primary")
@@ -1335,8 +1534,7 @@ class MainWindow(QMainWindow):
         self.model_button.setVisible(not checking or online)
         self.model_button.setEnabled(not self.requested and not self.busy_mode and
                                      not (checking and self.model_event.is_set()))
-        self.model_button.setText("다운로드 취소" if online else
-                                  "다시 다운로드" if self.model_error else "모델 다운로드")
+        self.model_button.setText("다운로드 보기" if online else "모델 설정 열기")
         if online:
             self.model_hint.setText(f"{self.model_precision.upper()} 모델을 내려받는 중…")
         elif checking:
@@ -1346,7 +1544,7 @@ class MainWindow(QMainWindow):
             hint = (f"{precision.upper()} 모델 필요 · 약 {need:.1f} MB\n"
                     "Hugging Face에서 모델만 받아요. 음성이나 프로필은 보내지 않아요.")
             self.model_hint.setText(f"{self.model_error}\n{hint}" if self.model_error else hint)
-        self.sync_setup()
+        self.sync_settings()
 
     def check_models(self, *, online=False):
         if self.model_event is not None or self.exiting:
@@ -1372,7 +1570,7 @@ class MainWindow(QMainWindow):
                 self.model_event.set()
                 self.model_button.setEnabled(False)
                 self.model_hint.setText("다운로드를 취소하는 중…")
-                self.sync_setup()
+                self.sync_settings()
             return
         if not self.requested and not self.busy_mode and not self.model_ready():
             self.check_models(online=True)
@@ -1383,7 +1581,7 @@ class MainWindow(QMainWindow):
         self.model_bar.setRange(0, 100)
         self.model_bar.setValue(done * 100 // total)
         self.model_hint.setText(f"{self.model_precision.upper()} 모델 · {done/1e6:.1f} / {total/1e6:.1f} MB")
-        self.sync_setup()
+        self.sync_settings()
 
     def setup_tray(self):
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -1410,35 +1608,47 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def sync_setup(self):
-        if self.setup_dialog is not None:
-            self.setup_dialog.sync()
+    def sync_settings(self):
+        if self.settings_dialog is not None:
+            self.settings_dialog.sync()
 
     def open_setup(self):
-        if self.exiting or self.requested or self.busy_mode:
-            return
-        if self.setup_dialog is not None:
-            self.setup_dialog.raise_()
-            self.setup_dialog.activateWindow()
-            return
-        dialog = self.setup_dialog = SetupDialog(self)
-        dialog.finished.connect(self.setup_closed)
-        dialog.open()  # Event loop stays free for downloads and audio enumeration.
+        self.open_settings("setup")
 
-    def setup_closed(self, _result):
-        self.setup_dialog = None
-        self.settings.setup_seen = True
-        self.save()
+    def open_settings(self, page="general", *, first=False):
+        if self.exiting or self.requested or self.busy_mode or self.modal_active:
+            return
+        if self.settings_dialog is not None:
+            self.settings_dialog.navigate(page)
+            self.settings_dialog.raise_()
+            self.settings_dialog.activateWindow()
+            return
+        dialog = self.settings_dialog = SettingsHub(self, page, first=first)
+        dialog.finished.connect(self.settings_closed)
+        dialog.open()
+        self.guard_controls()
+
+    def settings_closed(self, _result):
+        dialog, self.settings_dialog = self.settings_dialog, None
+        if dialog.visited_setup:
+            self.settings.setup_seen = True
+        if dialog.profiles.changed:
+            self.refresh_profiles(dialog.profiles.profile.currentData() or "")
+        else:
+            self.save()
+        self.guard_controls()
+        if self.pending_refresh or self.resume_requested:
+            self.notify_change()
 
     def first_setup(self):
         if not self.settings.setup_seen and self.isVisible():
-            self.open_setup()
+            self.open_settings("setup", first=True)
 
     def install_cable(self):
         if (not self.cable_available or self.cable_state != "missing" or self.cable_event
                 or self.requested or self.busy_mode or self.exiting):
             return
-        parent = self.setup_dialog or self
+        parent = self.settings_dialog or self
         reply = QMessageBox.question(
             parent, "VB-CABLE 설치",
             "VB-Audio 공식 서버에서 VB-CABLE을 받아 설치할까요?\n\n"
@@ -1452,7 +1662,7 @@ class MainWindow(QMainWindow):
         hwnd = int(self.winId())
         self.cable_note = "VB-CABLE 설치를 준비하는 중…"
         self.guard_controls()
-        self.sync_setup()
+        self.sync_settings()
         self.worker.run(("cable", event), lambda: vbcable.install(
             hwnd, cancel=event.is_set,
             status=lambda message: self.cable_progress.emit(event, message),
@@ -1468,7 +1678,7 @@ class MainWindow(QMainWindow):
     def on_cable_progress(self, event, message):
         if event is self.cable_event and not self.exiting:
             self.cable_note = message
-            self.sync_setup()
+            self.sync_settings()
 
     def probe_devices(self):
         rows = api.devices(refresh=True)
@@ -1485,7 +1695,8 @@ class MainWindow(QMainWindow):
     def refresh_devices(self):
         if self.exiting:
             return
-        if self.requested or self.busy_mode or self.cable_event or getattr(self, 'modal_active', False):
+        if (self.requested or self.busy_mode or self.cable_event or self.modal_active
+                or (self.settings_dialog and self.settings_dialog.profiles.recording)):
             self.pending_refresh = True
             return
         self.pending_refresh = False
@@ -1614,11 +1825,10 @@ class MainWindow(QMainWindow):
 
     def guard_controls(self):
         busy = self.requested or bool(self.busy_mode)
-        self.help_btn.setEnabled(not busy)
+        self.settings_btn.setEnabled(not busy)
         for w in (self.input, self.output, self.profile, self.refresh_btn, self.profile_btn):
             w.setEnabled(not busy)
-        for w in (self.preset, self.config_btn):
-            w.setEnabled(not busy and not self.model_online)
+        self.preset.setEnabled(not busy and not self.model_online)
         ready = self.model_ready()
         self.file_test.setEnabled(not busy and ready)
         self.file_test.setToolTip('실시간 분리를 끈 뒤 실행하세요.' if busy else
@@ -1626,24 +1836,11 @@ class MainWindow(QMainWindow):
         self.mic_test.setEnabled(ready and not self.busy_mode and self.selected_input() is not None)
         # Keep the button actionable when disabled prerequisites need explanation.
         self.toggle.setEnabled(not self.exiting and self.busy_mode != "stopping" and not self.cable_event
-                               and not getattr(self, "modal_active", False))
-        self.sync_setup()
+                               and not self.modal_active and self.settings_dialog is None)
+        self.sync_settings()
 
     def edit_profiles(self):
-        if self.requested or self.busy_mode:
-            return
-        self._run_modal(lambda: self._edit_profiles())
-
-    def _edit_profiles(self):
-        dialog = ProfilesDialog(self)
-        dialog.exec()
-        self.refresh_profiles(dialog.profile.currentData())
-
-    def open_settings(self):
-        if not self.requested and not self.busy_mode:
-            self._run_modal(lambda: SettingsDialog(self).exec())
-            self.check_models()
-            self.refresh_model_panel()
+        self.open_settings("profiles")
 
     def _run_modal(self, callback):
         self.modal_active = True
@@ -1670,7 +1867,7 @@ class MainWindow(QMainWindow):
             self._run_modal(lambda: TestDialog(self, "file").exec())
 
     def toggle_run(self):
-        if self.exiting or getattr(self, "modal_active", False):
+        if self.exiting or self.modal_active or self.settings_dialog is not None:
             return
         if self.requested:
             self.resume_requested = False
@@ -1682,7 +1879,7 @@ class MainWindow(QMainWindow):
         if self.cable_event is not None:
             return
         if not self.model_ready():
-            self.last_ui_error = "모델 확인을 기다리거나 위의 모델 다운로드를 눌러 주세요."
+            self.last_ui_error = "모델 확인을 기다리거나 위의 모델 설정을 열어 주세요."
             if self.model_event is None:
                 self.refresh_model_panel()
                 self.guard_controls()
@@ -1693,7 +1890,7 @@ class MainWindow(QMainWindow):
             if not inp:
                 raise ValueError("먼저 실제 입력 마이크를 선택하세요.")
             if not out:
-                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 환경 설정을 확인해 주세요.")
+                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 설정 → 장치 및 모델을 확인해 주세요.")
             refs = self.references()
             cfg = self.config()
         except (ValueError, OSError) as exc:
@@ -1778,6 +1975,9 @@ class MainWindow(QMainWindow):
             self.refresh_devices()
         elif kind == "gpu":
             self.gpu = bool(value)
+            if self.settings_dialog is not None:
+                combo = self.settings_dialog.preferences.dev
+                combo.setItemText(combo.findData("gpu"), "GPU (DirectML)" if self.gpu else "GPU (DirectML; 미감지)")
         elif kind == "devices":
             if gen != self.device_generation:
                 return
@@ -1785,7 +1985,7 @@ class MainWindow(QMainWindow):
             if error:
                 self.cable_state = "error"
                 self.last_ui_error = f"장치를 찾지 못했어요: {error}"
-                self.sync_setup()
+                self.sync_settings()
                 self.status_update()
                 return
             rows, self.cable_state = value
@@ -1818,7 +2018,8 @@ class MainWindow(QMainWindow):
                 self.last_ui_error = ""
             self.save()
             self.guard_controls()
-            if self.resume_requested and not self.requested and not self.busy_mode:
+            if (self.resume_requested and not self.requested and not self.busy_mode
+                    and self.settings_dialog is None and not self.modal_active):
                 self.resume_requested = False
                 if self.selected_input() and self.selected_output():
                     self.start()
@@ -1884,7 +2085,7 @@ class MainWindow(QMainWindow):
         elif out:
             self.route_detail.setText("Discord·게임에서는 연결한 가상 장치의 녹음 쪽을 선택하세요.")
         else:
-            self.route_detail.setText("환경 설정에서 가상 마이크를 준비하세요. 파일 테스트에는 필요 없어요.")
+            self.route_detail.setText("설정 → 장치 및 모델에서 가상 마이크를 준비하세요. 파일 테스트에는 필요 없어요.")
         error = self.last_ui_error or (s.get("error") if status in {"error", "recovering"} else "")
         hints = {"running": "등록한 화자를 분리 중이에요. 원본 자동 우회 없음.",
                  "starting": "모델과 오디오를 준비 중이에요. 아직 송출하지 않아요.",
@@ -1922,7 +2123,7 @@ class MainWindow(QMainWindow):
 
     def request_shutdown(self):
         if self.cable_event is not None:
-            QMessageBox.information(self.setup_dialog or self, "VB-CABLE 설치 중",
+            QMessageBox.information(self.settings_dialog or self, "VB-CABLE 설치 중",
                                     "설치가 끝난 뒤 VoxDesk를 종료해 주세요.")
             return False
         self.shutdown()

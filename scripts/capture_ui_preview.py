@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("QT_SCALE_FACTOR", "2")
+os.environ.setdefault("QT_SCALE_FACTOR", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from PySide6.QtWidgets import QApplication, QStyleFactory
@@ -101,6 +101,14 @@ def main():
             assert t.clean is not None, t.status.text()
             capture(t, "VoxDesk-03-원본-분리-비교")
             t.reject()
+        w.settings_btn.click()
+        hub = w.settings_dialog
+        capture(hub, "VoxDesk-06-일반")
+        hub.nav["profiles"].click()
+        capture(hub, "VoxDesk-07-음성-프로필")
+        hub.nav["processing"].click()
+        capture(hub, "VoxDesk-08-음성-처리")
+        hub.reject()
         w.hide()
         devices.clear()
         first = ui.MainWindow(root/"not-bundled", settings_dir=root/"fresh", engine=PreviewEngine(),
@@ -108,12 +116,12 @@ def main():
         first.show()
         first.first_setup()
         pump(lambda: first.model_event is None and first.cable_state != "checking")
-        assert first.setup_dialog is not None
+        assert first.settings_dialog is not None
         # The screen shows the standard Windows button enabled. No installer runs.
         first.cable_available = True
-        first.sync_setup()
-        capture(first.setup_dialog, "VoxDesk-02-첫-설정")
-        first.setup_dialog.reject()
+        first.sync_settings()
+        capture(first.settings_dialog, "VoxDesk-02-첫-설정")
+        first.settings_dialog.reject()
         for window in (w, first):
             window.poll.stop()
             window.refresh_timer.stop()

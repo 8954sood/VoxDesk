@@ -336,10 +336,13 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
             assert not w.file_test.isEnabled()
             w.toggle.click()
             assert not e.started
-            assert w.model_button.text() == "모델 다운로드"
+            assert w.model_button.text() == "모델 설정 열기"
             w.model_button.click()
+            assert not requests
+            w.settings_dialog.setup.model_btn.click()
             wait(app, lambda: w.model_event is None)
             assert requests == ["enroll.onnx", "chunk_int8.onnx"]
+            w.settings_dialog.done_btn.click()
         assert w.file_test.isEnabled()
         assert not e.started and not w.requested
         assert not w.model_panel.isVisible()
@@ -356,18 +359,19 @@ def test_setup_is_explicit_and_remembers_skip(desk, app, monkeypatch):
     window, engine, _ = desk
     monkeypatch.setattr(vbcable, "install", lambda *a, **k: pytest.fail("ran automatically"))
     window.first_setup()
-    assert window.setup_dialog.isVisible()
-    assert "VB-CABLE을 찾았어요" in window.setup_dialog.cable_status.text()
-    assert not window.setup_dialog.cable_btn.isEnabled()
+    assert window.settings_dialog.isVisible()
+    assert "VB-CABLE을 찾았어요" in window.settings_dialog.setup.cable_status.text()
+    assert not window.settings_dialog.setup.cable_btn.isEnabled()
     assert not engine.started
-    window.setup_dialog.done_btn.click()
-    wait(app, lambda: window.setup_dialog is None)
+    window.settings_dialog.done_btn.click()
+    wait(app, lambda: window.settings_dialog is None)
     assert Settings.load(window.settings_path).setup_seen
     window.first_setup()
-    assert window.setup_dialog is None
-    window.help_btn.click()
-    assert window.setup_dialog.isVisible()
-    window.setup_dialog.done_btn.click()
+    assert window.settings_dialog is None
+    window.settings_btn.click()
+    assert window.settings_dialog.isVisible()
+    assert window.settings_dialog.current_page == "general"
+    window.settings_dialog.done_btn.click()
 
 
 def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monkeypatch):
@@ -380,7 +384,7 @@ def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monke
     window.refresh_devices()
     wait(app, lambda: window.cable_state == "missing")
     window.open_setup()
-    dialog = window.setup_dialog
+    dialog = window.settings_dialog.setup
     assert dialog.cable_btn.isEnabled()
     responses = iter([ui.QMessageBox.StandardButton.No, ui.QMessageBox.StandardButton.Yes])
     monkeypatch.setattr(ui.QMessageBox, "question", lambda *a, **k: next(responses))
@@ -397,7 +401,7 @@ def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monke
     wait(app, lambda: window.cable_state == "ready" and window.cable_event is None)
     assert len(called) == 1 and not dialog.cable_btn.isEnabled()
     assert window.selected_output().index == 14 and not engine.started
-    dialog.done_btn.click()
+    dialog.window.settings_dialog.done_btn.click()
 
 
 def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, tmp_path):
@@ -418,7 +422,7 @@ def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, t
     w = ui.MainWindow(tmp_path / "not-here", settings_dir=tmp_path, engine=engine, model_store=store)
     w.show()
     w.first_setup()
-    dialog = w.setup_dialog
+    dialog = w.settings_dialog.setup
     wait(app, lambda: w.model_event is None)
     assert not requested
     dialog.precision.setCurrentIndex(dialog.precision.findData("fp16"))
@@ -429,7 +433,7 @@ def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, t
     assert dialog.model_btn.text() == "사용 중"
     assert Settings.load(w.settings_path).advanced["balanced"]["precision"] == "fp16"
     assert not engine.started
-    dialog.done_btn.click()
+    dialog.window.settings_dialog.done_btn.click()
     w.poll.stop()
     w.refresh_timer.stop()
     w.hooks.unregister()
@@ -492,3 +496,102 @@ def test_bundled_pretendard_faces_and_hangul(app):
         assert all(raw.supportsCharacter(code) for code in (ord("V"), ord("한"), ord("글"), ord("값")))
     styles = QFontDatabase.styles("Pretendard")
     assert "Regular" in styles and "Bold" in styles and "SemiBold" in styles
+
+
+def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
+    w, e, _ = desk
+    old = w.settings.theme
+    w.settings_btn.click()
+    hub = w.settings_dialog
+    assert hub.isVisible() and hub.current_page == "general"
+    prefs = hub.preferences
+    prefs.dark.setCurrentIndex(prefs.dark.findData("dark" if old != "dark" else "light"))
+    hub.nav["processing"].click()
+    prefs.custom.setChecked(True)
+    prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    w.edit_profiles()
+    assert w.settings_dialog is hub and hub.current_page == "profiles"
+    w.toggle_run()
+    assert not e.started and w.settings.theme == old
+    assert prefs.dirty() and hub.save_btn.isEnabled()
+    monkeypatch.setattr(ui.QMessageBox, "question", lambda *a, **kw: ui.QMessageBox.StandardButton.No)
+    hub.done_btn.click()
+    assert w.settings_dialog is hub
+    hub.save_btn.click()
+    assert not prefs.dirty()
+    assert w.settings.theme != old and w.config().chunk_ms == 8
+    assert Settings.load(w.settings_path).advanced["balanced"]["chunk_ms"] == 8
+    w.open_setup()
+    assert w.settings_dialog is hub and hub.current_page == "setup"
+    hub.done_btn.click()
+    assert w.settings_dialog is None
+    w.profile_btn.click()
+    assert w.settings_dialog.current_page == "profiles"
+    w.settings_dialog.reject()
+
+
+def test_settings_model_selection_does_not_overwrite_unsaved_draft(desk, app, monkeypatch):
+    w, _, _ = desk
+    w.open_setup()
+    hub = w.settings_dialog
+    wait(app, lambda: w.model_event is None)
+    prefs = hub.preferences
+    prefs.dark.setCurrentIndex(prefs.dark.findData("dark"))
+    hub.setup.precision.setCurrentIndex(hub.setup.precision.findData("fp32"))
+    notice = Mock()
+    monkeypatch.setattr(ui.QMessageBox, "information", notice)
+    hub.setup.model_btn.click()
+    assert notice.call_count == 1 and prefs.dirty() and w.config().precision == "int8"
+    hub.discard_btn.click()
+    assert not prefs.dirty()
+    hub.setup.model_btn.click()
+    wait(app, lambda: w.model_event is None)
+    assert w.config().precision == prefs.precision.currentData() == "fp32"
+    assert not prefs.dirty()
+    hub.done_btn.click()
+
+
+def test_settings_profile_import_blocks_navigation_until_saved(desk, app, monkeypatch, tmp_path):
+    w, e, _ = desk
+    pid = w.profiles.create("게임용")
+    w.refresh_profiles(pid)
+    w.profile_btn.click()
+    hub = w.settings_dialog
+    work, release = threading.Event(), threading.Event()
+
+    def load(_):
+        work.set()
+        assert release.wait(timeout=4)
+        return audible()
+
+    monkeypatch.setattr(ui, "load_audio", load)
+    monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *a, **kw: (str(tmp_path / "sample.wav"), ""))
+    hub.profiles.import_.click()
+    wait(app, work.is_set)
+    assert not hub.nav["general"].isEnabled()
+    hub.reject()
+    assert hub.isVisible()
+    release.set()
+    wait(app, lambda: not hub.profiles.recording)
+    hub.nav["general"].click()
+    assert hub.current_page == "general"
+    hub.done_btn.click()
+    assert len(w.profiles.get(pid).takes) == 1
+    assert w.profile.currentData() == pid and not e.started
+
+
+def test_settings_reset_does_not_erase_profile_or_devices(desk, app):
+    w, _, _ = desk
+    pid, _, _ = register(desk)
+    w.settings.advanced = {"balanced": {"chunk_ms": 8}, "strong": {"denoise": True}}
+    w.settings.theme = "dark"
+    w.save()
+    w.settings_btn.click()
+    hub = w.settings_dialog
+    hub.preferences.reset()
+    hub.save_btn.click()
+    saved = Settings.load(w.settings_path)
+    assert saved.advanced == {} and saved.theme == "system"
+    assert saved.profile == pid and w.profiles.get(pid).takes
+    assert saved.input_device and saved.output_device
+    hub.reject()

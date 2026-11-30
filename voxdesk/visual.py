@@ -59,6 +59,19 @@ QWidget[uiRole="card"] {{ background: {c['surface']}; border-radius: 3px; border
 QWidget[uiRole="monitor"] {{ background: {c['surface']}; border: 1px solid {c['line']};
     border-left: 2px solid {c['line']}; border-radius: 3px; }}
 QWidget[uiRole="monitor"][live="true"] {{ border-left-color: {c['accent']}; }}
+QWidget[uiRole="settingsRail"] {{ background: {c['surface']}; border: 1px solid {c['line']}; }}
+QPushButton[uiRole="settingsNav"] {{ background: transparent; border-color: transparent;
+    border-left: 2px solid transparent; padding: 7px 8px; text-align: left; }}
+QPushButton[uiRole="settingsNav"]:hover, QPushButton[uiRole="settingsNav"]:focus {{
+    border-color: {c['line']}; background: {c['raised']}; }}
+QPushButton[uiRole="settingsNav"]:checked {{ background: {c['active']}; color: {c['accent']};
+    border-left-color: {c['accent']}; font-weight: 700; }}
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 9px; margin: 0 0 0 3px; }}
+QScrollBar::handle:vertical {{ background: {c['line']}; border-radius: 2px; min-height: 26px; }}
+QScrollBar::handle:vertical:hover {{ background: {c['dim']}; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 QWidget[uiRole="hairline"] {{ background: {c['line']}; }}
 QLabel[uiRole="meterMark"], QLabel[uiRole="clock"] {{ color: {c['dim']}; font-size: 10px; }}
 QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
@@ -67,7 +80,7 @@ QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
 }}
 QPushButton:hover, QComboBox:hover {{ border-color: {c['accent']}; }}
 QPushButton:focus, QComboBox:focus, QLineEdit:focus {{ border-color: {c['focus']}; }}
-QPushButton:disabled, QComboBox:disabled {{ color: {c['disabled']}; }}
+QPushButton:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{ color: {c['disabled']}; }}
 QPushButton[uiRole="primary"] {{ background: {c['primary']}; color: {c['primary_text']}; border-color: {c['primary']}; font-weight: 700; }}
 QPushButton[uiRole="primary"]:hover {{ background: {c['hover']}; border-color: {c['hover']}; }}
 QPushButton[uiRole="primary"]:focus {{ border-color: {c['focus']}; }}
