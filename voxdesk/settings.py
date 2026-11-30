@@ -64,7 +64,7 @@ class Settings:
                                (k not in {"advanced", "setup_seen"} and isinstance(v, str)))})
             if settings.profile and not ID.fullmatch(settings.profile):
                 settings.profile = ""
-            if settings.preset not in {"low", "balanced", "strong"}:
+            if settings.preset not in {"low", "balanced", "strong", "custom"}:
                 settings.preset = "balanced"
             if settings.theme not in {"system", "light", "dark"}:
                 settings.theme = "system"

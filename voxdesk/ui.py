@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 import re
 import sys
@@ -27,7 +27,7 @@ from .model_store import Cancelled, ModelStore
 from .profiles import ProfileStore, load_audio, mono16, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
 
-PRESET_NAMES = {"low": "저지연", "balanced": "균형", "strong": "강력한 분리"}
+PRESET_NAMES = {"low": "저지연", "balanced": "균형", "strong": "강력한 분리", "custom": "사용자 설정"}
 VIRTUAL = re.compile(r"cable|vb.audio|voicemeeter|virtual|loopback|blackhole|vac\b|"
                      r"stereo mix|monitor of|소나.*가상|가상|스테레오 믹스", re.I)
 _48K = 48_000
@@ -282,8 +282,9 @@ class Preferences(QObject):
         self.dark = visual.Select()
         add_combo(self.dark, [("시스템", "system"), ("라이트", "light"), ("다크", "dark")],
                   window.settings.theme)
-        self.custom = QCheckBox("이 프리셋을 직접 조정")
-        self.custom.toggled.connect(self.enable_fields)
+        self.preset_select = visual.Select()
+        self.preset_select.setAccessibleName("음성 처리 프리셋")
+        add_combo(self.preset_select, [(name, key) for key, name in PRESET_NAMES.items()])
         self.startup = QCheckBox("Windows 시작 시 트레이에서 실행")
         self.startup.setEnabled(sys.platform == "win32")
         self.startup.setChecked(startup_state())
@@ -348,11 +349,13 @@ class Preferences(QObject):
         self.preset_name = visual.label("", "presetName")
         preset_row.addWidget(self.preset_name)
         preset_row.addStretch()
-        preset_row.addWidget(self.custom)
+        preset_row.addWidget(self.preset_select)
         ev.addLayout(preset_row)
         self.preset_summary = muted("")
         ev.addWidget(self.preset_summary)
         ev.addWidget(visual.rule())
+        self.tuning_hint = muted("옵션을 바꾸려면 ‘사용자 설정’을 선택하세요.")
+        ev.addWidget(self.tuning_hint)
         ev.addLayout(self.control_grid([
             ("추론 장치", self.dev), ("CPU 스레드", self.threads),
             ("추론 청크", self.chunk), ("추가 버퍼", self.buffer),
@@ -369,7 +372,8 @@ class Preferences(QObject):
         processing.addWidget(audio)
         processing.addStretch()
         self.reload()
-        for widget in (self.dark, self.custom, self.startup, *self.advanced_widgets):
+        self.preset_select.currentIndexChanged.connect(self.preset_changed)
+        for widget in (self.dark, self.startup, *self.advanced_widgets):
             if isinstance(widget, QComboBox):
                 widget.currentIndexChanged.connect(dialog.sync)
             elif isinstance(widget, QCheckBox):
@@ -400,19 +404,52 @@ class Preferences(QObject):
         self.startup.setChecked(startup_state())
         self.startup_initial = self.startup.isChecked()
         config = self.window.config()
-        self.set_fields(config)
+        self.draft_preset = self.window.settings.preset
+        saved = self.window.settings.advanced.get("custom")
+        self.draft_custom = asdict(self.window.config("custom")) if isinstance(saved, dict) and saved else None
         self.preset_name.setText(PRESET_NAMES[self.window.settings.preset])
         self.preset_summary.setText(
             f"모델 {config.precision.upper()}  ·  추론 청크 {config.chunk_ms} ms  ·  추가 버퍼 {config.buffer_ms} ms"
         )
-        overrides = self.window.settings.advanced.get(self.window.settings.preset)
-        self.custom.setChecked(isinstance(overrides, dict) and bool(overrides.keys() - {"precision"}))
-        self.enable_fields(self.custom.isChecked())
+        self.load_preset_fields(config)
         self.initial = self.snapshot()
 
+    def load_preset_fields(self, config):
+        with QSignalBlocker(self.preset_select):
+            self.preset_select.setCurrentIndex(self.preset_select.findData(self.draft_preset))
+        self.set_fields(config)
+        editing = self.draft_preset == "custom"
+        self.enable_fields(editing)
+        self.tuning_hint.setText("아래 옵션을 바꾼 뒤 저장하면 사용자 설정에 반영돼요." if editing
+                                 else "옵션을 바꾸려면 ‘사용자 설정’을 선택하세요.")
+
+    def custom_values(self):
+        if self.draft_preset == "custom":
+            return {**(self.draft_custom or {}), **self.current_values()}
+        return self.draft_custom
+
+    def preset_changed(self, *_):
+        key = self.preset_select.currentData()
+        previous = self.draft_preset
+        if key == previous or key not in PRESET_NAMES:
+            return
+        if previous == "custom":
+            self.draft_custom = self.custom_values()
+        if key == "custom":
+            if self.draft_custom is None:
+                base = api.PRESETS[previous] if self.reset_all else (
+                    self.window.config(previous, include_legacy=True))
+                self.draft_custom = asdict(base)
+            config = replace(api.PRESETS["balanced"], **self.draft_custom)
+        else:
+            config = api.PRESETS[key] if self.reset_all else self.window.config(key)
+        self.draft_preset = key
+        self.load_preset_fields(config)
+        self.dialog.sync()
+
     def snapshot(self):
-        return (self.dark.currentData(), self.startup.isChecked(), self.custom.isChecked(),
-                self.reset_all, self.current_values() if self.custom.isChecked() else None)
+        return (self.dark.currentData(), self.startup.isChecked(), self.draft_preset,
+                self.reset_all, self.custom_values())
 
     def dirty(self):
         return self.snapshot() != self.initial
@@ -436,8 +473,9 @@ class Preferences(QObject):
 
     def reset(self):
         self.reset_all = True
-        self.custom.setChecked(False)
-        self.set_fields(api.PRESETS[self.window.settings.preset])
+        self.draft_preset = "balanced"
+        self.draft_custom = None
+        self.load_preset_fields(api.PRESETS["balanced"])
         self.dark.setCurrentIndex(self.dark.findData("system"))
         self.startup.setChecked(False)
         self.dialog.sync()
@@ -452,27 +490,22 @@ class Preferences(QObject):
     def apply(self):
         if self.window.model_online:
             return
-        cfg = self.current_values() if self.custom.isChecked() else {}
+        cfg = self.custom_values()
         try:
             if self.startup.isChecked() != self.startup_initial:
                 set_startup(self.startup.isChecked())
             old = self.window.settings
             overrides = {} if self.reset_all else dict(old.advanced)
-            # The model card owns precision; tuning and theme edits don't replace it.
-            if not self.reset_all:
-                precision = self.window.config().precision
-                if precision != api.PRESETS[old.preset].precision:
-                    cfg["precision"] = precision
-            if cfg:
-                overrides[old.preset] = cfg
-            else:
-                overrides.pop(old.preset, None)
-            updated = replace(old, theme=self.dark.currentData(), advanced=overrides)
+            if cfg is not None:
+                overrides["custom"] = cfg
+            updated = replace(old, theme=self.dark.currentData(), preset=self.draft_preset, advanced=overrides)
             updated.save(self.window.settings_path)
         except (OSError, ValueError) as exc:
             say_error(self.dialog, exc)
             return
         self.window.settings = updated
+        with QSignalBlocker(self.window.preset):
+            self.window.preset.setCurrentIndex(self.window.preset.findData(updated.preset))
         apply_theme(QApplication.instance(), updated.theme)
         self.window.refresh_preset_hint()
         self.reload()
@@ -1227,6 +1260,10 @@ class DeviceModelSections(QWidget):
             return
         if w.model_event is not None or w.requested or w.busy_mode:
             return
+        if w.settings_dialog.preferences.draft_preset != w.settings.preset:
+            QMessageBox.information(self, "저장하지 않은 프리셋",
+                                    "모델을 바꾸기 전에 프리셋을 저장하거나 변경 취소를 눌러 주세요.")
+            return
         precision = self.precision.currentData()
         if precision != w.config().precision:
             if w.settings_dialog.preferences.dirty():
@@ -1421,6 +1458,11 @@ class MainWindow(QMainWindow):
         self.model_progress.connect(self.on_model_progress, Qt.ConnectionType.QueuedConnection)
         self.settings_path = self.root / "settings.json"
         self.settings = Settings.load(self.settings_path)
+        if self.settings.preset != "custom" and "custom" not in self.settings.advanced:
+            legacy = self.config(include_legacy=True)
+            if legacy != self.config():
+                self.settings.advanced["custom"] = asdict(legacy)
+                self.settings.preset = "custom"
         self.profiles = ProfileStore(self.root / "profiles")
         self.engine = engine if engine is not None else api.LiveEngine(self.model_dir)
         self.gpu = False
@@ -1853,8 +1895,11 @@ class MainWindow(QMainWindow):
                 self.settings.output_device = sel
         if self.profile.count():
             self.settings.profile = self.profile.currentData() or ""
-        if self.preset.currentData() in PRESET_NAMES:
-            self.settings.preset = self.preset.currentData()
+        key = self.preset.currentData()
+        if key in PRESET_NAMES:
+            if key == "custom" and not self.settings.advanced.get("custom"):
+                self.settings.advanced["custom"] = asdict(self.config(include_legacy=True))
+            self.settings.preset = key
         self.refresh_preset_hint()
         self.check_models()
         if self.model_event is None:
@@ -1862,8 +1907,8 @@ class MainWindow(QMainWindow):
         self.guard_controls()
         self.save()
 
-    def config(self):
-        key = self.settings.preset
+    def config(self, preset=None, *, include_legacy=False):
+        key = preset or self.settings.preset
         base = api.PRESETS.get(key, api.PRESETS["balanced"])
         custom = self.settings.advanced.get(key, {})
         if not isinstance(custom, dict):
@@ -1882,7 +1927,7 @@ class MainWindow(QMainWindow):
             "prewarm": lambda v: type(v) is bool,
         }
         for k, fn in checks.items():
-            if k in custom and fn(custom[k]):
+            if (key == "custom" or include_legacy or k == "precision") and k in custom and fn(custom[k]):
                 validated[k] = custom[k]
         return replace(base, **validated)
 
@@ -1893,8 +1938,8 @@ class MainWindow(QMainWindow):
             desc += " · 소음 억제 켬"
         if cfg.prewarm:
             desc += ' · 등록 음성으로 준비'
-        if self.settings.preset in self.settings.advanced:
-            desc += " · 사용자 조정"
+        if self.settings.preset == "custom":
+            desc += " · 사용자 설정"
         self.preset_hint.setText(desc)
         self.preset.setToolTip(desc)
         self.preset_hint.setToolTip('배경 억제를 우선해 조용한 첫 음절이 약해질 수 있어요.' if cfg.prewarm else '')

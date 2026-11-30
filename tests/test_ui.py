@@ -221,7 +221,8 @@ def test_file_compare_and_live_mic_use_distinct_paths(desk, app, monkeypatch, tm
 
 def test_invalid_persisted_config_and_startup_escaping(desk, monkeypatch, tmp_path):
     w, e, _ = desk
-    w.settings.advanced["balanced"] = {"threads": 9999, "buffer_ms": -3, "precision": "doesntexist",
+    w.settings.preset = "custom"
+    w.settings.advanced["custom"] = {"threads": 9999, "buffer_ms": -3, "precision": "doesntexist",
                                        "device": "nvidia", "input_gain_db": float("nan"),
                                        "output_gain_db": 6.0, "denoise": "on"}
     cfg = w.config()
@@ -508,7 +509,7 @@ def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
     prefs = hub.preferences
     prefs.dark.setCurrentIndex(prefs.dark.findData("dark" if old != "dark" else "light"))
     hub.nav["processing"].click()
-    prefs.custom.setChecked(True)
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
     prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
     w.edit_profiles()
     assert w.settings_dialog is hub and hub.current_page == "profiles"
@@ -521,7 +522,7 @@ def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
     hub.save_btn.click()
     assert not prefs.dirty()
     assert w.settings.theme != old and w.config().chunk_ms == 8
-    assert Settings.load(w.settings_path).advanced["balanced"]["chunk_ms"] == 8
+    assert Settings.load(w.settings_path).advanced["custom"]["chunk_ms"] == 8
     w.open_model_settings()
     assert w.settings_dialog is hub and hub.current_page == "processing"
     hub.done_btn.click()
@@ -625,19 +626,60 @@ def test_voice_processing_scroll_and_main_model_shortcut(desk, app):
     hub.reject()
 
 
-def test_model_choice_remains_when_tuning_is_disabled(desk, app):
+def test_custom_is_seeded_once_and_builtins_stay_unchanged(desk, app):
     w, _, _ = desk
-    w.settings.advanced = {"balanced": {"precision": "fp32", "chunk_ms": 8}}
+    wait(app, lambda: w.model_event is None)
+    w.settings.advanced = {"balanced": {"precision": "fp32"}, "strong": {"chunk_ms": 16}}
     w.open_settings("processing")
     hub = w.settings_dialog
-    assert hub.preferences.custom.isChecked()
-    hub.preferences.custom.setChecked(False)
+    prefs = hub.preferences
+    assert not prefs.chunk.isEnabled()
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+    assert prefs.chunk.isEnabled()
+    assert prefs.chunk.currentData() == api.PRESETS["balanced"].chunk_ms
+    prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("strong"))
+    assert not prefs.chunk.isEnabled()
+    assert prefs.chunk.currentData() == api.PRESETS["strong"].chunk_ms
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+    assert prefs.chunk.currentData() == 8
     hub.save_btn.click()
-    assert Settings.load(w.settings_path).advanced["balanced"] == {"precision": "fp32"}
-    assert not hub.preferences.custom.isChecked()
-    assert w.config().precision == "fp32"
-    assert w.config().chunk_ms == api.PRESETS["balanced"].chunk_ms
+    saved = Settings.load(w.settings_path)
+    assert w.preset.currentData() == saved.preset == "custom"
+    assert saved.advanced["custom"]["precision"] == "fp32"
+    assert saved.advanced["custom"]["chunk_ms"] == 8
+    assert w.config("balanced").precision == "fp32"
     hub.reject()
+    wait(app, lambda: w.model_event is None)
+    w.preset.setCurrentIndex(w.preset.findData("strong"))
+    assert w.config().chunk_ms == api.PRESETS["strong"].chunk_ms
+    wait(app, lambda: w.model_event is None)
+    w.preset.setCurrentIndex(w.preset.findData("custom"))
+    assert w.config().chunk_ms == 8 and w.config().precision == "fp32"
+
+
+def test_legacy_active_tuning_becomes_custom_before_audio_starts(desk, app):
+    base, _, _ = desk
+    path = base.settings_path.parent / "legacy"
+    Settings(preset="strong", advanced={
+        "strong": {"precision": "fp32", "chunk_ms": 8, "denoise": True},
+        "low": {"output_gain_db": 3},
+    }).save(path / "settings.json")
+    e = FakeEngine()
+    w = ui.MainWindow(Path("/models"), settings_dir=path, engine=e, model_store=base.models)
+    w.show()
+    wait(app, lambda: w.model_event is None and w.selected_output() is not None)
+    assert w.preset.currentData() == "custom" and w.config().prewarm
+    assert w.config().chunk_ms == 8 and w.config().precision == "fp32" and w.config().denoise
+    assert Settings.load(w.settings_path).advanced["low"]["output_gain_db"] == 3
+    assert w.config("strong").chunk_ms == api.PRESETS["strong"].chunk_ms
+    assert not e.started
+    w.poll.stop()
+    w.refresh_timer.stop()
+    w.hooks.unregister()
+    w.hide()
+    w.deleteLater()
+    app.processEvents()
 
 
 def test_ready_sections_fold_independently_and_keep_attribution(desk, app):
@@ -690,12 +732,12 @@ def test_engine_card_shows_effective_config_not_unsaved_draft(desk, app):
     hub = w.settings_dialog
     prefs = hub.preferences
     assert prefs.tuning_start.isAncestorOf(prefs.preset_name)
-    assert prefs.tuning_start.isAncestorOf(prefs.custom)
+    assert prefs.tuning_start.isAncestorOf(prefs.preset_select)
     assert prefs.tuning_start.isAncestorOf(prefs.dev)
     assert prefs.preset_name.text() == "강력한 분리"
     assert "모델 INT8" in prefs.preset_summary.text()
     before = prefs.preset_summary.text()
-    prefs.custom.setChecked(True)
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
     prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
     prefs.buffer.setValue(20)
     assert prefs.preset_summary.text() == before

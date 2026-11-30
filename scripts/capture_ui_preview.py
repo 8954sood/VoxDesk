@@ -116,6 +116,12 @@ def main():
         scroll = hub.pages["processing"].verticalScrollBar()
         scroll.setValue(scroll.maximum())
         capture(hub, "VoxDesk-09-음성-처리-하단")
+        scroll.setValue(0)
+        prefs = hub.preferences
+        prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+        prefs.apply()
+        ui.apply_theme(app, "dark")
+        capture(hub, "VoxDesk-11-사용자-설정")
         hub.reject()
         w.hide()
         devices.clear()
