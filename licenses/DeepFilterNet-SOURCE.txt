@@ -1,0 +1,3 @@
+https://github.com/Rikorose/DeepFilterNet/tree/978576aa8400552a4ce9730838c635aa30db5e61
+Model: models/DeepFilterNet3_onnx.tar.gz (embedded)
+SHA256 c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616

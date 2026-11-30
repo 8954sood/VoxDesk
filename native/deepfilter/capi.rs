@@ -1,0 +1,43 @@
+use crate::tract::{DfParams, DfTract, RuntimeParams};
+use ndarray::{ArrayView2, ArrayViewMut2};
+use std::{panic::{catch_unwind, AssertUnwindSafe}, ptr};
+
+pub struct Filter {
+    // This pristine state is never processed. Both instances are private to one stream.
+    initial: DfTract,
+    active: DfTract,
+}
+
+#[no_mangle]
+pub extern "C" fn vox_df3_create() -> *mut Filter {
+    catch_unwind(|| {
+        let params = RuntimeParams::default().with_thresholds(-15., 35., 35.);
+        let Ok(initial) = DfTract::new(DfParams::default(), &params) else {
+            return ptr::null_mut();
+        };
+        if initial.sr != 48000 || initial.hop_size != 480 ||
+            initial.fft_size - initial.hop_size + initial.lookahead * initial.hop_size != 1440 {
+            return ptr::null_mut();
+        }
+        Box::into_raw(Box::new(Filter { active: initial.clone(), initial }))
+    }).unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vox_df3_reset(state: &mut Filter) -> bool {
+    catch_unwind(AssertUnwindSafe(|| state.active = state.initial.clone())).is_ok()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vox_df3_frame(state: &mut Filter, input: *const f32, output: *mut f32) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let x = ArrayView2::from_shape_ptr((1, 480), input);
+        let y = ArrayViewMut2::from_shape_ptr((1, 480), output);
+        state.active.process(x, y).is_ok()
+    })).unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vox_df3_free(state: *mut Filter) {
+    drop(Box::from_raw(state));
+}

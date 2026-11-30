@@ -1,3 +1,7 @@
+# DeepFilterNet3 소스 빌드
+
+Windows x64 MSVC 또는 Linux에서 Rust와 Git을 설치하고 저장소 루트에서 `python scripts/build_deepfilter.py`를 실행하면 현재 OS의 스트리밍 라이브러리를 준비한다. Windows 포터블을 조립할 때는 빌드된 `voxdesk/vox_df3.dll`을 `build/vox_df3.dll`로 복사한다. 태그 릴리스 워크플로는 이 단계를 자동으로 수행한다.
+
 # VoxDesk 1.0.6 검증
 
 - 고정 리비전의 INT8 두 파일을 빈 캐시에 실제 HTTPS로 수신했다. 합계 77,584,388 바이트. 각 파일의 SHA-256은 `licenses/models.sha256`과 일치했다. 다른 정밀도 네 파일도 upstream의 해당 리비전에서 Content-Length 및 해시 메타데이터를 확인했다.
@@ -13,8 +17,8 @@
 
 - 개발 환경에 `requirements-dev.txt`의 의존성을 준비한다.
 - 앱 실행: `python scripts/run.py`. 구 모델을 개발용 `models/`에 둔 경우 앱이 확인 후 가져온다. 개발용 모델을 미리 구하는 선택 명령: `python scripts/fetch_models.py`.
-- 테스트: `python -m pytest tests`. 실제 모델 테스트도 실행하려면 `VOXDESK_TEST_MODELS`에 모델 폴더를 지정한다. 한국어 UI 추론 테스트에는 `VOXDESK_UI_TEST_MODELS`, `VOXDESK_UI_TEST_KO_SAMPLE`, `VOXDESK_UI_TEST_KO_MIX`에 모델/레퍼런스/혼합 WAV 경로를 지정한다. Linux RNNoise 테스트는 `build/librnnoise_voxdesk.so`가 필요하다 (공식 RNNoise v0.1 소스를 공유 라이브러리로 컴파일).
-- Windows x64 포터블: Zig, Python 3.12 이상, 소스 다운로드 환경에서 `bash scripts/cross_build.sh`. 배포용 아카이브는 모델이 없어도 생성된다.
+- 테스트: `python -m pytest tests`. 실제 모델 테스트도 실행하려면 `VOXDESK_TEST_MODELS`에 모델 폴더를 지정한다. 한국어 UI 추론 테스트에는 `VOXDESK_UI_TEST_MODELS`, `VOXDESK_UI_TEST_KO_SAMPLE`, `VOXDESK_UI_TEST_KO_MIX`에 모델/레퍼런스/혼합 WAV 경로를 지정한다. 이전 RNNoise 판의 Linux 테스트는 `build/librnnoise_voxdesk.so`가 필요하다 (공식 RNNoise v0.1 소스를 공유 라이브러리로 컴파일).
+- Windows x64 포터블: Zig, Python 3.12 이상, 소스 다운로드 환경에서 `bash scripts/cross_build.sh`. build/vox_df3.dll이 필요하며 VoxLock 가중치는 앱에서 설치한다.
 
 ## Windows에서 추가 확인할 항목
 

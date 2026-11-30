@@ -1,17 +1,16 @@
 import tempfile
-import threading
-import time
 from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
 from voxdesk import engine
-from voxdesk.noise import FRAME, NoiseSuppressor
-from test_engine import FakeModel, push
+from voxdesk.deepfilter import HOP as FRAME, DELAY, DeepFilterNet3
+from voxdesk.dsp import Resample3
+from test_engine import FakeModel
 
 
 def finish(x, partitions=1):
-    with NoiseSuppressor() as s:
+    with DeepFilterNet3() as s:
         return np.concatenate([*(s.process(b) for b in np.array_split(x, partitions)), s.flush()])
 
 
@@ -25,8 +24,9 @@ def test_offline_length_and_chunk_invariance(size):
 
 
 def test_frame_delay_and_silence():
-    with NoiseSuppressor() as s:
+    with DeepFilterNet3() as s:
         assert len(s.process(np.zeros(FRAME, np.float32))) == 0
+        assert len(s.process(np.zeros(DELAY - FRAME, np.float32))) == 0
         second = s.process(np.zeros(FRAME, np.float32))
         assert len(second) == FRAME
         assert not second.any()
@@ -50,20 +50,29 @@ def test_cpu_file_test_keeps_exact_length():
 
 def test_live_filter_remains_fail_closed():
     p = engine._Pipeline(FakeModel(),None,engine.EngineConfig(chunk_ms=8,buffer_ms=0,denoise=True))
-    p.armed = True
-    p.worker = threading.Thread(target=p.process,daemon=True)
-    p.worker.start()
-    try:
-        for _ in range(6):
-            _, t = push(p)
-        deadline = time.monotonic()+3
-        while p.output.size < 384 and time.monotonic() < deadline:
-            time.sleep(.002)
-        y = np.zeros((384,1),np.float32)
-        p.playout(y,384,t,None)
-        assert .001 < np.max(np.abs(y)) < .03
-        p.armed = False
-        p.playout(y,384,t,None)
-        assert not y.any()
-    finally:
-        p.close()
+    # Use the real prefilter as the oracle for the audio received by VoxLock.
+    frames = np.random.default_rng(47).normal(0, .08, 4320).astype(np.float32)
+    with DeepFilterNet3() as pre:
+        expected = Resample3(False, clarity=p.cfg.clarity).process(pre.process(frames))[:128]
+    observed = []
+    def collect(block):
+        observed.append(block.copy())
+        p.stop_event.set()
+        return block
+    p.stream.push = collect
+    p.pending.put((p.epoch, 0, frames))
+    p.process()
+    np.testing.assert_array_equal(observed[0], expected)
+    y = np.ones((384, 1), np.float32)
+    p.playout(y, 384, None, None)
+    assert not y.any()
+
+
+def test_reset_discards_recurrent_audio_and_pending_samples():
+    x = np.random.default_rng(11).normal(0, .08, 6003).astype(np.float32)
+    with DeepFilterNet3() as pre:
+        pre.process(x)
+        pre.reset()
+        assert pre.pending_samples == 0
+        result = np.r_[pre.process(x[:779]), pre.process(x[779:]), pre.flush()]
+    np.testing.assert_array_equal(result, finish(x))

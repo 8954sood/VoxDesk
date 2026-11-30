@@ -21,6 +21,12 @@ def self_test():
     store = ModelStore(DATA, MODELS)
     result = {"python":sys.version,"ort":ort.__version__,"providers":ort.get_available_providers()}
     ref = (np.sin(np.arange(48000,dtype=np.float32)*2*np.pi*173/16000)*.06).astype(np.float32)
+    from voxdesk.deepfilter import DeepFilterNet3
+    with DeepFilterNet3() as reducer:
+        audio = np.concatenate((reducer.process(ref), reducer.flush()))
+        if len(audio) != len(ref) or not np.isfinite(audio).all() or not audio.any():
+            raise RuntimeError("DeepFilterNet3 streaming self-test failed")
+    result["deepfilternet3_inference"] = "ok"
     # A model/ABI smoke test, not a separation-quality test.
     if store.prepare("int8"):
         vc = create_model(store.root, EngineConfig(device="cpu"))

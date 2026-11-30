@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble a model-free Windows x64 portable from pinned wheels."""
+"""Assemble a VoxLock-weight-free Windows x64 portable from pinned wheels."""
 from __future__ import annotations
 import argparse, hashlib, platform, shutil, subprocess, sys
 from pathlib import Path
@@ -92,9 +92,9 @@ def main():
     for f in required:
         if not (site/f).is_file():raise RuntimeError(f"Missing bundled component: {f}")
     app=stage/"app"; app.mkdir()
-    shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+    shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll"))
     shutil.copy2(ROOT/"scripts"/"run.py",app/"run.py")
-    shutil.copy2(build/"rnnoise_voxdesk.dll",app/"voxdesk"/"rnnoise_voxdesk.dll")
+    shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
     shutil.copy2(ROOT/"README.ko.md",stage/"README.ko.md")
     (stage/"Diagnostics.cmd").write_bytes(b'@echo off\r\nstart "" /wait "%~dp0VoxDesk.exe" --self-test\r\nif errorlevel 1 ( type "%LOCALAPPDATA%\\VoxDesk\\startup-error.log" ) else ( type "%LOCALAPPDATA%\\VoxDesk\\diagnostics.json" )\r\npause\r\n')

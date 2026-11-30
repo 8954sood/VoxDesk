@@ -8,13 +8,35 @@ permissions:
   contents: read
 
 jobs:
+  deepfilter:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build DeepFilterNet3 streaming library and embedded weights
+        run: |
+          rustup override set 1.94.1
+          python scripts/build_deepfilter.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deepfilter-native
+          path: voxdesk/vox_df3.dll
+          if-no-files-found: error
+
   build:
+    needs: deepfilter
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          name: deepfilter-native
+          path: build
       - name: Check release version
         run: |
           version=$(python -c 'from voxdesk import __version__; print(__version__)')
@@ -54,6 +76,7 @@ jobs:
           $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Self-test exited with $($process.ExitCode)" }
           $report = Get-Content "$env:VOXDESK_DATA_DIR/diagnostics.json" -Raw | ConvertFrom-Json
+          if ($report.deepfilternet3_inference -ne 'ok') { throw 'DeepFilterNet3 self-test failed' }
           if ($report.providers -notcontains 'DmlExecutionProvider') { throw 'Missing DirectML provider' }
 
   publish:

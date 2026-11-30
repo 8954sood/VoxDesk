@@ -8,6 +8,8 @@
 2. 첫 실행의 **설정 → 음성 처리**에서 모델을 고르고 **모델 설치**를 누릅니다. 기본 INT8은 약 77.6 MB이며 다운로드 후 오프라인에서 사용할 수 있습니다.
 3. 같은 화면에서 VB-CABLE을 확인합니다. 없다면 **VB-CABLE 설치**를 누른 뒤 Windows 관리자 권한을 승인하면 공식 설치 프로그램이 백그라운드에서 실행됩니다. VoxDesk 출력에는 **CABLE Input**, Discord·게임 입력에는 **CABLE Output**을 사용합니다.
 
+소음 억제를 켜면 내장 DeepFilterNet3가 48 kHz 마이크 소음을 먼저 줄이고 VoxLock이 등록 화자를 분리합니다.
+
 - [한국어 사용 설명서](README.ko.md)
 - [소스 빌드 및 테스트](TESTING.ko.md)
 - [GitHub 업로드 및 릴리스](GITHUB.ko.md)

@@ -320,8 +320,8 @@ class Preferences(QObject):
             gain.setSingleStep(1)
             gain.setSuffix(" dB")
             gain.setDecimals(1)
-        self.denoise = QCheckBox("주변 소음 억제 (RNNoise)")
-        self.denoise.setToolTip("분리된 음성에서 선풍기, 키보드 등 잔여 소음을 줄여요. 추가 지연이 생길 수 있어요.")
+        self.denoise = QCheckBox("마이크 소음 먼저 억제 (DeepFilterNet3)")
+        self.denoise.setToolTip("마이크 입력의 잡음을 먼저 줄이고 VoxLock으로 내 목소리를 분리해요. 박수처럼 짧은 소리는 남을 수 있어요.")
         self.clarity = QCheckBox("음성 선명도 보정")
         self.clarity.setToolTip("비교 샘플 05: 입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다. 끄면 기존 필터를 사용합니다.")
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
@@ -2266,7 +2266,7 @@ class MainWindow(QMainWindow):
         cfg = self.config()
         desc = f"{cfg.precision.upper()} · {cfg.chunk_ms}ms 청크 + {cfg.buffer_ms}ms 추가 버퍼"
         if cfg.denoise:
-            desc += " · 소음 억제 켬"
+            desc += " · DeepFilterNet3 켬"
         if cfg.prewarm:
             desc += ' · 등록 음성으로 준비'
         if self.settings.preset == "custom":

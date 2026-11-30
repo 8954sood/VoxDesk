@@ -15,7 +15,7 @@ import onnxruntime as ort
 
 from .dsp import (RATE, MODEL_RATE, MicTest, Resample3,
                   SampleBlocks, meter_db)
-from .noise import NoiseSuppressor
+from .deepfilter import DeepFilterNet3, DELAY, HOP as DF_HOP
 from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT
 
 
@@ -279,30 +279,25 @@ def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None
     vl = create_model(model_dir, config)
     down, up = _resamplers(config)
     delay = up.delay + down.delay
-    gained = down.process(np.pad(_gain(raw, config.input_gain_db), (0, delay)))
+    gained = _gain(raw, config.input_gain_db)
+    if config.denoise:
+        filtered = []
+        with DeepFilterNet3() as reducer:
+            for start in range(0, len(gained), RATE):
+                if cancel is not None and cancel():
+                    raise InterruptedError("파일 테스트를 취소했습니다.")
+                filtered.append(reducer.process(gained[start:start + RATE]))
+            filtered.append(reducer.flush())
+        gained = np.concatenate(filtered)
+    model_input = down.process(np.pad(gained, (0, delay)))
     ss = FixedVoice(vl, ref, config.prewarm)
     block = config.chunk_ms * 16
     parts = []
-    reducer = NoiseSuppressor() if config.denoise else None
-
-    def append(piece):
-        y = up.process(piece)
-        if reducer is not None:
-            y = reducer.process(y)
-        parts.append(y)
-
-    try:
-        for i in range(0, len(gained), block):
-            if cancel is not None and cancel():
-                raise InterruptedError("파일 테스트를 취소했습니다.")
-            append(ss.push(gained[i:i+block]))
-        append(ss.flush())
-        if reducer is not None:
-            y = reducer.flush()
-            parts.append(y)
-    finally:
-        if reducer is not None:
-            reducer.close()
+    for i in range(0, len(model_input), block):
+        if cancel is not None and cancel():
+            raise InterruptedError("파일 테스트를 취소했습니다.")
+        parts.append(up.process(ss.push(model_input[i:i+block])))
+    parts.append(up.process(ss.flush()))
     sep = np.concatenate(parts)[delay:delay+len(raw)]
     if len(sep) != len(raw) or not np.isfinite(sep).all():
         raise RuntimeError("모델이 잘못된 값을 반환했습니다.")
@@ -375,8 +370,10 @@ class _Pipeline:
         self.capture_clock_ahead_blocks = 0
         self.test = None
         self.output_scratch = np.empty(RATE // 4 + 1, dtype=np.float32)
-        self.max_age = max(.085, .060 + cfg.chunk_ms / 1000 + cfg.buffer_ms / 1000) + (.020 if cfg.denoise else 0.)
-        self.inference_debt_limit = self.max_age
+        base_age = max(.085, .060 + cfg.chunk_ms / 1000 + cfg.buffer_ms / 1000)
+        self.inference_debt_limit = base_age + (.020 if cfg.denoise else 0.)
+        # Source timestamps include model lookahead and the unfinished 10 ms hop.
+        self.max_age = base_age + ((DELAY + DF_HOP - 1) / RATE if cfg.denoise else 0.)
         # Fixed ONNX batches retain up to (batch - one hop) more source audio
         # than the dynamic CPU graph. This is algorithmic age, not queued audio.
         # Keep the output capacity and user buffer unchanged; still reject a
@@ -540,15 +537,15 @@ class _Pipeline:
             if self.test:
                 self.test.write("proc",outdata[:,0],stamp)
 
-    def process(self):
+    def process(self, reducer=None):
         down, up = _resamplers(self.cfg)
-        reducer = None
         block = self.cfg.chunk_ms * 16
         fifo = np.zeros(0, np.float32)
         out_pos = 0
         epoch = None
         try:
-            reducer = NoiseSuppressor() if self.cfg.denoise else None
+            if reducer is None and self.cfg.denoise:
+                reducer = DeepFilterNet3()
             while not self.stop_event.is_set() and not self.fault.is_set():
                 try:
                     chunk_epoch, pos, x = self.pending.get(timeout=.1)
@@ -562,14 +559,18 @@ class _Pipeline:
                     if epoch is not None:
                         self.stream.reset()
                         down, up = _resamplers(self.cfg)
+                        discarded = len(fifo) * 3
                         if reducer is not None:
-                            reducer.close()
-                            reducer = NoiseSuppressor()
+                            discarded += reducer.pending_samples
+                            reducer.reset()
                         with self.lock:
-                            self.input_discarded += len(fifo)*3
+                            self.input_discarded += discarded
                         fifo = np.empty(0,np.float32)
                     epoch, out_pos = chunk_epoch,pos
-                fifo = np.concatenate((fifo,down.process(x*self.ig)))
+                mic = x * self.ig
+                if reducer is not None:
+                    mic = reducer.process(mic)
+                fifo = np.concatenate((fifo,down.process(mic)))
                 # A fixed Stream already waits for a complete ONNX batch. A
                 # second chunk-size gate here delays it by up to another batch.
                 # Feed partial chunks immediately; never pad recurrent input.
@@ -582,8 +583,6 @@ class _Pipeline:
                     if not len(y):
                         continue
                     y = up.process(y)
-                    if reducer is not None:
-                        y = reducer.process(y)
                     if not np.isfinite(y).all():
                         raise FloatingPointError("후처리 결과에 유효하지 않은 샘플이 있습니다.")
                     y = np.clip(y*self.og,-.98,.98)
@@ -673,12 +672,14 @@ class _Pipeline:
         extra = sd.WasapiSettings(exclusive=False, auto_convert=True) if sys.platform == "win32" else None
         # Input and output use separate WASAPI clocks. Use the host's callback period.
         args = dict(samplerate=RATE, blocksize=0, dtype="float32", latency="low", extra_settings=extra)
-        self.audio_out = self.open_output(outlet,backend=output_backend)
+        reducer = DeepFilterNet3() if self.cfg.denoise else None
         try:
+            self.audio_out = self.open_output(outlet,backend=output_backend)
             self.audio_in = sd.InputStream(device=inlet.index, channels=1, callback=self.capture, **args)
             self.input_backend = {"backend":"PortAudio shared"}
-            self.worker = threading.Thread(target=self.process, name="VoxDesk inference", daemon=True)
+            self.worker = threading.Thread(target=self.process, args=(reducer,), name="VoxDesk inference", daemon=True)
             self.worker.start()
+            reducer = None  # worker owns this state
             self.input_seen = self.output_seen = time.perf_counter()
             try:
                 self.audio_out.start()
@@ -691,6 +692,8 @@ class _Pipeline:
                 self.audio_out.start()
             self.audio_in.start()
         except BaseException:
+            if reducer is not None:
+                reducer.close()
             self.close()
             raise
 
@@ -865,10 +868,6 @@ class LiveEngine:
                 raise ValueError("CABLE Output은 입력 마이크가 아닙니다. 물리 마이크를 선택해 주세요.")
             reference = prepare_reference(reference_paths)
             p, model = self._prepare_pipeline(reference, config, epoch)
-            if config.denoise:
-                # Fail before opening devices if the optional DLL is missing.
-                with NoiseSuppressor():
-                    pass
             with self._lock:
                 if self._generation != epoch:
                     return
