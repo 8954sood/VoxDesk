@@ -9,7 +9,7 @@
 git init -b main
 git add .
 git diff --cached --name-only
-git commit -m "Initial import of VoxDesk 1.0.4"
+git commit -m "Initial import of VoxDesk 1.0.6"
 git remote add origin https://github.com/OWNER/REPO.git
 git push -u origin main
 ```
@@ -18,4 +18,4 @@ git push -u origin main
 
 ## Windows 실행 파일 배포
 
-포터블 ZIP은 소스에 커밋하지 말고 GitHub **Releases**의 `v1.0.4` 릴리스 자산으로 첨부하세요. 이 버전부터 모델 파일은 릴리스에 넣지 않아도 됩니다. 받는 사람은 ZIP 전체를 풀고 `VoxDesk.exe`를 연 뒤, 앱에서 모델을 받습니다. 배포 ZIP과 같이 SHA-256을 공개하면 다운로드 검증에 도움이 됩니다. 본 소스 ZIP은 실행용 배포본이 아닙니다.
+포터블 ZIP은 소스에 커밋하지 말고 GitHub **Releases**의 `v1.0.6` 릴리스 자산으로 첨부하세요. 이 버전부터 모델 파일은 릴리스에 넣지 않아도 됩니다. 받는 사람은 ZIP 전체를 풀고 `VoxDesk.exe`를 연 뒤, 앱에서 모델을 받습니다. 배포 ZIP과 같이 SHA-256을 공개하면 다운로드 검증에 도움이 됩니다. 본 소스 ZIP은 실행용 배포본이 아닙니다.

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 import soxr
 
 from . import engine as api
+from . import vbcable
 from .model_store import Cancelled, ModelStore
 from .profiles import ProfileStore, load_audio, mono16, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
@@ -33,14 +34,10 @@ _48K = 48_000
 SOUND_FILES = "오디오 (*.wav *.flac *.mp3 *.ogg *.aiff *.aif);;모든 파일 (*)"
 HOTKEY_ID = 0x32B1
 HELP = (
-    "1. [VB-CABLE 공식 페이지]에서 Windows용 드라이버를 받아 설치하고, "
-    "필요하면 Windows를 다시 시작하세요. 이 프로그램은 드라이버를 설치하거나 기본 장치를 바꾸지 않습니다.\n\n"
-    "2. VoxDesk 입력은 실제 마이크, 출력은 CABLE Input으로 선택하세요. "
-    "Windows 소리 설정에서 CABLE Input의 형식을 48 kHz로 맞추면 문제를 줄일 수 있어요.\n\n"
-    "3. Discord 또는 게임의 입력 장치에서 CABLE Output을 직접 선택하세요. "
-    "Discord 출력은 평소 쓰던 헤드폰을 선택하세요. 먼저 Discord의 소음 억제를 끈 상태에서 "
-    "VoxDesk 마이크 테스트로 비교하면 효과를 구분하기 쉽습니다.\n\n"
-    "오류, 지연 및 분리 비활성화 상태에서는 출력이 음소거됩니다. 원본으로 자동 우회하지 않습니다."
+    "VoxDesk 입력은 실제 마이크, 출력은 CABLE Input을 선택하세요. "
+    "Discord·게임의 입력은 CABLE Output, 출력은 평소 쓰는 헤드폰을 선택하세요. "
+    "VoxDesk는 Windows나 Discord의 기본 장치를 바꾸지 않아요. "
+    "분리를 켜기 전까지 마이크는 송출되지 않아요."
 )
 
 
@@ -865,8 +862,130 @@ class NativeHooks(QAbstractNativeEventFilter):
         return False, 0
 
 
+class SetupDialog(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("VoxDesk 환경 설정")
+        self.setMinimumWidth(465)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(self)
+        layout.addWidget(title("환경 설정"))
+        layout.addWidget(muted("필요한 항목만 설치하세요. 이 화면을 여는 것만으로는 설치하거나 마이크를 켜지 않아요."))
+        layout.addWidget(QLabel("<b>1. 가상 마이크 · VB-CABLE</b>"))
+        self.cable_status = QLabel()
+        self.cable_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.cable_status.setWordWrap(True)
+        layout.addWidget(self.cable_status)
+        self.cable_btn = QPushButton("VB-CABLE 설치")
+        self.cable_btn.clicked.connect(window.install_cable)
+        self.rescan_btn = QPushButton("장치 다시 확인")
+        self.rescan_btn.clicked.connect(window.refresh_devices)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.cable_btn)
+        buttons.addWidget(self.rescan_btn)
+        layout.addLayout(buttons)
+        links = QLabel(f'<a href="{vbcable.PRODUCT}">VB-Audio 공식 안내</a> · '
+                       f'<a href="{vbcable.LICENSING}">라이선스 / 후원 안내</a>')
+        links.setOpenExternalLinks(True)
+        layout.addWidget(muted("VB-CABLE은 VB-Audio의 도네이션웨어이며 후원을 환영합니다."))
+        layout.addWidget(links)
+        layout.addWidget(QLabel("<b>2. 음성 분리 모델</b>"))
+        self.precision = QComboBox()
+        add_combo(self.precision, [
+            ("INT8 · 기본 추천", "int8"), ("INT8-full", "int8-full"),
+            ("FP16", "fp16"), ("FP32", "fp32"),
+        ], window.config().precision)
+        self.precision.currentIndexChanged.connect(self.sync)
+        self.model_status = QLabel()
+        self.model_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.model_status.setWordWrap(True)
+        self.progress = QProgressBar()
+        self.model_btn = QPushButton()
+        self.model_btn.clicked.connect(self.prepare_model)
+        row = QHBoxLayout()
+        row.addWidget(self.precision, 1)
+        row.addWidget(self.model_btn)
+        layout.addLayout(row)
+        layout.addWidget(self.model_status)
+        layout.addWidget(self.progress)
+        layout.addWidget(muted(HELP))
+        self.done_btn = QPushButton()
+        self.done_btn.clicked.connect(self.accept)
+        layout.addWidget(self.done_btn)
+        for button in (self.cable_btn, self.rescan_btn, self.model_btn, self.done_btn):
+            button.setAutoDefault(False)
+        self.sync()
+
+    def sync(self, *_):
+        w = self.window
+        busy = w.cable_event is not None
+        cable = w.cable_state
+        labels = {
+            "checking": "Windows에서 장치를 확인하는 중…",
+            "missing": "VB-CABLE이 없어요. 설치하면 PC 재부팅이 필요할 수 있어요.",
+            "registered": "가상 장치 일부만 보이거나 이름이 달라요. 재설치하지 않고, Windows 소리 설정이나 재부팅 후 다시 확인해 주세요.",
+            "ready": "VB-CABLE을 찾았어요. Discord·게임에서는 CABLE Output을 선택하세요.",
+            "error": "Windows에서 설치 여부를 확인하지 못했어요. 장치를 다시 확인해 주세요.",
+        }
+        self.cable_status.setText(w.cable_note or labels[cable])
+        self.cable_btn.setEnabled(w.cable_available and cable == "missing" and not busy
+                                  and not w.requested and not w.busy_mode)
+        self.rescan_btn.setEnabled(not (busy or w.requested or w.busy_mode))
+        self.precision.setEnabled(not w.model_online)
+        selected, effective = self.precision.currentData(), w.config().precision
+        ready = w.models.ready(selected)
+        self.progress.setVisible(w.model_online)
+        self.progress.setRange(w.model_bar.minimum(), w.model_bar.maximum())
+        self.progress.setValue(w.model_bar.value())
+        if w.model_online:
+            self.model_status.setText(w.model_hint.text())
+            self.model_btn.setText("다운로드 취소")
+            self.model_btn.setEnabled(w.model_button.isEnabled())
+        elif w.model_event is not None:
+            self.model_status.setText("이 PC에 있는 모델을 확인하는 중…")
+            self.model_btn.setText("확인 중")
+            self.model_btn.setEnabled(False)
+        else:
+            if ready:
+                note = "이 모델을 오프라인으로 쓸 수 있어요."
+            else:
+                amount = w.models.bytes_needed(selected) / 1e6
+                note = f"최대 {amount:.1f} MB · Hugging Face에서 모델만 받아요."
+            if selected == effective and w.model_error:
+                note = f"{w.model_error}\n{note}"
+            self.model_status.setText(note)
+            self.model_btn.setText("사용 중" if ready and selected == effective
+                                   else "모델 사용" if ready else "모델 설치")
+            self.model_btn.setEnabled(not w.requested and not w.busy_mode and
+                                      not (ready and selected == effective))
+        self.done_btn.setText("닫기" if busy or (cable == "ready" and w.model_ready())
+                              else "나중에 / 메인으로")
+
+    def prepare_model(self):
+        w = self.window
+        if w.model_online:
+            w.click_model()
+            self.sync()
+            return
+        if w.model_event is not None or w.requested or w.busy_mode:
+            return
+        precision = self.precision.currentData()
+        if precision != w.config().precision:
+            overrides = dict(w.settings.advanced)
+            preset = w.settings.preset
+            old = overrides.get(preset)
+            overrides[preset] = {**(old if isinstance(old, dict) else {}), "precision": precision}
+            w.settings = replace(w.settings, advanced=overrides)
+            w.save()
+            w.refresh_preset_hint()
+        w.check_models(online=True)
+        self.sync()
+
+
 class MainWindow(QMainWindow):
     model_progress = Signal(object, int, int)
+    cable_progress = Signal(object, str)
 
     def __init__(self, model_dir: Path, *, settings_dir: Path | None = None, engine=None,
                  model_store=None):
@@ -879,6 +998,13 @@ class MainWindow(QMainWindow):
         self.model_checked = None
         self.model_online = False
         self.model_error = ""
+        self.setup_dialog = None
+        self.cable_available = vbcable.supported()
+        self.cable_event = None
+        self.cable_state = "checking"
+        self.cable_restart_required = False
+        self.cable_note = ""
+        self.cable_progress.connect(self.on_cable_progress, Qt.ConnectionType.QueuedConnection)
         self.model_progress.connect(self.on_model_progress, Qt.ConnectionType.QueuedConnection)
         self.settings_path = self.root / "settings.json"
         self.settings = Settings.load(self.settings_path)
@@ -920,11 +1046,11 @@ class MainWindow(QMainWindow):
             cb.setMinimumContentsLength(21)
         add_combo(self.preset, [(name, key) for key, name in PRESET_NAMES.items()], self.settings.preset)
         self.refresh_btn = QPushButton("새로고침")
-        self.help_btn = QPushButton("연결 안내")
+        self.help_btn = QPushButton("환경 설정")
         self.profile_btn = QPushButton("관리")
-        self.config_btn = QPushButton("설정")
+        self.config_btn = QPushButton("고급 설정")
         self.refresh_btn.clicked.connect(self.refresh_devices)
-        self.help_btn.clicked.connect(self.show_help)
+        self.help_btn.clicked.connect(self.open_setup)
         self.profile_btn.clicked.connect(self.edit_profiles)
         self.config_btn.clicked.connect(self.open_settings)
         self.input.currentIndexChanged.connect(self.selection_changed)
@@ -1040,6 +1166,7 @@ class MainWindow(QMainWindow):
             hint = (f"{precision.upper()} 모델 필요 · 약 {need:.1f} MB\n"
                     "Hugging Face에서 모델만 받아요. 음성이나 프로필은 보내지 않아요.")
             self.model_hint.setText(f"{self.model_error}\n{hint}" if self.model_error else hint)
+        self.sync_setup()
 
     def check_models(self, *, online=False):
         if self.model_event is not None or self.exiting:
@@ -1065,6 +1192,7 @@ class MainWindow(QMainWindow):
                 self.model_event.set()
                 self.model_button.setEnabled(False)
                 self.model_hint.setText("다운로드를 취소하는 중…")
+                self.sync_setup()
             return
         if not self.requested and not self.busy_mode and not self.model_ready():
             self.check_models(online=True)
@@ -1075,6 +1203,7 @@ class MainWindow(QMainWindow):
         self.model_bar.setRange(0, 100)
         self.model_bar.setValue(done * 100 // total)
         self.model_hint.setText(f"{self.model_precision.upper()} 모델 · {done/1e6:.1f} / {total/1e6:.1f} MB")
+        self.sync_setup()
 
     def setup_tray(self):
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -1085,7 +1214,7 @@ class MainWindow(QMainWindow):
         self.tray_toggle = QAction("음성 분리 켜기", self)
         self.tray_toggle.triggered.connect(self.toggle_run)
         quit_ = QAction("종료", self)
-        quit_.triggered.connect(self.shutdown)
+        quit_.triggered.connect(self.request_shutdown)
         for action in (open_, self.tray_toggle, quit_):
             self.tray_menu.addAction(action)
         self.tray.setContextMenu(self.tray_menu)
@@ -1101,33 +1230,88 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def show_help(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("가상 마이크 연결")
-        dialog.resize(485, 325)
-        lay = QVBoxLayout(dialog)
-        label = QLabel(HELP)
-        label.setWordWrap(True)
-        link = QLabel('<a href="https://vb-audio.com/Cable/">VB-CABLE 공식 페이지 열기</a>')
-        link.setOpenExternalLinks(True)
-        button = QPushButton("닫기")
-        button.clicked.connect(dialog.accept)
-        lay.addWidget(label)
-        lay.addWidget(link)
-        lay.addStretch()
-        lay.addWidget(button)
-        dialog.exec()
+    def sync_setup(self):
+        if self.setup_dialog is not None:
+            self.setup_dialog.sync()
+
+    def open_setup(self):
+        if self.exiting or self.requested or self.busy_mode:
+            return
+        if self.setup_dialog is not None:
+            self.setup_dialog.raise_()
+            self.setup_dialog.activateWindow()
+            return
+        dialog = self.setup_dialog = SetupDialog(self)
+        dialog.finished.connect(self.setup_closed)
+        dialog.open()  # Event loop stays free for downloads and audio enumeration.
+
+    def setup_closed(self, _result):
+        self.setup_dialog = None
+        self.settings.setup_seen = True
+        self.save()
+
+    def first_setup(self):
+        if not self.settings.setup_seen and self.isVisible():
+            self.open_setup()
+
+    def install_cable(self):
+        if (not self.cable_available or self.cable_state != "missing" or self.cable_event
+                or self.requested or self.busy_mode or self.exiting):
+            return
+        parent = self.setup_dialog or self
+        reply = QMessageBox.question(
+            parent, "VB-CABLE 설치",
+            "VB-Audio 공식 서버에서 VB-CABLE을 받아 설치할까요?\n\n"
+            "Windows 관리자 권한을 승인하면 설치가 진행돼요. Windows에서 보안 확인을 요청할 수 있어요. "
+            "재부팅이 필요하면 알려드리고, VoxDesk가 자동으로 재부팅하진 않아요.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        event = self.cable_event = threading.Event()
+        hwnd = int(self.winId())
+        self.cable_note = "VB-CABLE 설치를 준비하는 중…"
+        self.guard_controls()
+        self.sync_setup()
+        self.worker.run(("cable", event), lambda: vbcable.install(
+            hwnd, cancel=event.is_set,
+            status=lambda message: self.cable_progress.emit(event, message),
+            endpoint_ready=self.cable_endpoints_ready))
+
+    def cable_endpoints_ready(self):
+        try:
+            render, capture = vbcable.endpoints(endpoint_keys(api.devices(refresh=True)))
+        except (RuntimeError, OSError):
+            return False
+        return vbcable.endpoint_state(render, capture) == "ready"
+
+    def on_cable_progress(self, event, message):
+        if event is self.cable_event and not self.exiting:
+            self.cable_note = message
+            self.sync_setup()
+
+    def probe_devices(self):
+        rows = api.devices(refresh=True)
+        render, capture = vbcable.endpoints(endpoint_keys(rows))
+        state = vbcable.endpoint_state(render, capture)
+        if state == "missing" and self.cable_available:
+            try:
+                if vbcable.driver_registered():
+                    state = "registered"
+            except OSError:
+                state = "error"
+        return rows, state
 
     def refresh_devices(self):
         if self.exiting:
             return
-        if self.requested or self.busy_mode or getattr(self, 'modal_active', False):
+        if self.requested or self.busy_mode or self.cable_event or getattr(self, 'modal_active', False):
             self.pending_refresh = True
             return
         self.pending_refresh = False
         self.device_generation += 1
         self.refresh_btn.setEnabled(False)
-        self.worker.run(("devices", self.device_generation), lambda: api.devices(refresh=True))
+        self.worker.run(("devices", self.device_generation), self.probe_devices)
 
     def notify_change(self):
         if not self.exiting:
@@ -1249,6 +1433,7 @@ class MainWindow(QMainWindow):
 
     def guard_controls(self):
         busy = self.requested or bool(self.busy_mode)
+        self.help_btn.setEnabled(not busy)
         for w in (self.input, self.output, self.profile, self.refresh_btn, self.profile_btn):
             w.setEnabled(not busy)
         for w in (self.preset, self.config_btn):
@@ -1259,8 +1444,9 @@ class MainWindow(QMainWindow):
                                  '' if ready else '먼저 모델을 다운로드하세요.')
         self.mic_test.setEnabled(ready and not self.busy_mode and self.selected_input() is not None)
         # Keep the button actionable when disabled prerequisites need explanation.
-        self.toggle.setEnabled(not self.exiting and self.busy_mode != "stopping"
+        self.toggle.setEnabled(not self.exiting and self.busy_mode != "stopping" and not self.cable_event
                                and not getattr(self, "modal_active", False))
+        self.sync_setup()
 
     def edit_profiles(self):
         if self.requested or self.busy_mode:
@@ -1312,6 +1498,8 @@ class MainWindow(QMainWindow):
             self.start()
 
     def start(self):
+        if self.cable_event is not None:
+            return
         if not self.model_ready():
             self.last_ui_error = "모델 확인을 기다리거나 위의 모델 다운로드를 눌러 주세요."
             if self.model_event is None:
@@ -1324,7 +1512,7 @@ class MainWindow(QMainWindow):
             if not inp:
                 raise ValueError("먼저 실제 입력 마이크를 선택하세요.")
             if not out:
-                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 연결 안내를 확인해 주세요.")
+                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 환경 설정을 확인해 주세요.")
             refs = self.references()
             cfg = self.config()
         except (ValueError, OSError) as exc:
@@ -1385,6 +1573,28 @@ class MainWindow(QMainWindow):
             self.check_models()
             self.refresh_model_panel()
             self.guard_controls()
+        elif kind == "cable":
+            if gen is not self.cable_event:
+                return
+            self.cable_event = None
+            if isinstance(error, vbcable.Cancelled):
+                self.cable_note = "VB-CABLE 설치를 취소했어요."
+            elif isinstance(error, (RuntimeError, ValueError)):
+                self.cable_note = str(error)
+            elif error:
+                self.cable_note = "VB-CABLE을 설치하지 못했어요. 공식 페이지에서 수동 설치할 수 있어요."
+            elif value == "present":
+                self.cable_note = "이미 설치된 VB-CABLE을 찾았어요. 장치를 다시 확인할게요."
+            elif value == "ready":
+                self.cable_note = "VB-CABLE 장치를 확인했어요."
+            elif value == "reboot":
+                self.cable_restart_required = True
+                self.cable_state = "registered"
+                self.cable_note = "설치 프로그램이 종료됐지만 가상 마이크가 아직 준비되지 않았어요. PC를 재부팅한 뒤 확인해 주세요."
+            else:
+                self.cable_note = "설치가 끝났지만 장치를 확인하지 못했어요. PC를 재부팅하거나 공식 페이지에서 수동 설치해 주세요."
+            self.guard_controls()
+            self.refresh_devices()
         elif kind == "gpu":
             self.gpu = bool(value)
         elif kind == "devices":
@@ -1392,17 +1602,26 @@ class MainWindow(QMainWindow):
                 return
             self.refresh_btn.setEnabled(not self.requested and not self.busy_mode)
             if error:
+                self.cable_state = "error"
                 self.last_ui_error = f"장치를 찾지 못했어요: {error}"
+                self.sync_setup()
                 self.status_update()
                 return
-            self.device_map = endpoint_keys(value)
+            rows, self.cable_state = value
+            if self.cable_state == "ready":
+                self.cable_restart_required = False
+                self.cable_note = ""
+            elif self.cable_state == "missing" and self.cable_restart_required:
+                self.cable_state = "registered"
+            self.device_map = endpoint_keys(rows)
             ins = [(d.name, k) for k, d in self.device_map.items() if d.inputs > 0 and not VIRTUAL.search(d.name)]
             outs = [(d.name, k) for k, d in self.device_map.items() if d.outputs > 0 and VIRTUAL.search(d.name)]
             outs.sort(key=lambda row: (not bool(re.search(r"cable input", row[0], re.I)), row[0].casefold()))
             in_prev = self.settings.input_device
             out_prev = self.settings.output_device
             preferred_in = in_prev if in_prev else (ins[0][1] if ins else "")
-            auto_out = next((k for name, k in outs if re.search(r"cable input", name, re.I)), "")
+            render, capture = vbcable.endpoints(self.device_map)
+            auto_out = render[0] if len(render) == len(capture) == 1 else ""
             preferred_out = out_prev if out_prev else auto_out
             add_combo(self.input, [("실제 마이크 선택", "")] + ins, preferred_in)
             add_combo(self.output, [(("가상 출력 선택" if outs else "CABLE 설치 후 새로고침"), "")] + outs,
@@ -1492,13 +1711,22 @@ class MainWindow(QMainWindow):
             self.status_update()
         super().showEvent(event)
 
+    def request_shutdown(self):
+        if self.cable_event is not None:
+            QMessageBox.information(self.setup_dialog or self, "VB-CABLE 설치 중",
+                                    "설치가 끝난 뒤 VoxDesk를 종료해 주세요.")
+            return False
+        self.shutdown()
+        return True
+
     def closeEvent(self, event):
         if self.tray_usable and not self.exiting:
             event.ignore()
             self.hide()
-        else:
+        elif self.request_shutdown():
             event.accept()
-            self.shutdown()
+        else:
+            event.ignore()
 
     def shutdown(self):
         if self.exiting:
@@ -1506,6 +1734,8 @@ class MainWindow(QMainWindow):
         self.exiting = True
         if self.model_event is not None:
             self.model_event.set()
+        if self.cable_event is not None:
+            self.cable_event.set()
         self.poll.stop()
         self.refresh_timer.stop()
         self.hooks.unregister()
@@ -1540,6 +1770,8 @@ def run(argv=None, model_dir=None):
     app.aboutToQuit.connect(window.shutdown)
     if not opts.tray or not window.tray_usable:
         window.show()
+    if not opts.tray:
+        QTimer.singleShot(0, window.first_setup)
     try:
         return app.exec()
     finally:

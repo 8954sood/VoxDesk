@@ -48,6 +48,7 @@ class Settings:
     profile: str = ""
     preset: str = "balanced"
     theme: str = "system"
+    setup_seen: bool = False
     advanced: dict = field(default_factory=dict)
 
     @classmethod
@@ -59,7 +60,8 @@ class Settings:
             allowed = {f.name for f in fields(cls)}
             settings = cls(**{k: v for k, v in obj.items() if k in allowed and
                               ((k == "advanced" and isinstance(v, dict)) or
-                               (k != "advanced" and isinstance(v, str)))})
+                               (k == "setup_seen" and type(v) is bool) or
+                               (k not in {"advanced", "setup_seen"} and isinstance(v, str)))})
             if settings.profile and not ID.fullmatch(settings.profile):
                 settings.profile = ""
             if settings.preset not in {"low", "balanced", "strong"}:

@@ -81,7 +81,7 @@ class FakeEngine:
 def desk(monkeypatch, tmp_path, app):
     e = FakeEngine()
     microphone = api.Device(11, "Microphone (Blue USB)", 1, 0, "Windows WASAPI", 48000)
-    fake_mic = api.Device(12, "CABLE Output", 2, 0, "Windows WASAPI", 48000)
+    fake_mic = api.Device(12, "CABLE Output (VB-Audio Virtual Cable)", 2, 0, "Windows WASAPI", 48000)
     speaker = api.Device(13, "Headphones (Realtek)", 0, 2, "Windows WASAPI", 48000)
     cable = api.Device(14, "CABLE Input (VB-Audio Virtual Cable)", 0, 2, "Windows WASAPI", 48000)
     rows = [microphone, fake_mic, speaker, cable]
@@ -349,3 +349,90 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
         w.hide()
         w.deleteLater()
         app.processEvents()
+
+
+def test_setup_is_explicit_and_remembers_skip(desk, app, monkeypatch):
+    from voxdesk import vbcable
+    window, engine, _ = desk
+    monkeypatch.setattr(vbcable, "install", lambda *a, **k: pytest.fail("ran automatically"))
+    window.first_setup()
+    assert window.setup_dialog.isVisible()
+    assert "VB-CABLE을 찾았어요" in window.setup_dialog.cable_status.text()
+    assert not window.setup_dialog.cable_btn.isEnabled()
+    assert not engine.started
+    window.setup_dialog.done_btn.click()
+    wait(app, lambda: window.setup_dialog is None)
+    assert Settings.load(window.settings_path).setup_seen
+    window.first_setup()
+    assert window.setup_dialog is None
+    window.help_btn.click()
+    assert window.setup_dialog.isVisible()
+    window.setup_dialog.done_btn.click()
+
+
+def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monkeypatch):
+    from voxdesk import vbcable
+    window, engine, rows = desk
+    original = rows[:]
+    rows[:] = [rows[0], rows[2]]
+    window.cable_available = True
+    monkeypatch.setattr(vbcable, "driver_registered", lambda: False)
+    window.refresh_devices()
+    wait(app, lambda: window.cable_state == "missing")
+    window.open_setup()
+    dialog = window.setup_dialog
+    assert dialog.cable_btn.isEnabled()
+    responses = iter([ui.QMessageBox.StandardButton.No, ui.QMessageBox.StandardButton.Yes])
+    monkeypatch.setattr(ui.QMessageBox, "question", lambda *a, **k: next(responses))
+    called = []
+    def vendor(hwnd, **kw):
+        assert hwnd
+        called.append(hwnd)
+        rows[:] = original
+        return "reboot"
+    monkeypatch.setattr(vbcable, "install", vendor)
+    dialog.cable_btn.click()
+    assert not called and window.cable_event is None
+    dialog.cable_btn.click()
+    wait(app, lambda: window.cable_state == "ready" and window.cable_event is None)
+    assert len(called) == 1 and not dialog.cable_btn.isEnabled()
+    assert window.selected_output().index == 14 and not engine.started
+    dialog.done_btn.click()
+
+
+def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, tmp_path):
+    from voxdesk import model_store as ms
+    import hashlib
+    import io
+    models = {n: n.encode() for n in ms.ASSETS}
+    monkeypatch.setattr(ms, "ASSETS", {n: (len(v), hashlib.sha256(v).hexdigest()) for n, v in models.items()})
+    monkeypatch.setattr(api, "devices", lambda **_: [])
+    monkeypatch.setattr(api, "gpu_available", lambda: False)
+    requested = []
+    def fetch(url):
+        n = url.split("/")[-1].split("?")[0]
+        requested.append(n)
+        return io.BytesIO(models[n])
+    store = ms.ModelStore(tmp_path, fetch=fetch)
+    engine = FakeEngine()
+    w = ui.MainWindow(tmp_path / "not-here", settings_dir=tmp_path, engine=engine, model_store=store)
+    w.show()
+    w.first_setup()
+    dialog = w.setup_dialog
+    wait(app, lambda: w.model_event is None)
+    assert not requested
+    dialog.precision.setCurrentIndex(dialog.precision.findData("fp16"))
+    assert w.config().precision == "int8" and not requested
+    dialog.model_btn.click()
+    wait(app, lambda: w.model_event is None)
+    assert requested == ["enroll_fp16.onnx", "chunk_fp16.onnx"] and w.model_ready()
+    assert dialog.model_btn.text() == "사용 중"
+    assert Settings.load(w.settings_path).advanced["balanced"]["precision"] == "fp16"
+    assert not engine.started
+    dialog.done_btn.click()
+    w.poll.stop()
+    w.refresh_timer.stop()
+    w.hooks.unregister()
+    w.hide()
+    w.deleteLater()
+    app.processEvents()

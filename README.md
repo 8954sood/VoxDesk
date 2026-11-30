@@ -5,8 +5,8 @@
 ## 사용하기
 
 1. Windows 포터블 ZIP 전체를 한 폴더에 풀고 `VoxDesk.exe`를 실행합니다. 별도 Python 설치는 필요하지 않습니다.
-2. 앱에서 **모델 다운로드**를 누릅니다. 기본 INT8 모델(약 77.6 MB)만 받으며 이후 오프라인에서 사용할 수 있습니다.
-3. 가상 마이크가 필요하면 VB-CABLE을 별도로 설치한 뒤, VoxDesk 출력은 **CABLE Input**, Discord·게임 입력은 **CABLE Output**을 선택합니다.
+2. 첫 실행의 **환경 설정**에서 모델을 고르고 **모델 설치**를 누릅니다. 기본 INT8은 약 77.6 MB이며 다운로드 후 오프라인에서 사용할 수 있습니다.
+3. 같은 화면에서 VB-CABLE을 확인합니다. 없다면 **VB-CABLE 설치**를 누른 뒤 Windows 관리자 권한을 승인하면 공식 설치 프로그램이 백그라운드에서 실행됩니다. VoxDesk 출력에는 **CABLE Input**, Discord·게임 입력에는 **CABLE Output**을 사용합니다.
 
 - [한국어 사용 설명서](README.ko.md)
 - [소스 빌드 및 테스트](TESTING.ko.md)
