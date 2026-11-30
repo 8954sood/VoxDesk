@@ -292,9 +292,6 @@ class Preferences(QObject):
         self.dev = visual.Select()
         gpu_hint = "GPU (DirectML)" if window.gpu else "GPU (DirectML; 미감지)"
         add_combo(self.dev, [("Auto", "auto"), ("CPU", "cpu"), (gpu_hint, "gpu")])
-        self.precision = visual.Select()
-        configs = [("INT8", "int8"), ("INT8 전체 양자화", "int8-full"), ("FP32", "fp32"), ("FP16", "fp16")]
-        add_combo(self.precision, configs)
         self.threads = QSpinBox()
         self.threads.setRange(1, 8)
         self.chunk = visual.Select()
@@ -315,7 +312,7 @@ class Preferences(QObject):
         self.clarity = QCheckBox("음성 선명도 보정")
         self.clarity.setToolTip("비교 샘플 05: 입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다. 끄면 기존 필터를 사용합니다.")
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
-        self.advanced_widgets = (self.dev, self.precision, self.threads, self.chunk, self.buffer,
+        self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,
                                  self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm)
         self.general = QWidget()
         self.processing = QWidget()
@@ -334,7 +331,7 @@ class Preferences(QObject):
         general.addWidget(shortcuts)
         reset, rv = visual.card()
         rv.addWidget(visual.label("기본값으로 되돌리기", "section"))
-        rv.addWidget(muted("테마, 자동 실행, 모든 프리셋의 사용자 조정을 초기화합니다. 모델과 음성 프로필은 그대로예요."))
+        rv.addWidget(muted("테마, 자동 실행, 프리셋을 기본값으로 되돌립니다. 다운로드한 모델과 음성 프로필은 그대로예요."))
         reset_btn = QPushButton("설정 초기화")
         reset_btn.clicked.connect(self.reset)
         rv.addWidget(reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
@@ -343,14 +340,14 @@ class Preferences(QObject):
         processing = QVBoxLayout(self.processing)
         processing.setContentsMargins(0, 0, 0, 0)
         marker = visual.label(f"현재 프리셋  ·  {PRESET_NAMES[window.settings.preset]}", "chip")
+        self.tuning_start = marker
         processing.addWidget(marker)
         processing.addWidget(self.custom)
         engine, ev = visual.card()
         ev.addWidget(visual.label("추론 엔진", "section"))
         ev.addLayout(self.control_grid([
-            ("추론 장치", self.dev), ("모델 정밀도", self.precision),
+            ("추론 장치", self.dev), ("CPU 스레드", self.threads),
             ("추론 청크", self.chunk), ("추가 버퍼", self.buffer),
-            ("CPU 스레드", self.threads),
         ]))
         ev.addWidget(muted("Auto는 CPU를 사용해요. 분리가 끊기면 CPU 또는 균형 프리셋으로 돌아오세요."))
         processing.addWidget(engine)
@@ -395,7 +392,8 @@ class Preferences(QObject):
         self.startup.setChecked(startup_state())
         self.startup_initial = self.startup.isChecked()
         self.set_fields(self.window.config())
-        self.custom.setChecked(self.window.settings.preset in self.window.settings.advanced)
+        overrides = self.window.settings.advanced.get(self.window.settings.preset)
+        self.custom.setChecked(isinstance(overrides, dict) and bool(overrides.keys() - {"precision"}))
         self.enable_fields(self.custom.isChecked())
         self.initial = self.snapshot()
 
@@ -407,8 +405,7 @@ class Preferences(QObject):
         return self.snapshot() != self.initial
 
     def set_fields(self, config):
-        for combo, data in ((self.dev, config.device), (self.precision, config.precision),
-                            (self.chunk, config.chunk_ms)):
+        for combo, data in ((self.dev, config.device), (self.chunk, config.chunk_ms)):
             pos = combo.findData(data)
             if pos >= 0:
                 combo.setCurrentIndex(pos)
@@ -433,7 +430,7 @@ class Preferences(QObject):
         self.dialog.sync()
 
     def current_values(self):
-        return dict(device=self.dev.currentData(), precision=self.precision.currentData(),
+        return dict(device=self.dev.currentData(),
                    threads=self.threads.value(), chunk_ms=self.chunk.currentData(),
                    buffer_ms=self.buffer.value(), input_gain_db=self.input_gain.value(),
                    output_gain_db=self.output_gain.value(), denoise=self.denoise.isChecked(),
@@ -442,13 +439,18 @@ class Preferences(QObject):
     def apply(self):
         if self.window.model_online:
             return
-        cfg = self.current_values()
+        cfg = self.current_values() if self.custom.isChecked() else {}
         try:
             if self.startup.isChecked() != self.startup_initial:
                 set_startup(self.startup.isChecked())
             old = self.window.settings
             overrides = {} if self.reset_all else dict(old.advanced)
-            if self.custom.isChecked():
+            # The model card owns precision; tuning and theme edits don't replace it.
+            if not self.reset_all:
+                precision = self.window.config().precision
+                if precision != api.PRESETS[old.preset].precision:
+                    cfg["precision"] = precision
+            if cfg:
                 overrides[old.preset] = cfg
             else:
                 overrides.pop(old.preset, None)
@@ -1049,7 +1051,7 @@ class NativeHooks(QAbstractNativeEventFilter):
         return False, 0
 
 
-class SetupPage(QWidget):
+class DeviceModelSections(QWidget):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
@@ -1057,8 +1059,9 @@ class SetupPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(9)
         cable, cv = visual.card()
+        self.device_card = cable
         layout.addWidget(cable)
-        cv.addWidget(visual.label("01  가상 마이크", "section"))
+        cv.addWidget(visual.label("가상 마이크", "section"))
         self.cable_status = QLabel()
         self.cable_status.setTextFormat(Qt.TextFormat.PlainText)
         self.cable_status.setWordWrap(True)
@@ -1076,9 +1079,15 @@ class SetupPage(QWidget):
         links.setOpenExternalLinks(True)
         cv.addWidget(muted("VB-CABLE은 VB-Audio의 도네이션웨어이며 후원을 환영합니다."))
         cv.addWidget(links)
+        guide = visual.label("VoxDesk 출력: CABLE Input  ·  Discord/게임 입력: CABLE Output", "chip")
+        guide.setWordWrap(True)
+        guide.setToolTip(HELP)
+        cv.addWidget(guide)
         model, mv = visual.card()
+        self.model_card = model
         layout.addWidget(model)
-        mv.addWidget(visual.label("02  음성 분리 모델", "section"))
+        mv.addWidget(visual.label("음성 분리 모델", "section"))
+        mv.addWidget(muted("현재 프리셋에서 사용할 모델을 선택하세요. 설치는 직접 눌러야 시작돼요."))
         self.precision = visual.Select()
         add_combo(self.precision, [
             ("INT8 · 기본 추천", "int8"), ("INT8-full", "int8-full"),
@@ -1097,11 +1106,6 @@ class SetupPage(QWidget):
         mv.addLayout(row)
         mv.addWidget(self.model_status)
         mv.addWidget(self.progress)
-        guide = visual.label("마이크  →  VoxDesk  →  Discord에서 CABLE Output", "chip")
-        guide.setWordWrap(True)
-        guide.setToolTip(HELP)
-        layout.addWidget(guide)
-        layout.addStretch()
         self.sync()
 
     def select_effective(self):
@@ -1149,6 +1153,7 @@ class SetupPage(QWidget):
                                    else "모델 사용" if ready else "모델 설치")
             self.model_btn.setEnabled(not w.requested and not w.busy_mode and
                                       not (ready and selected == effective))
+
     def prepare_model(self):
         w = self.window
         if w.model_online:
@@ -1183,16 +1188,15 @@ class SetupPage(QWidget):
 class SettingsHub(QDialog):
     PAGES = {
         "general": ("일반", "화면 테마와 Windows 시작 동작을 설정해요."),
-        "setup": ("장치 및 모델", "필요한 항목만 설치하세요. 직접 누르기 전에는 다운로드하지 않아요."),
         "profiles": ("음성 프로필", "등록 화자와 음성 샘플을 관리해요."),
-        "processing": ("음성 처리", "지금 선택한 프리셋의 지연시간과 음질을 조정해요."),
+        "processing": ("음성 처리", "가상 마이크를 연결하고 모델, 추론 속도와 음질을 설정해요."),
     }
 
     def __init__(self, window, page, *, first=False):
         super().__init__(window)
         self.window = window
         self.first = first
-        self.visited_setup = False
+        self.visited_processing = False
         self.setWindowTitle("VoxDesk 설정")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.resize(720, 595)
@@ -1202,7 +1206,12 @@ class SettingsHub(QDialog):
             area = screen.availableGeometry()
             self.resize(min(self.width(), area.width()-30), min(self.height(), area.height()-55))
         self.preferences = Preferences(window, self)
-        self.setup = SetupPage(window)
+        self.setup = DeviceModelSections(window)
+        self.preferences.processing.layout().insertWidget(0, self.setup)
+        self.processing_sections = {
+            "devices": self.setup.device_card, "model": self.setup.model_card,
+            "tuning": self.preferences.tuning_start,
+        }
         self.profiles = ProfilesPage(window)
         self.stack = QStackedWidget()
         self.nav = {}
@@ -1214,7 +1223,7 @@ class SettingsHub(QDialog):
         rail.setContentsMargins(9, 14, 9, 10)
         rail.addWidget(visual.label("V O X D E S K", "eyebrow"))
         rail.addSpacing(10)
-        for key, widget in (("general", self.preferences.general), ("setup", self.setup),
+        for key, widget in (("general", self.preferences.general),
                             ("profiles", self.profiles), ("processing", self.preferences.processing)):
             btn = visual.role(QPushButton(self.PAGES[key][0]), "settingsNav")
             btn.setCheckable(True)
@@ -1250,6 +1259,18 @@ class SettingsHub(QDialog):
         content.setSpacing(9)
         content.addWidget(self.heading)
         content.addWidget(self.description)
+        self.section_links = QWidget()
+        jumps = QHBoxLayout(self.section_links)
+        jumps.setContentsMargins(0, 0, 0, 0)
+        self.section_buttons = {}
+        for key, label in (("devices", "가상 마이크"), ("model", "분리 모델"), ("tuning", "세부 조정")):
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda checked=False, key=key: self.scroll_to_section(key))
+            jumps.addWidget(button)
+            self.section_buttons[key] = button
+        jumps.addStretch()
+        content.addWidget(self.section_links)
         content.addWidget(self.stack, 1)
         content.addWidget(visual.rule())
         content.addLayout(bar)
@@ -1267,9 +1288,11 @@ class SettingsHub(QDialog):
         if self.current_page == "profiles" and page != "profiles":
             self.profiles.preview.stop()
         self.current_page = page
-        self.visited_setup |= page == "setup"
-        self.heading.setText("사용 준비" if self.first and page == "setup" else self.PAGES[page][0])
-        self.description.setText(self.PAGES[page][1])
+        self.visited_processing |= page == "processing"
+        self.heading.setText(self.PAGES[page][0])
+        self.description.setText("먼저 가상 마이크와 모델을 준비하세요. 설치는 건너뛰어도 돼요."
+                                 if self.first and page == "processing" else self.PAGES[page][1])
+        self.section_links.setVisible(page == "processing")
         self.nav[page].setChecked(True)
         self.nav[page].setFocus(Qt.FocusReason.OtherFocusReason)
         self.stack.setCurrentWidget(self.pages[page])
@@ -1277,6 +1300,15 @@ class SettingsHub(QDialog):
             previous = self.profiles.preview_out.currentData()
             add_combo(self.profiles.preview_out, self.window.preview_options(), previous)
         self.sync()
+
+    def scroll_to_section(self, section):
+        if self.current_page != "processing":
+            return
+        scroll = self.pages["processing"]
+        scroll.widget().layout().activate()
+        anchor = self.processing_sections[section]
+        y = anchor.mapTo(scroll.widget(), anchor.rect().topLeft()).y()
+        scroll.verticalScrollBar().setValue(y)
 
     def discard(self):
         self.preferences.reload()
@@ -1298,7 +1330,7 @@ class SettingsHub(QDialog):
         self.note.setText("다운로드가 끝난 뒤 저장할 수 있어요." if dirty and self.window.model_online else
                           "저장하지 않은 변경이 있어요." if dirty else
                           "이 PC에만 저장" if self.current_page == "profiles" else "")
-        deferred = self.first and self.current_page == "setup" and (
+        deferred = self.first and self.current_page == "processing" and (
             not self.window.model_ready() or self.window.cable_state != "ready")
         self.done_btn.setText("나중에 / 메인으로" if deferred else "닫기")
 
@@ -1438,7 +1470,7 @@ class MainWindow(QMainWindow):
         self.model_bar = QProgressBar()
         self.model_bar.setAccessibleName("모델 다운로드 진행률")
         self.model_button = QPushButton("모델 다운로드")
-        self.model_button.clicked.connect(self.open_setup)
+        self.model_button.clicked.connect(self.open_model_settings)
         for widget in (self.model_hint, self.model_bar, self.model_button):
             model_layout.addWidget(widget)
         self.toggle = visual.role(QPushButton("음성 분리 켜기"), "primary")
@@ -1612,8 +1644,12 @@ class MainWindow(QMainWindow):
         if self.settings_dialog is not None:
             self.settings_dialog.sync()
 
-    def open_setup(self):
-        self.open_settings("setup")
+    def open_model_settings(self):
+        self.open_settings("processing")
+        dialog = self.settings_dialog
+        if dialog is not None:
+            # Scroll after the page has been laid out, including when first opened.
+            QTimer.singleShot(0, dialog, lambda: dialog.scroll_to_section("model"))
 
     def open_settings(self, page="general", *, first=False):
         if self.exiting or self.requested or self.busy_mode or self.modal_active:
@@ -1630,7 +1666,7 @@ class MainWindow(QMainWindow):
 
     def settings_closed(self, _result):
         dialog, self.settings_dialog = self.settings_dialog, None
-        if dialog.visited_setup:
+        if dialog.visited_processing:
             self.settings.setup_seen = True
         if dialog.profiles.changed:
             self.refresh_profiles(dialog.profiles.profile.currentData() or "")
@@ -1642,7 +1678,7 @@ class MainWindow(QMainWindow):
 
     def first_setup(self):
         if not self.settings.setup_seen and self.isVisible():
-            self.open_settings("setup", first=True)
+            self.open_settings("processing", first=True)
 
     def install_cable(self):
         if (not self.cable_available or self.cable_state != "missing" or self.cable_event
@@ -1890,7 +1926,7 @@ class MainWindow(QMainWindow):
             if not inp:
                 raise ValueError("먼저 실제 입력 마이크를 선택하세요.")
             if not out:
-                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 설정 → 장치 및 모델을 확인해 주세요.")
+                raise ValueError("먼저 출력에서 CABLE Input을 선택하세요. 설정 → 음성 처리을 확인해 주세요.")
             refs = self.references()
             cfg = self.config()
         except (ValueError, OSError) as exc:
@@ -2085,7 +2121,7 @@ class MainWindow(QMainWindow):
         elif out:
             self.route_detail.setText("Discord·게임에서는 연결한 가상 장치의 녹음 쪽을 선택하세요.")
         else:
-            self.route_detail.setText("설정 → 장치 및 모델에서 가상 마이크를 준비하세요. 파일 테스트에는 필요 없어요.")
+            self.route_detail.setText("설정 → 음성 처리에서 가상 마이크를 준비하세요. 파일 테스트에는 필요 없어요.")
         error = self.last_ui_error or (s.get("error") if status in {"error", "recovering"} else "")
         hints = {"running": "등록한 화자를 분리 중이에요. 원본 자동 우회 없음.",
                  "starting": "모델과 오디오를 준비 중이에요. 아직 송출하지 않아요.",

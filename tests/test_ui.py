@@ -383,7 +383,7 @@ def test_setup_install_decline_then_explicit_install_and_detect(desk, app, monke
     monkeypatch.setattr(vbcable, "driver_registered", lambda: False)
     window.refresh_devices()
     wait(app, lambda: window.cable_state == "missing")
-    window.open_setup()
+    window.open_model_settings()
     dialog = window.settings_dialog.setup
     assert dialog.cable_btn.isEnabled()
     responses = iter([ui.QMessageBox.StandardButton.No, ui.QMessageBox.StandardButton.Yes])
@@ -521,8 +521,8 @@ def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
     assert not prefs.dirty()
     assert w.settings.theme != old and w.config().chunk_ms == 8
     assert Settings.load(w.settings_path).advanced["balanced"]["chunk_ms"] == 8
-    w.open_setup()
-    assert w.settings_dialog is hub and hub.current_page == "setup"
+    w.open_model_settings()
+    assert w.settings_dialog is hub and hub.current_page == "processing"
     hub.done_btn.click()
     assert w.settings_dialog is None
     w.profile_btn.click()
@@ -532,7 +532,7 @@ def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):
 
 def test_settings_model_selection_does_not_overwrite_unsaved_draft(desk, app, monkeypatch):
     w, _, _ = desk
-    w.open_setup()
+    w.open_model_settings()
     hub = w.settings_dialog
     wait(app, lambda: w.model_event is None)
     prefs = hub.preferences
@@ -546,7 +546,7 @@ def test_settings_model_selection_does_not_overwrite_unsaved_draft(desk, app, mo
     assert not prefs.dirty()
     hub.setup.model_btn.click()
     wait(app, lambda: w.model_event is None)
-    assert w.config().precision == prefs.precision.currentData() == "fp32"
+    assert w.config().precision == hub.setup.precision.currentData() == "fp32"
     assert not prefs.dirty()
     hub.done_btn.click()
 
@@ -594,4 +594,43 @@ def test_settings_reset_does_not_erase_profile_or_devices(desk, app):
     assert saved.advanced == {} and saved.theme == "system"
     assert saved.profile == pid and w.profiles.get(pid).takes
     assert saved.input_device and saved.output_device
+    hub.reject()
+
+
+def test_voice_processing_scroll_and_main_model_shortcut(desk, app):
+    w, _, _ = desk
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    assert list(hub.nav) == ["general", "profiles", "processing"]
+    scroll = hub.pages["processing"]
+    bar = scroll.verticalScrollBar()
+    wait(app, lambda: bar.maximum() > 0)
+    assert bar.value() == 0
+    assert scroll.widget().isAncestorOf(hub.setup.model_card)
+    assert scroll.widget().isAncestorOf(hub.preferences.tuning_start)
+    hub.section_buttons["tuning"].click()
+    assert bar.value() == bar.maximum() > 0
+    hub.section_buttons["devices"].click()
+    assert bar.value() == 0
+    hub.nav["general"].click()
+    assert hub.section_links.isHidden()
+    w.open_model_settings()
+    wait(app, lambda: bar.value() > 0)
+    hub.section_buttons["devices"].click()
+    assert hub.section_links.isVisible() and bar.value() == 0
+    hub.reject()
+
+
+def test_model_choice_remains_when_tuning_is_disabled(desk, app):
+    w, _, _ = desk
+    w.settings.advanced = {"balanced": {"precision": "fp32", "chunk_ms": 8}}
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    assert hub.preferences.custom.isChecked()
+    hub.preferences.custom.setChecked(False)
+    hub.save_btn.click()
+    assert Settings.load(w.settings_path).advanced["balanced"] == {"precision": "fp32"}
+    assert not hub.preferences.custom.isChecked()
+    assert w.config().precision == "fp32"
+    assert w.config().chunk_ms == api.PRESETS["balanced"].chunk_ms
     hub.reject()
