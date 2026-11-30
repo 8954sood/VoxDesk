@@ -731,10 +731,12 @@ def test_engine_card_shows_effective_config_not_unsaved_draft(desk, app):
     w.open_settings("processing")
     hub = w.settings_dialog
     prefs = hub.preferences
-    assert prefs.tuning_start.isAncestorOf(prefs.preset_name)
     assert prefs.tuning_start.isAncestorOf(prefs.preset_select)
     assert prefs.tuning_start.isAncestorOf(prefs.dev)
-    assert prefs.preset_name.text() == "강력한 분리"
+    assert prefs.preset_select.currentText() == "강력한 분리"
+    assert not any(label.text() in {"강력한 분리", "현재 프리셋"}
+                   for label in prefs.tuning_start.findChildren(ui.QLabel))
+    assert prefs.preset_summary.text().startswith("적용값")
     assert "모델 INT8" in prefs.preset_summary.text()
     before = prefs.preset_summary.text()
     prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))

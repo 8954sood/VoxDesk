@@ -345,11 +345,12 @@ class Preferences(QObject):
         ev.addWidget(visual.label("추론 엔진", "section"))
         preset_row = QHBoxLayout()
         preset_row.setSpacing(9)
-        preset_row.addWidget(muted("현재 프리셋"))
-        self.preset_name = visual.label("", "presetName")
-        preset_row.addWidget(self.preset_name)
-        preset_row.addStretch()
+        preset_label = QLabel("프리셋")
+        preset_label.setBuddy(self.preset_select)
+        self.preset_select.setMinimumWidth(144)
+        preset_row.addWidget(preset_label)
         preset_row.addWidget(self.preset_select)
+        preset_row.addStretch()
         ev.addLayout(preset_row)
         self.preset_summary = muted("")
         ev.addWidget(self.preset_summary)
@@ -407,9 +408,8 @@ class Preferences(QObject):
         self.draft_preset = self.window.settings.preset
         saved = self.window.settings.advanced.get("custom")
         self.draft_custom = asdict(self.window.config("custom")) if isinstance(saved, dict) and saved else None
-        self.preset_name.setText(PRESET_NAMES[self.window.settings.preset])
         self.preset_summary.setText(
-            f"모델 {config.precision.upper()}  ·  추론 청크 {config.chunk_ms} ms  ·  추가 버퍼 {config.buffer_ms} ms"
+            f"적용값  ·  모델 {config.precision.upper()}  ·  추론 청크 {config.chunk_ms} ms  ·  추가 버퍼 {config.buffer_ms} ms"
         )
         self.load_preset_fields(config)
         self.initial = self.snapshot()
