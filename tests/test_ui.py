@@ -682,13 +682,16 @@ def test_missing_or_partial_sections_reopen_and_show_status(desk, app):
     hub.reject()
 
 
-def test_preset_card_shows_effective_config_not_unsaved_draft(desk, app):
+def test_engine_card_shows_effective_config_not_unsaved_draft(desk, app):
     w, _, _ = desk
     wait(app, lambda: w.model_event is None)
     w.preset.setCurrentIndex(w.preset.findData("strong"))
     w.open_settings("processing")
     hub = w.settings_dialog
     prefs = hub.preferences
+    assert prefs.tuning_start.isAncestorOf(prefs.preset_name)
+    assert prefs.tuning_start.isAncestorOf(prefs.custom)
+    assert prefs.tuning_start.isAncestorOf(prefs.dev)
     assert prefs.preset_name.text() == "강력한 분리"
     assert "모델 INT8" in prefs.preset_summary.text()
     before = prefs.preset_summary.text()

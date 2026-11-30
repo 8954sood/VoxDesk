@@ -339,20 +339,20 @@ class Preferences(QObject):
         general.addStretch()
         processing = QVBoxLayout(self.processing)
         processing.setContentsMargins(0, 0, 0, 0)
-        preset_card, pv = visual.card()
-        self.tuning_start = preset_card
-        header = QHBoxLayout()
-        header.addWidget(visual.label("현재 프리셋", "section"))
-        header.addStretch()
-        header.addWidget(self.custom)
-        pv.addLayout(header)
-        self.preset_name = visual.label("", "presetName")
-        pv.addWidget(self.preset_name)
-        self.preset_summary = muted("")
-        pv.addWidget(self.preset_summary)
-        processing.addWidget(preset_card)
         engine, ev = visual.card()
+        self.tuning_start = engine
         ev.addWidget(visual.label("추론 엔진", "section"))
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(9)
+        preset_row.addWidget(muted("현재 프리셋"))
+        self.preset_name = visual.label("", "presetName")
+        preset_row.addWidget(self.preset_name)
+        preset_row.addStretch()
+        preset_row.addWidget(self.custom)
+        ev.addLayout(preset_row)
+        self.preset_summary = muted("")
+        ev.addWidget(self.preset_summary)
+        ev.addWidget(visual.rule())
         ev.addLayout(self.control_grid([
             ("추론 장치", self.dev), ("CPU 스레드", self.threads),
             ("추론 청크", self.chunk), ("추가 버퍼", self.buffer),
