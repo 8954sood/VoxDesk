@@ -436,3 +436,59 @@ def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, t
     w.hide()
     w.deleteLater()
     app.processEvents()
+
+
+def test_ab_switch_uses_one_output_stream_without_restarting(monkeypatch):
+    preview = ui.Playback()
+    rate = 48000
+    endpoint = api.Device(2, "Headphones", 0, 2, "Windows WASAPI", rate)
+    frames = []
+    opened = []
+    class Sink:
+        def __init__(self, **kwargs):
+            opened.append(kwargs)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def write(self, audio):
+            frames.append(float(audio[-1, 0]))
+            if len(frames) == 1:
+                preview.choose(1)
+    monkeypatch.setattr(api, "_sd", lambda: SimpleNamespace(
+        query_devices=lambda index: dict(name="Headphones"), OutputStream=Sink))
+    x = np.full(3600, .1, np.float32)
+    y = np.full(3600, .5, np.float32)
+    preview.choose(0)
+    preview.prepare(x, rate, endpoint, processed=y)()
+    assert len(opened) == 1
+    assert frames == pytest.approx([.1, .5, .5])
+    assert preview.position == 1
+    np.testing.assert_allclose(x, np.full(3600, .1))
+    np.testing.assert_allclose(y, np.full(3600, .5))
+
+
+def test_compare_dialog_segment_changes_selected_waveform(desk, app):
+    w, _, _ = desk
+    d = ui.TestDialog(w, "mic")
+    rate = 48000
+    d.result(("work", d.epochs), (np.full(rate, .4), np.full(rate, .2), rate), None)
+    assert d.source_group.checkedId() == 1 and d.waveform.wave.max() == pytest.approx(.5)
+    d.play_raw.click()
+    assert d.preview.take == 0 and d.waveform.wave.max() == pytest.approx(1.)
+    assert d.play_time.text() == "00:00 / 00:01"
+    d.reject()
+
+
+def test_bundled_pretendard_faces_and_hangul(app):
+    from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QRawFont
+    assert ui.load_ui_font(app)
+    assert QFontInfo(app.font()).family() == "Pretendard"
+    for weight in (QFont.Weight.Normal, QFont.Weight.DemiBold, QFont.Weight.Bold):
+        font = QFont(app.font())
+        font.setWeight(weight)
+        raw = QRawFont.fromFont(font)
+        assert raw.isValid() and raw.familyName() == "Pretendard"
+        assert all(raw.supportsCharacter(code) for code in (ord("V"), ord("한"), ord("글"), ord("값")))
+    styles = QFontDatabase.styles("Pretendard")
+    assert "Regular" in styles and "Bold" in styles and "SemiBold" in styles

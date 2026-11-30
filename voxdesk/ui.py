@@ -12,9 +12,9 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QAbstractNativeEventFilter, QLockFile, QObject, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPalette, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QProgressBar, QPushButton, QSpinBox, QStyleFactory,
     QSystemTrayIcon, QVBoxLayout, QWidget,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 import soxr
 
 from . import engine as api
-from . import vbcable
+from . import vbcable, visual
 from .model_store import Cancelled, ModelStore
 from .profiles import ProfileStore, load_audio, mono16, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
@@ -63,15 +63,13 @@ class Worker(QObject):
 
 def title(text: str) -> QLabel:
     out = QLabel(text)
-    out.setStyleSheet("font-size: 21px; font-weight: 700;")
-    return out
+    return visual.role(out, "heading")
 
 
 def muted(text: str) -> QLabel:
     out = QLabel(text)
     out.setWordWrap(True)
-    out.setStyleSheet("color: palette(mid);")
-    return out
+    return visual.role(out, "secondary")
 
 
 def say_error(parent, exc):
@@ -89,19 +87,47 @@ def add_combo(combo, entries, key=None) -> None:
             combo.setCurrentIndex(index)
 
 
+def load_ui_font(app):
+    """Register the bundled Pretendard faces for this process, not Windows."""
+    if getattr(app, "_vox_font_loaded", False):
+        return True
+    root = Path(__file__).resolve().parent / "assets" / "fonts"
+    faces = ("Regular", "SemiBold", "Bold")
+    paths = [root / f"Pretendard-{face}.otf" for face in faces]
+    if not all(path.is_file() for path in paths):
+        return False
+    loaded = []
+    for path in paths:
+        font_id = QFontDatabase.addApplicationFont(str(path))
+        if font_id < 0 or "Pretendard" not in QFontDatabase.applicationFontFamilies(font_id):
+            if font_id >= 0:
+                QFontDatabase.removeApplicationFont(font_id)
+            for prior in loaded:
+                QFontDatabase.removeApplicationFont(prior)
+            return False
+        loaded.append(font_id)
+    font = QFont(app.font())
+    font.setFamily("Pretendard")
+    font.setStyleName("")
+    font.setWeight(QFont.Weight.Normal)
+    app.setFont(font)
+    app._vox_font_loaded = True
+    return True
+
+
 def apply_theme(app, name):
     if not hasattr(app, "_vox_original_palette"):
         app._vox_original_palette = QPalette(app.palette())
     if name == "system":
-        app.setPalette(app._vox_original_palette)
-        return
+        name = "dark" if app._vox_original_palette.color(QPalette.ColorRole.Window).lightness() < 128 else "light"
+    app._vox_theme = name
     p = QPalette()
     roles = p.ColorRole
     if name == "dark":
         colors = dict(Window="#202226", WindowText="#eaedf0", Base="#17191c",
                       AlternateBase="#2b3035", Text="#eaedf0", Button="#30353b",
                       ButtonText="#eaedf0", Highlight="#356bc1", HighlightedText="#ffffff",
-                      ToolTipBase="#eeeef2", ToolTipText="#15171b", Mid="#aeb7c1", Link="#83b6ff")
+                      ToolTipBase="#eeeef2", ToolTipText="#15171b", Mid="#bdbdb9", Link=visual.PALETTES["dark"]["accent"])
         for attr, color in colors.items():
             p.setColor(getattr(roles, attr), QColor(color))
         p.setColor(p.ColorGroup.Disabled, roles.ButtonText, QColor("#979da4"))
@@ -113,8 +139,9 @@ def apply_theme(app, name):
         p.setColor(roles.Text, QColor("#181b20"))
         p.setColor(roles.Highlight, QColor("#2458ad"))
         p.setColor(roles.Mid, QColor("#5d6470"))
-        p.setColor(roles.Link, QColor("#224fa1"))
+        p.setColor(roles.Link, QColor(visual.PALETTES["light"]["accent"]))
     app.setPalette(p)
+    app.setStyleSheet(visual.stylesheet(name))
 
 
 def app_icon() -> QIcon:
@@ -186,24 +213,34 @@ class Playback:
     def __init__(self):
         self.epoch = 0
         self.lock = threading.Lock()
+        self.take = 1
+        self.position = 0.0
+
+    def choose(self, take):
+        with self.lock:
+            self.take = int(take)
 
     def stop(self):
         with self.lock:
             self.epoch += 1
 
-    def prepare(self, audio, rate, endpoint, forbidden=None):
+    def prepare(self, audio, rate, endpoint, forbidden=None, *, processed=None):
         if endpoint is None or VIRTUAL.search(endpoint.name) or endpoint.index == forbidden:
             raise ValueError("CABLE이 아닌 실제 헤드폰/스피커를 선택하세요.")
         with self.lock:
             self.epoch += 1
             epoch = self.epoch
+            self.position = 0.0
 
         def play():
             sd = api._sd()
             device_rate = float(endpoint.rate or _48K)
-            x = np.ascontiguousarray(audio, dtype=np.float32)
-            if rate != device_rate:
-                x = soxr.resample(x, rate, device_rate, quality="HQ")
+            def convert(item):
+                x = np.ascontiguousarray(item, dtype=np.float32)
+                return soxr.resample(x, rate, device_rate, quality="HQ") if rate != device_rate else x
+            x = convert(audio)
+            clips = (x,) if processed is None else (x, convert(processed))
+            length = min(map(len, clips))
             # Avoid a stale PortAudio index reaching another endpoint after a hotplug.
             info = sd.query_devices(endpoint.index)
             if info["name"] != endpoint.name or VIRTUAL.search(info["name"]):
@@ -215,13 +252,25 @@ class Playback:
                     return
             with sd.OutputStream(device=endpoint.index, channels=channels, samplerate=device_rate,
                                  dtype="float32", blocksize=chunk) as stream:
-                for start in range(0, len(x), chunk):
+                previous = None
+                for start in range(0, length, chunk):
+                    end = min(start + chunk, length)
                     with self.lock:
                         if epoch != self.epoch:
                             stream.abort()
                             return
-                    frame = x[start:start + chunk, None]
-                    stream.write(np.repeat(frame, channels, axis=1))
+                        take = self.take if processed is not None else 0
+                    frame = clips[take][start:end]
+                    if previous is not None and previous != take:
+                        n = min(len(frame), max(1, int(device_rate * .006)))
+                        fade = np.linspace(0, 1, n, dtype=np.float32)
+                        frame = frame.copy()
+                        frame[:n] = clips[previous][start:start+n] * (1-fade) + frame[:n] * fade
+                    previous = take
+                    stream.write(np.repeat(frame[:, None], channels, axis=1))
+                    with self.lock:
+                        if epoch == self.epoch:
+                            self.position = end / max(1, length)
         return play
 
 
@@ -244,7 +293,7 @@ class SettingsDialog(QDialog):
         self.dev = QComboBox()
         gpu_hint = "GPU (DirectML)" if window.gpu else "GPU (DirectML; 미감지)"
         add_combo(self.dev, [("Auto", "auto"), ("CPU", "cpu"), (gpu_hint, "gpu")])
-        self.precision = QComboBox()
+        self.precision = visual.Select()
         configs = [("INT8", "int8"), ("INT8 전체 양자화", "int8-full"), ("FP32", "fp32"), ("FP16", "fp16")]
         add_combo(self.precision, configs)
         self.threads = QSpinBox()
@@ -584,7 +633,8 @@ class TestDialog(QDialog):
         self.window = window
         self.mode = mode
         self.setWindowTitle("마이크 테스트" if mode == "mic" else "파일 테스트")
-        self.resize(450, 225)
+        self.setMinimumWidth(485)
+        self.resize(515, 420 if mode == "mic" else 520)
         self.worker = Worker(self.result, self)
         self.preview = Playback()
         self.cancel = threading.Event()
@@ -597,7 +647,16 @@ class TestDialog(QDialog):
         self.epochs = 0
         self.mixture_path = None
         self.ref_path = None
+        self.play_serial = 0
+        self.play_timer = QTimer(self)
+        self.play_timer.setInterval(60)
+        self.play_timer.timeout.connect(self.update_time)
+        self.wave_peak = 1.
         v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+        v.addWidget(visual.label("V O X D E S K   /   AUDIO TEST", "eyebrow"))
+        v.addWidget(title("마이크 테스트" if mode == "mic" else "파일 테스트"))
         if self.mode == "file":
             info = "레퍼런스를 직접 고르거나 메인 화면의 등록 프로필을 사용하세요. 혼합 파일은 최대 5분까지 처리할 수 있어요."
             form = QFormLayout()
@@ -632,29 +691,50 @@ class TestDialog(QDialog):
                               " 실시간 출력 비교는 분리를 켠 뒤 실행하세요."))
         self.status = QLabel("준비")
         self.status.setWordWrap(True)
-        self.go = QPushButton("10초 테스트" if mode == "mic" else "분리 실행")
+        visual.role(self.status, "secondary")
+        self.go = visual.role(QPushButton("10초 녹음" if mode == "mic" else "분리 실행"), "primary")
         self.go.clicked.connect(self.start)
-        self.out = QComboBox()
+        self.out = visual.Select()
         add_combo(self.out, window.preview_options())
-        self.play_raw = QPushButton("원본 재생")
-        self.play_clean = QPushButton("분리 재생")
+        compare, self.compare_body = visual.card()
+        heading = visual.label("원본 / 분리 비교", "section")
+        self.compare_body.addWidget(heading)
+        self.play_raw = visual.role(QPushButton("A  원본"), "segment")
+        self.play_clean = visual.role(QPushButton("B  분리"), "segment")
+        self.source_group = QButtonGroup(self)
+        for number, button in enumerate((self.play_raw, self.play_clean)):
+            button.setCheckable(True)
+            self.source_group.addButton(button, number)
+        self.play_clean.setChecked(True)
+        self.source_group.idClicked.connect(self.choose_take)
+        sources = QHBoxLayout()
+        sources.addWidget(self.play_raw, 1)
+        sources.addWidget(self.play_clean, 1)
+        self.compare_body.addLayout(sources)
+        self.waveform = visual.Waveform()
+        self.compare_body.addWidget(self.waveform)
+        self.play_btn = QPushButton("재생")
+        self.play_btn.clicked.connect(self.play)
         self.stop_play = QPushButton("정지")
+        self.stop_play.clicked.connect(self.stop_comparison)
+        self.play_time = visual.label("00:00 / 00:00", "clock")
+        controls = QHBoxLayout()
+        for widget in (self.play_btn, self.stop_play):
+            controls.addWidget(widget)
+        controls.addStretch()
+        controls.addWidget(self.play_time)
+        self.compare_body.addSpacing(5)
+        self.compare_body.addLayout(controls)
         self.save = QPushButton("분리 WAV 저장")
-        self.play_raw.clicked.connect(lambda: self.play(self.raw))
-        self.play_clean.clicked.connect(lambda: self.play(self.clean))
-        self.stop_play.clicked.connect(self.preview.stop)
         self.save.clicked.connect(self.save_clean)
         self.close_btn = QPushButton("닫기")
         self.close_btn.clicked.connect(self.reject)
-        b = QHBoxLayout()
-        for widget in (self.play_raw, self.play_clean, self.stop_play):
-            b.addWidget(widget)
         v.addWidget(self.go)
         v.addWidget(self.status)
+        v.addWidget(compare)
         output = QFormLayout()
         output.addRow("재생 장치", self.out)
         v.addLayout(output)
-        v.addLayout(b)
         end = QHBoxLayout()
         end.addWidget(self.save)
         end.addWidget(self.close_btn)
@@ -663,8 +743,10 @@ class TestDialog(QDialog):
 
     def reset_result(self):
         self.epochs += 1
-        self.preview.stop()
+        self.stop_comparison()
         self.raw = self.clean = None
+        self.waveform.set_audio(None)
+        self.update_time()
         self.status.setText('준비')
         self.update_controls()
 
@@ -689,8 +771,9 @@ class TestDialog(QDialog):
 
     def update_controls(self):
         self.go.setEnabled(not self.busy and (self.mode != "file" or self.mixture_path is not None))
-        for w in (self.play_raw, self.play_clean, self.save):
+        for w in (self.play_raw, self.play_clean, self.play_btn, self.save):
             w.setEnabled(self.raw is not None and not self.busy)
+        self.stop_play.setEnabled(self.play_timer.isActive())
         if self.mode == "file":
             for w in (self.mix_choose, self.ref_choose, self.clear_btn):
                 w.setEnabled(not self.busy)
@@ -703,9 +786,11 @@ class TestDialog(QDialog):
             refs = [self.ref_path] if self.ref_path else self.window.references()
             cfg = self.window.config()
             self.cancel = cancel_event = threading.Event()
-            self.preview.stop()
+            self.stop_comparison()
             self.busy = True
             self.raw = self.clean = None
+            self.waveform.set_audio(None)
+            self.update_time()
             self.epochs += 1
             epoch = self.epochs
             self.update_controls()
@@ -758,11 +843,11 @@ class TestDialog(QDialog):
 
     def result(self, code, item, error):
         kind, epoch = code
-        if epoch != self.epochs:
-            return
         if kind == "play":
-            if error:
-                self.status.setText(str(error))
+            if epoch == self.play_serial:
+                self.finish_comparison(error)
+            return
+        if epoch != self.epochs:
             return
         self.busy = False
         if error:
@@ -773,16 +858,52 @@ class TestDialog(QDialog):
                 self.status.setText("녹음이 끊겼거나 결과가 너무 짧아요. 다시 시도해 주세요.")
             else:
                 self.raw, self.clean, self.sr = a, b, sr
-                self.status.setText(f"완료 · {len(a)/sr:.1f}초 · 실제 헤드폰/스피커에서 두 결과를 들어보세요.")
+                self.wave_peak = float(max(np.max(np.abs(a)), np.max(np.abs(b)), .001))
+                self.choose_take(self.source_group.checkedId())
+                self.update_time()
+                self.status.setText("비교할 준비가 됐어요. 재생하면서 A와 B를 바꿔 들어보세요.")
         self.update_controls()
 
-    def play(self, audio):
-        if audio is None:
+    def choose_take(self, take):
+        self.preview.choose(take)
+        self.waveform.set_audio(self.raw if take == 0 else self.clean, self.wave_peak)
+
+    def update_time(self):
+        with self.preview.lock:
+            fraction = self.preview.position
+        duration = min(len(self.raw), len(self.clean)) / self.sr if self.raw is not None else 0
+        def clock(t):
+            minutes, seconds = divmod(int(t + .005), 60)
+            return f"{minutes:02d}:{seconds:02d}"
+        self.waveform.set_position(fraction if self.raw is not None else 0)
+        self.play_time.setText(f"{clock(fraction * duration)} / {clock(duration)}")
+
+    def stop_comparison(self):
+        self.play_serial += 1
+        self.preview.stop()
+        self.play_timer.stop()
+        self.stop_play.setEnabled(False)
+        self.play_btn.setText("재생")
+
+    def finish_comparison(self, error):
+        self.stop_comparison()
+        self.update_time()
+        if error:
+            self.status.setText(str(error))
+
+    def play(self):
+        if self.raw is None or self.clean is None:
             return
         try:
-            job = self.preview.prepare(audio, self.sr, self.window.device_map.get(self.out.currentData()),
-                                       self.window.output_index())
-            self.worker.run(("play", self.epochs), job)
+            if self.play_timer.isActive():
+                return
+            job = self.preview.prepare(self.raw, self.sr, self.window.device_map.get(self.out.currentData()),
+                                       self.window.output_index(), processed=self.clean)
+            self.play_serial += 1
+            self.play_timer.start()
+            self.stop_play.setEnabled(True)
+            self.play_btn.setText("재생 중")
+            self.worker.run(("play", self.play_serial), job)
         except Exception as exc:
             self.status.setText(str(exc))
 
@@ -803,7 +924,7 @@ class TestDialog(QDialog):
     def done(self, code):
         self.epochs += 1
         self.cancel.set()
-        self.preview.stop()
+        self.stop_comparison()
         if self.capture_timer:
             self.capture_timer.stop()
         if self._live_test:
@@ -867,16 +988,21 @@ class SetupDialog(QDialog):
         super().__init__(window)
         self.window = window
         self.setWindowTitle("VoxDesk 환경 설정")
-        self.setMinimumWidth(465)
+        self.setMinimumWidth(495)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         layout = QVBoxLayout(self)
-        layout.addWidget(title("환경 설정"))
-        layout.addWidget(muted("필요한 항목만 설치하세요. 이 화면을 여는 것만으로는 설치하거나 마이크를 켜지 않아요."))
-        layout.addWidget(QLabel("<b>1. 가상 마이크 · VB-CABLE</b>"))
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(11)
+        layout.addWidget(visual.label("V O X D E S K   /   SETUP", "eyebrow"))
+        layout.addWidget(title("사용 준비"))
+        layout.addWidget(muted("필요한 항목만 설치하세요. 설치를 누르기 전에는 아무것도 내려받지 않아요."))
+        cable, cv = visual.card()
+        layout.addWidget(cable)
+        cv.addWidget(visual.label("01  가상 마이크", "section"))
         self.cable_status = QLabel()
         self.cable_status.setTextFormat(Qt.TextFormat.PlainText)
         self.cable_status.setWordWrap(True)
-        layout.addWidget(self.cable_status)
+        cv.addWidget(self.cable_status)
         self.cable_btn = QPushButton("VB-CABLE 설치")
         self.cable_btn.clicked.connect(window.install_cable)
         self.rescan_btn = QPushButton("장치 다시 확인")
@@ -884,14 +1010,16 @@ class SetupDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addWidget(self.cable_btn)
         buttons.addWidget(self.rescan_btn)
-        layout.addLayout(buttons)
+        cv.addLayout(buttons)
         links = QLabel(f'<a href="{vbcable.PRODUCT}">VB-Audio 공식 안내</a> · '
                        f'<a href="{vbcable.LICENSING}">라이선스 / 후원 안내</a>')
         links.setOpenExternalLinks(True)
-        layout.addWidget(muted("VB-CABLE은 VB-Audio의 도네이션웨어이며 후원을 환영합니다."))
-        layout.addWidget(links)
-        layout.addWidget(QLabel("<b>2. 음성 분리 모델</b>"))
-        self.precision = QComboBox()
+        cv.addWidget(muted("VB-CABLE은 VB-Audio의 도네이션웨어이며 후원을 환영합니다."))
+        cv.addWidget(links)
+        model, mv = visual.card()
+        layout.addWidget(model)
+        mv.addWidget(visual.label("02  음성 분리 모델", "section"))
+        self.precision = visual.Select()
         add_combo(self.precision, [
             ("INT8 · 기본 추천", "int8"), ("INT8-full", "int8-full"),
             ("FP16", "fp16"), ("FP32", "fp32"),
@@ -901,18 +1029,24 @@ class SetupDialog(QDialog):
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
         self.model_status.setWordWrap(True)
         self.progress = QProgressBar()
-        self.model_btn = QPushButton()
+        self.model_btn = visual.role(QPushButton(), "primary")
         self.model_btn.clicked.connect(self.prepare_model)
         row = QHBoxLayout()
         row.addWidget(self.precision, 1)
         row.addWidget(self.model_btn)
-        layout.addLayout(row)
-        layout.addWidget(self.model_status)
-        layout.addWidget(self.progress)
-        layout.addWidget(muted(HELP))
+        mv.addLayout(row)
+        mv.addWidget(self.model_status)
+        mv.addWidget(self.progress)
+        guide = visual.label("마이크  →  VoxDesk  →  Discord에서 CABLE Output", "chip")
+        guide.setWordWrap(True)
+        guide.setToolTip(HELP)
+        layout.addWidget(guide)
         self.done_btn = QPushButton()
         self.done_btn.clicked.connect(self.accept)
-        layout.addWidget(self.done_btn)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        footer.addWidget(self.done_btn)
+        layout.addLayout(footer)
         for button in (self.cable_btn, self.rescan_btn, self.model_btn, self.done_btn):
             button.setAutoDefault(False)
         self.sync()
@@ -1025,22 +1159,31 @@ class MainWindow(QMainWindow):
         self.main_delay = None
         self.setWindowTitle("VoxDesk")
         self.setWindowIcon(app_icon())
-        self.setMinimumSize(425, 405)
-        self.resize(460, 425)
+        self.setMinimumSize(480, 607)
+        self.resize(500, 620)
         self.title_label = title("VoxDesk")
-        self.state = QLabel("● 준비")
+        self.state = visual.label("● 준비", "state")
+        brand = QVBoxLayout()
+        brand.setSpacing(1)
+        brand.addWidget(self.title_label)
+        brand.addWidget(visual.label("LIVE AUDIO  /  실시간 음성 분리", "eyebrow"))
         header = QHBoxLayout()
-        header.addWidget(self.title_label)
+        header.addWidget(visual.SignalMark(), 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addSpacing(5)
+        header.addLayout(brand)
         header.addStretch()
-        header.addWidget(self.state)
+        header.addWidget(self.state, 0, Qt.AlignmentFlag.AlignVCenter)
         self.statusline = QLabel("분리를 켜기 전에 마이크, CABLE, 음성 프로필을 선택하세요.")
         self.statusline.setWordWrap(True)
         self.statusline.setMinimumHeight(22)
-        self.route_hint = muted("VoxDesk 출력: CABLE Input · Discord 입력: CABLE Output")
-        self.input = QComboBox()
-        self.output = QComboBox()
-        self.profile = QComboBox()
-        self.preset = QComboBox()
+        self.route_hint = visual.label("내 마이크  →  음성 분리  →  CABLE Input", "chip")
+        self.route_hint.setWordWrap(True)
+        self.route_detail = visual.label("Discord 입력에서 CABLE Output을 선택하세요.", "caption")
+        self.route_detail.setWordWrap(True)
+        self.input = visual.Select()
+        self.output = visual.Select()
+        self.profile = visual.Select()
+        self.preset = visual.Select()
         for cb in (self.input, self.output, self.profile):
             cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(21)
@@ -1058,23 +1201,30 @@ class MainWindow(QMainWindow):
         self.profile.currentIndexChanged.connect(self.selection_changed)
         self.preset.currentIndexChanged.connect(self.selection_changed)
         self.form = QFormLayout()
+        self.form.setVerticalSpacing(7)
+        self.form.setLabelAlignment(Qt.AlignmentFlag.AlignVCenter)
         for label, combo, button in (("입력 마이크", self.input, self.refresh_btn),
                                      ("가상 출력", self.output, self.help_btn),
                                      ("음성 프로필", self.profile, self.profile_btn),
                                      ("프리셋", self.preset, self.config_btn)):
-            row = QHBoxLayout()
+            host = QWidget()
+            host.setMinimumHeight(32)
+            row = QHBoxLayout(host)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(7)
             row.addWidget(combo, 1)
             row.addWidget(button)
-            self.form.addRow(label, row)
+            self.form.addRow(label, host)
         self.profile_hint = muted("")
         self.preset_hint = muted("")
-        self.in_meter, self.out_meter = QProgressBar(), QProgressBar()
+        self.in_meter, self.out_meter = visual.SignalMeter(), visual.SignalMeter(processed=True)
         for meter in (self.in_meter, self.out_meter):
             meter.setRange(0, 100)
             meter.setValue(0)
             meter.setTextVisible(False)
-            meter.setMaximumHeight(9)
+            meter.setFixedHeight(10)
         meters = QFormLayout()
+        visual.role(self.out_meter, "processed")
         self.in_meter.setAccessibleName("원본 음성 레벨")
         self.out_meter.setAccessibleName("분리 음성 레벨")
         meters.addRow("원본 레벨", self.in_meter)
@@ -1092,8 +1242,8 @@ class MainWindow(QMainWindow):
         self.model_button.clicked.connect(self.click_model)
         for widget in (self.model_hint, self.model_bar, self.model_button):
             model_layout.addWidget(widget)
-        self.toggle = QPushButton("음성 분리 켜기")
-        self.toggle.setMinimumHeight(36)
+        self.toggle = visual.role(QPushButton("음성 분리 켜기"), "primary")
+        self.toggle.setMinimumHeight(32)
         self.toggle.clicked.connect(self.toggle_run)
         self.mic_test = QPushButton("마이크 테스트")
         self.mic_test.clicked.connect(self.test_mic)
@@ -1108,19 +1258,49 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(18, 16, 18, 14)
-        layout.setSpacing(8)
+        layout.setSpacing(10)
         layout.addLayout(header)
-        layout.addLayout(self.form)
+        monitor, mon = visual.card()
+        self.monitor_card = visual.role(monitor, "monitor")
+        monitor_header = QHBoxLayout()
+        monitor_header.addWidget(visual.label("실시간 모니터", "section"))
+        monitor_header.addStretch()
+        monitor_header.addWidget(visual.label("SIGNAL LEVEL", "caption"))
+        mon.addLayout(monitor_header)
+        mon.addLayout(meters)
+        marks = QHBoxLayout()
+        marks.addSpacing(60)
+        for i, label in enumerate(("-60 dB", "-40", "-20", "0")):
+            if i:
+                marks.addStretch()
+            marks.addWidget(visual.label(label, "meterMark"))
+        mon.addLayout(marks)
+        mon.addWidget(visual.rule())
+        visual.role(self.timing, "caption")
+        live_row = QHBoxLayout()
+        live_row.addWidget(self.timing, 1)
+        live_row.addWidget(self.toggle)
+        mon.addLayout(live_row)
+        layout.addWidget(monitor)
+        route, route_v = visual.card()
+        device_header = QHBoxLayout()
+        device_header.addWidget(visual.label("오디오 연결", "section"))
+        device_header.addStretch()
+        device_header.addWidget(visual.label("DEVICES", "caption"))
+        route_v.addLayout(device_header)
+        route_v.addLayout(self.form)
+        route_v.addWidget(visual.rule())
+        route_v.addWidget(self.route_hint)
+        route_v.addWidget(self.route_detail)
+        # Profile sample count stays visible as a tooltip; technical tuning is in Settings.
+        self.profile_hint.hide()
+        self.preset_hint.hide()
+        layout.addWidget(route)
         layout.addWidget(self.model_panel)
-        layout.addWidget(self.profile_hint)
-        layout.addWidget(self.preset_hint)
-        layout.addLayout(meters)
-        layout.addWidget(self.timing)
-        layout.addWidget(self.toggle)
+        visual.role(self.statusline, "secondary")
         layout.addWidget(self.statusline)
-        layout.addWidget(self.route_hint)
         layout.addLayout(actions)
-        layout.addStretch()
+        layout.addStretch(1)
         self.setCentralWidget(panel)
         self.guard_controls()
         self.setup_tray()
@@ -1421,6 +1601,7 @@ class MainWindow(QMainWindow):
         if self.settings.preset in self.settings.advanced:
             desc += " · 사용자 조정"
         self.preset_hint.setText(desc)
+        self.preset.setToolTip(desc)
         self.preset_hint.setToolTip('배경 억제를 우선해 조용한 첫 음절이 약해질 수 있어요.' if cfg.prewarm else '')
         profile = self.profiles.get(self.profile.currentData())
         if not profile or not profile.takes:
@@ -1622,6 +1803,8 @@ class MainWindow(QMainWindow):
             preferred_in = in_prev if in_prev else (ins[0][1] if ins else "")
             render, capture = vbcable.endpoints(self.device_map)
             auto_out = render[0] if len(render) == len(capture) == 1 else ""
+            if auto_out:
+                outs = [("CABLE Input" if k == auto_out else name, k) for name, k in outs]
             preferred_out = out_prev if out_prev else auto_out
             add_combo(self.input, [("실제 마이크 선택", "")] + ins, preferred_in)
             add_combo(self.output, [(("가상 출력 선택" if outs else "CABLE 설치 후 새로고침"), "")] + outs,
@@ -1671,8 +1854,10 @@ class MainWindow(QMainWindow):
         label = table.get(status, "준비")
         if self.state.text() != "● " + label:
             self.state.setText("● " + label)
-            self.state.setStyleSheet("font-weight: 600;" + ("color: #369d64;" if status == "running"
-                                     else "color: #d07523;" if status in {"starting", "recovering", "error"} else ""))
+            self.state.setProperty("tone", "running" if status == "running" else
+                                   "warning" if status in {"starting", "recovering", "error"} else "idle")
+            self.state.style().unpolish(self.state)
+            self.state.style().polish(self.state)
             self.tray.setToolTip("VoxDesk · " + label)
         if not self.requested and status not in {"stopping", "recovering", "error"}:
             status = "stopped"
@@ -1683,7 +1868,23 @@ class MainWindow(QMainWindow):
         latency = s.get("latency_ms")
         delay = f"{latency:.0f} ms 추정" if latency is not None and status == "running" and np.isfinite(latency) else "—"
         prov = str(s.get("provider") or "—")
-        self.timing.setText(f"지연 {delay} · 처리 엔진 {prov}" if status == "running" else "지연 — · 처리 엔진 —")
+        shown_provider = {"CPUExecutionProvider": "CPU", "DmlExecutionProvider": "DirectML"}.get(prov, prov)
+        self.timing.setText(f"지연 {delay}  ·  {shown_provider}  ·  {self.config().precision.upper()}"
+                            if status == "running" else "지연 —  ·  추론 엔진 대기")
+        inp, out = self.selected_input(), self.selected_output()
+        for combo, device in ((self.input, inp), (self.output, out)):
+            label = device.name if device else ""
+            if combo.toolTip() != label:
+                combo.setToolTip(label)
+        self.route_hint.setText("내 마이크  →  음성 분리  →  가상 마이크" if inp and out else
+                                "내 마이크  →  음성 분리  →  출력 연결 필요")
+        render, capture = vbcable.endpoints(self.device_map)
+        if out and any(self.device_map[key] is out for key in render) and capture:
+            self.route_detail.setText("Discord 입력에서 CABLE Output을 선택하세요.")
+        elif out:
+            self.route_detail.setText("Discord·게임에서는 연결한 가상 장치의 녹음 쪽을 선택하세요.")
+        else:
+            self.route_detail.setText("환경 설정에서 가상 마이크를 준비하세요. 파일 테스트에는 필요 없어요.")
         error = self.last_ui_error or (s.get("error") if status in {"error", "recovering"} else "")
         hints = {"running": "등록한 화자를 분리 중이에요. 원본 자동 우회 없음.",
                  "starting": "모델과 오디오를 준비 중이에요. 아직 송출하지 않아요.",
@@ -1698,6 +1899,14 @@ class MainWindow(QMainWindow):
         if self.busy_mode == "starting":
             name = "시작 취소"
         self.toggle.setText(name)
+        live = status == "running"
+        if self.toggle.property("live") != live:
+            self.toggle.setProperty("live", live)
+            self.toggle.style().unpolish(self.toggle)
+            self.toggle.style().polish(self.toggle)
+            self.monitor_card.setProperty("live", live)
+            self.monitor_card.style().unpolish(self.monitor_card)
+            self.monitor_card.style().polish(self.monitor_card)
         self.tray_toggle.setText(name)
         self.tray_toggle.setEnabled(self.toggle.isEnabled())
     def hideEvent(self, event):
@@ -1757,6 +1966,7 @@ def run(argv=None, model_dir=None):
     app.setApplicationName("VoxDesk")
     app.setQuitOnLastWindowClosed(False)
     app.setStyle(QStyleFactory.create("Fusion"))
+    load_ui_font(app)
     chosen_models = opts.models or Path(__file__).resolve().parent.parent / "models"
     root = data_dir()
     root.mkdir(parents=True, exist_ok=True)

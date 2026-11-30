@@ -58,3 +58,8 @@
 - 런타임 배포판은 CPython, ONNX Runtime DirectML, PySide6 Essentials/Qt, NumPy, sounddevice/PortAudio, soundfile/libsndfile 및 soxr를 동적 라이브러리로 사용한다. 각 wheel의 라이선스·고지 파일은 번들에 보존된다. [Qt/PySide 소스](https://code.qt.io/cgit/pyside/pyside-setup.git/) 및 [Qt 소스](https://download.qt.io/official_releases/qt/)에서 대응 버전을 확인할 수 있다. 이 배포판은 Qt/PySide를 수정하지 않았으며 사용자가 호환되는 라이브러리를 교체하는 것을 제한하지 않는다.
 
 ONNX Runtime의 [공식 텔레메트리 비활성화 방법](https://github.com/microsoft/onnxruntime/blob/main/docs/Privacy.md)에 따라 런처와 Python 진입점에서 런타임 초기화 전에 `ORT_DISABLE_TELEMETRY=1`을 강제하고, 세션을 열기 전에 해당 API로도 비활성화한다. 앱은 로컬 파일을 온라인으로 전송하지 않는다. VB-CABLE 링크는 사용자가 열 때만 브라우저를 실행한다.
+
+
+## UI 글꼴
+
+Pretendard 1.3.9 Regular / SemiBold / Bold를 앱 전용으로 불러옵니다. 시스템 폰트 설치나 네트워크 연결은 필요하지 않습니다. 프리뷰는 그래파이트 UI와 글꼴을 포함하며, 배포 글꼴의 라이선스 전문은 `app/voxdesk/assets/fonts/OFL.txt`에 있습니다.
