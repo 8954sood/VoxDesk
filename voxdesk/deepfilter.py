@@ -12,6 +12,14 @@ from .settings import data_dir
 HOP = 480
 DELAY = 1440
 DELAYS = {"standard": DELAY, "low_latency": 480}
+# Fast synthesis uses the already enhanced half-window only with the low-latency model.
+FAST_ADVANCE = 264
+
+
+def synthesis_advance(variant, fast_synthesis):
+    return FAST_ADVANCE if fast_synthesis and variant == "low_latency" else 0
+
+
 FLOAT = ct.POINTER(ct.c_float)
 
 
@@ -19,8 +27,8 @@ FLOAT = ct.POINTER(ct.c_float)
 def library():
     suffix = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
     lib = ct.CDLL(str(Path(__file__).with_name("vox_df3" + suffix)))
-    lib.vox_df3_create_from_bytes.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_size_t]
-    lib.vox_df3_create_from_bytes.restype = ct.c_void_p
+    lib.vox_df3_create_stream.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_size_t, ct.c_size_t]
+    lib.vox_df3_create_stream.restype = ct.c_void_p
     for name, args, result in (
         ("vox_df3_frame", [ct.c_void_p, FLOAT, FLOAT], ct.c_bool),
         ("vox_df3_reset", [ct.c_void_p], ct.c_bool),
@@ -32,11 +40,12 @@ def library():
 
 
 class DeepFilterNet3:
-    def __init__(self, variant="standard"):
-        self.delay = DELAYS[variant]
+    def __init__(self, variant="standard", *, fast_synthesis=False):
+        advance = synthesis_advance(variant, fast_synthesis)
+        self.delay = DELAYS[variant] - advance
         blob = DeepFilterStore(data_dir()).weights(variant)
         self.lib = library()
-        self.state = self.lib.vox_df3_create_from_bytes(blob, len(blob), self.delay)
+        self.state = self.lib.vox_df3_create_stream(blob, len(blob), DELAYS[variant], advance)
         if not self.state:
             raise RuntimeError("DeepFilterNet3 모델을 초기화하지 못했습니다.")
         self._clear()
@@ -87,7 +96,7 @@ class DeepFilterNet3:
         if self.finished:
             return np.empty(0, np.float32)
         remaining = self.pending_samples
-        padding = self.delay + (-len(self.tail) % HOP)
+        padding = ((self.delay + HOP - 1) // HOP) * HOP + (-len(self.tail) % HOP)
         final = self.process(np.zeros(padding, np.float32))[:remaining]
         self.finished = True
         self.pending_samples = 0

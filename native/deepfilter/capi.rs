@@ -9,9 +9,10 @@ pub struct Filter {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn vox_df3_create_from_bytes(data: *const u8, len: usize, delay: usize) -> *mut Filter {
+pub unsafe extern "C" fn vox_df3_create_stream(data: *const u8, len: usize, delay: usize, advance: usize) -> *mut Filter {
     catch_unwind(|| {
-        if data.is_null() || len == 0 || len > 40_000_000 || !matches!(delay, 480 | 1440) {
+        if data.is_null() || len == 0 || len > 40_000_000 || !matches!(delay, 480 | 1440)
+            || advance > 288 || (advance != 0 && delay != 480) {
             return ptr::null_mut();
         }
         // DfParams owns the decoded networks. No borrow crosses the C call.
@@ -19,12 +20,20 @@ pub unsafe extern "C" fn vox_df3_create_from_bytes(data: *const u8, len: usize, 
             return ptr::null_mut();
         };
         let params = RuntimeParams::default().with_thresholds(-15., 35., 35.);
-        let Ok(initial) = DfTract::new(weights, &params) else {
+        let Ok(mut initial) = DfTract::new(weights, &params) else {
             return ptr::null_mut();
         };
         if initial.sr != 48000 || initial.hop_size != 480 ||
             initial.fft_size - initial.hop_size + initial.lookahead * initial.hop_size != delay {
             return ptr::null_mut();
+        }
+        if advance != 0 {
+            if initial.fft_size != 2 * initial.hop_size {
+                return ptr::null_mut();
+            }
+            for channel in &mut initial.df_states {
+                channel.synthesis_advance = advance;
+            }
         }
         Box::into_raw(Box::new(Filter { active: initial.clone(), initial }))
     }).unwrap_or(ptr::null_mut())

@@ -79,3 +79,17 @@ def test_dml_resident_speaker_rebinds_each_waveform_and_reset_state():
         np.testing.assert_allclose(waves[0], waves[1], atol=1e-6, rtol=2e-5)
         a.reset()
         b.reset()
+
+
+def test_accelerated_filter_only_changes_opted_in_low_latency_pipeline():
+    from dataclasses import replace
+    from voxdesk.deepfilter import FAST_ADVANCE, synthesis_advance
+    from voxdesk.engine import EngineConfig
+    from voxdesk.voxlock_core import FAST_SYNTHESIS_ADVANCE, LOW_LATENCY_SYNTHESIS_ADVANCE
+    stock = EngineConfig(chunk_ms=8, buffer_ms=0, denoise=True, low_latency_denoise=True)
+    low = replace(stock, noise_model="low_latency")
+    assert (stock.synthesis_advance, synthesis_advance("standard", True)) == (FAST_SYNTHESIS_ADVANCE, 0)
+    assert (low.synthesis_advance, synthesis_advance("low_latency", True)) == (LOW_LATENCY_SYNTHESIS_ADVANCE, FAST_ADVANCE)
+    for disabled in (replace(low, denoise=False), replace(low, low_latency_denoise=False),
+                     replace(low, buffer_ms=8), replace(low, chunk_ms=16)):
+        assert disabled.synthesis_advance == 0 and not disabled.use_low_latency_denoise

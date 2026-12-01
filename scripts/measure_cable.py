@@ -109,7 +109,7 @@ def feed_microphone_clock(pipe, inlet, outlet, raw):
 
 def feed_timer(pipe, out, raw):
     positions, first_sample_times = [], []
-    reducer = engine.DeepFilterNet3(pipe.cfg.noise_model)
+    reducer = engine.DeepFilterNet3(pipe.cfg.noise_model, fast_synthesis=pipe.cfg.use_low_latency_denoise)
     try:
         render = pipe.open_output(out)
         pipe.audio_out = render

@@ -43,6 +43,7 @@ def load_audio(path):
 
 # At 16 kHz this emits 18 ms sooner, retaining 96 samples before the window edge.
 FAST_SYNTHESIS_ADVANCE = 288
+LOW_LATENCY_SYNTHESIS_ADVANCE = 312
 
 
 class VoxLock:
@@ -53,7 +54,7 @@ class VoxLock:
         if fixed_frames is not None and (type(fixed_frames) is not int or fixed_frames < 1):
             raise ValueError("Invalid fixed live frame count")
         self.fixed_frames = fixed_frames
-        if synthesis_advance not in (0, FAST_SYNTHESIS_ADVANCE):
+        if synthesis_advance not in (0, FAST_SYNTHESIS_ADVANCE, LOW_LATENCY_SYNTHESIS_ADVANCE):
             raise ValueError("Unsupported synthesis advance")
         self.synthesis_advance = synthesis_advance
         ort.disable_telemetry_events()

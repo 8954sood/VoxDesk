@@ -328,7 +328,7 @@ class Preferences(QObject):
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
         self.short_output_period = QCheckBox("짧은 WASAPI 출력 주기")
         self.low_latency_denoise = QCheckBox("저지연 음성 분리")
-        self.low_latency_denoise.setToolTip("마이크 소음 억제, 8 ms 청크, 추가 버퍼 0에서 적용해요. 표준 DeepFilterNet3로 소음을 줄인 뒤 VoxLock의 출력 합성을 18 ms 앞당겨요.")
+        self.low_latency_denoise.setToolTip("마이크 소음 억제, 8 ms 청크, 추가 버퍼 0에서 적용해요. 선택한 DeepFilterNet3로 소음을 줄인 뒤, 계산이 끝난 음성을 일찍 합성해요.")
         self.short_output_period.setToolTip("INT8 · 버퍼 0에서 CPU 8 ms에 적용합니다. DeepFilterNet3를 켜면 DirectML 8 ms와 CPU 16 ms도 지원합니다. 끊김이 늘면 꺼 주세요.")
         self.short_output_period.setVisible(sys.platform == "win32")
         self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,

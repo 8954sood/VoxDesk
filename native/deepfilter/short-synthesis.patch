@@ -1,0 +1,27 @@
+--- a/libDF/src/lib.rs
++++ b/libDF/src/lib.rs
+@@ -55,0 +56 @@
++    pub synthesis_advance: usize,
+@@ -140,0 +142 @@
++            synthesis_advance: 0,
+@@ -404,0 +407,20 @@
++    }
++
++    // Use only the enhanced spectrum. Compensate the energy of the analysis
++    // and synthesis windows for the portion emitted before its next overlap.
++    let ahead = state.synthesis_advance;
++    if ahead != 0 {
++        let hop = state.frame_size;
++        let fade = 48.min(hop - ahead);
++        for j in ahead..ahead + fade {
++            let w = state.window[hop + j];
++            let previous = state.synthesis_mem[j] / (w * w);
++            let mix = (j + 1 - ahead) as f32 / fade as f32;
++            let mix = mix * mix * (3.0 - 2.0 * mix);
++            output[j] = previous + mix * (output[j] - previous);
++        }
++        output.copy_within(ahead.., 0);
++        for j in 0..ahead {
++            let w = state.window[hop + j];
++            output[hop - ahead + j] = x_second[j] / (w * w);
++        }

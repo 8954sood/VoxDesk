@@ -17,8 +17,8 @@ import onnxruntime as ort
 
 from .dsp import (RATE, MODEL_RATE, MicTest, Resample3,
                   SampleBlocks, meter_db)
-from .deepfilter import DeepFilterNet3, DELAYS, HOP as DF_HOP
-from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT, FAST_SYNTHESIS_ADVANCE
+from .deepfilter import DeepFilterNet3, DELAYS, HOP as DF_HOP, synthesis_advance
+from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT, FAST_SYNTHESIS_ADVANCE, LOW_LATENCY_SYNTHESIS_ADVANCE
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,12 @@ class EngineConfig:
     @property
     def use_low_latency_denoise(self):
         return self.low_latency_denoise and self.denoise and self.chunk_ms == 8 and self.buffer_ms == 0
+
+    @property
+    def synthesis_advance(self):
+        if not self.use_low_latency_denoise:
+            return 0
+        return LOW_LATENCY_SYNTHESIS_ADVANCE if self.noise_model == "low_latency" else FAST_SYNTHESIS_ADVANCE
 
     def checked(self):
         if self.noise_model not in DELAYS:
@@ -209,7 +215,7 @@ def create_model(model_dir, config, *, live=False):
     else:
         providers = ["CPUExecutionProvider"]
     fixed = config.chunk_ms * MODEL_RATE // (1000 * HOP) if live and config.device == "gpu" else None
-    extra = {"synthesis_advance": FAST_SYNTHESIS_ADVANCE} if config.use_low_latency_denoise else {}
+    extra = {"synthesis_advance": config.synthesis_advance} if config.use_low_latency_denoise else {}
     return VoxLock(model_dir, config.precision, config.threads, providers, fixed_frames=fixed, **extra)
 
 
@@ -325,7 +331,7 @@ def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None
     gained = _gain(raw, config.input_gain_db)
     if config.denoise:
         filtered = []
-        with DeepFilterNet3(config.noise_model) as reducer:
+        with DeepFilterNet3(config.noise_model, fast_synthesis=config.use_low_latency_denoise) as reducer:
             for start in range(0, len(gained), RATE):
                 if cancel is not None and cancel():
                     raise InterruptedError("파일 테스트를 취소했습니다.")
@@ -416,7 +422,8 @@ class _Pipeline:
         base_age = max(.085, .060 + cfg.chunk_ms / 1000 + cfg.buffer_ms / 1000)
         self.inference_debt_limit = base_age + (.020 if cfg.denoise else 0.)
         # Source timestamps include model lookahead and the unfinished 10 ms hop.
-        self.max_age = base_age + ((DELAYS[cfg.noise_model] + DF_HOP - 1) / RATE if cfg.denoise else 0.)
+        filter_delay = DELAYS[cfg.noise_model] - synthesis_advance(cfg.noise_model, cfg.use_low_latency_denoise)
+        self.max_age = base_age + ((filter_delay + DF_HOP - 1) / RATE if cfg.denoise else 0.)
         # Fixed ONNX batches retain up to (batch - one hop) more source audio
         # than the dynamic CPU graph. This is algorithmic age, not queued audio.
         # Keep the output capacity and user buffer unchanged; still reject a
@@ -591,7 +598,7 @@ class _Pipeline:
         epoch = None
         try:
             if reducer is None and self.cfg.denoise:
-                reducer = DeepFilterNet3(self.cfg.noise_model)
+                reducer = DeepFilterNet3(self.cfg.noise_model, fast_synthesis=self.cfg.use_low_latency_denoise)
             while not self.stop_event.is_set() and not self.fault.is_set():
                 try:
                     chunk_epoch, pos, x = self.pending.get(timeout=.1)
@@ -762,7 +769,7 @@ class _Pipeline:
         extra = sd.WasapiSettings(exclusive=False, auto_convert=True) if sys.platform == "win32" else None
         # Input and output use separate WASAPI clocks. Use the host's callback period.
         args = dict(samplerate=RATE, blocksize=0, dtype="float32", latency="low", extra_settings=extra)
-        reducer = DeepFilterNet3(self.cfg.noise_model) if self.cfg.denoise else None
+        reducer = DeepFilterNet3(self.cfg.noise_model, fast_synthesis=self.cfg.use_low_latency_denoise) if self.cfg.denoise else None
         try:
             self.audio_out = self.open_output(outlet,backend=output_backend)
             self.audio_in = sd.InputStream(device=inlet.index, channels=1, callback=self.capture, **args)
@@ -850,6 +857,7 @@ class _Pipeline:
                           source_age_limit_ms=1000*self.max_age,
                           output_queue_samples=self.output.size, input_queue_blocks=self.pending.qsize(),
                           inference_ms=summary(self.inference_ms), latency_ms=summary(self.latencies),
+                          filter_synthesis_advance_ms=1000 * synthesis_advance(self.cfg.noise_model, self.cfg.use_low_latency_denoise) / RATE,
                           noise_model=self.cfg.noise_model if self.cfg.denoise else None,
                           noise_filter="deepfilternet3" if self.cfg.denoise else "off",
                           synthesis_advance_ms=1000 * getattr(self.stream.inner, "synthesis_advance", 0) / MODEL_RATE,

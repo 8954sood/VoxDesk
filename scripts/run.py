@@ -31,7 +31,7 @@ def self_test():
         if not noise.installed(variant):
             filters[variant] = "not installed"
             continue
-        with DeepFilterNet3(variant) as reducer:
+        with DeepFilterNet3(variant, fast_synthesis=True) as reducer:
             audio = np.concatenate((reducer.process(ref), reducer.flush()))
             if len(audio) != len(ref) or not np.isfinite(audio).all() or not audio.any():
                 raise RuntimeError(f"DeepFilterNet3 streaming self-test failed ({variant})")

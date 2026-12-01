@@ -93,3 +93,29 @@ def test_low_latency_weights_stream_on_real_ten_ms_hops():
         entire = np.r_[noise.process(audio), noise.flush()]
     assert len(blocks) == len(audio) and np.isfinite(blocks).all()
     np.testing.assert_array_equal(blocks, entire)
+
+
+@pytest.mark.parametrize("size", [1, 127, 239, 240, 479, 480, 481, 6371])
+def test_fast_low_latency_filter_preserves_onset_tail_and_reset(size):
+    from voxdesk.deepfilter import FAST_ADVANCE
+    from voxdesk.model_store import DeepFilterStore
+    from voxdesk.settings import data_dir
+    if not DeepFilterStore(data_dir()).installed("low_latency"):
+        pytest.skip("optional DeepFilterNet3 low-latency weights required")
+    audio = np.random.default_rng(309).normal(0, .08, size).astype(np.float32)
+    with DeepFilterNet3("low_latency", fast_synthesis=True) as filt:
+        first = filt.process(np.zeros(FRAME, np.float32))
+        assert len(first) == FAST_ADVANCE and not first.any()
+        filt.reset()
+        whole = np.r_[filt.process(audio), filt.flush()]
+        filt.reset()
+        parts = np.concatenate([*(filt.process(b) for b in np.array_split(audio, 5)), filt.flush()])
+    assert len(parts) == size and np.isfinite(parts).all()
+    np.testing.assert_array_equal(parts, whole)
+
+
+def test_standard_filter_with_fast_separation_keeps_original_waveform():
+    x = np.random.default_rng(73).normal(0, .05, 6347).astype(np.float32)
+    with DeepFilterNet3("standard", fast_synthesis=True) as front:
+        out = np.r_[front.process(x), front.flush()]
+    np.testing.assert_array_equal(out, finish(x))
