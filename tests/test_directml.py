@@ -166,6 +166,28 @@ def test_live_start_publishes_provider_and_plays_only_separated_audio(monkeypatc
     assert not playout(p).any()
 
 
+@pytest.mark.parametrize(("stage", "native_message", "reason"), [
+    ("startup", b"Exception(2) tid(14b0) 887A0005 GPU \xc0", "DXGI_ERROR_DEVICE_REMOVED, 0x887A0005"),
+    ("runtime", b"HRESULT 0x887a0007 \xc0", "HRESULT 0x887A0007"),
+    ("startup", b"ORT \xc0", "DirectML 오류 메시지를 해석할 수 없습니다"),
+])
+def test_localized_directml_failure_shows_native_reason_and_active_cpu(monkeypatch, live, stage, native_message, reason):
+    app, calls, _ = live
+
+    def fail(_):
+        native_message.decode("utf-8")
+
+    monkeypatch.setattr(engine, "create_model", model_factory(
+        calls, probe=fail if stage == "startup" else None, runtime=fail if stage == "runtime" else None))
+    app.start(1, 2, [], CONFIG)
+    if stage == "runtime":
+        assert app.status()["provider"] == GPU
+        capture(app._active)
+    wait_until(lambda: app.status()["provider"] == CPU)
+    assert reason in app.status()["notice"]
+    assert calls == [("gpu", True), ("cpu", False)]
+
+
 def test_valid_live_silence_does_not_trigger_directml_fallback(monkeypatch, live):
     app, calls, _ = live
     monkeypatch.setattr(engine, "create_model", model_factory(calls, runtime=np.zeros_like))

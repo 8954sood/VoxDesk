@@ -41,14 +41,21 @@ def load_audio(path):
     x = x.mean(1)
     return (soxr.resample(x, sr, SR) if sr != SR else x).astype(np.float32)
 
+# At 16 kHz this emits 18 ms sooner, retaining 96 samples before the window edge.
+FAST_SYNTHESIS_ADVANCE = 288
+
+
 class VoxLock:
     def __init__(self, model_dir, precision="int8", threads=1, providers=None, *, fixed_frames=None,
-                 profile_prefix=None):
+                 profile_prefix=None, synthesis_advance=0):
         if precision not in PRECISIONS:
             raise ValueError(f"Invalid precision: {precision}")
         if fixed_frames is not None and (type(fixed_frames) is not int or fixed_frames < 1):
             raise ValueError("Invalid fixed live frame count")
         self.fixed_frames = fixed_frames
+        if synthesis_advance not in (0, FAST_SYNTHESIS_ADVANCE):
+            raise ValueError("Unsupported synthesis advance")
+        self.synthesis_advance = synthesis_advance
         ort.disable_telemetry_events()
         model_dir = Path(model_dir)
         so = ort.SessionOptions()
@@ -101,7 +108,23 @@ class VoxLock:
 class Stream:
     def __init__(self, vl, sample):
         self.vl = vl
+        self.synthesis_advance = getattr(vl, "synthesis_advance", 0)
         self.voice = dict(zip(("enroll_n", "k", "v"), vl.enroll.run(None, {"enroll": sample[None]})))
+        self.binding = None
+        self.binding_notice = ""
+        if self.synthesis_advance and vl.fixed_frames and getattr(vl, "provider", "") == "DmlExecutionProvider":
+            try:
+                binding = vl.chunk.io_binding()
+                self.device_voice = {name: ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(value), "dml", 0)
+                                     for name, value in self.voice.items()}
+                for name, value in self.device_voice.items():
+                    binding.bind_ortvalue_input(name, value)
+                for name in ("frames", "h_out", "c_out"):
+                    binding.bind_output(name, "cpu")
+                self.binding = binding
+            except Exception as exc:
+                self.device_voice = {}
+                self.binding_notice = str(exc)
         self.h = np.zeros(vl.state, np.float32); self.c = np.zeros_like(self.h)
         self._start()
 
@@ -112,6 +135,7 @@ class Stream:
         self.ola = np.zeros(NFFT, np.float32); self.env = np.zeros(NFFT, np.float32)
         self.dropped = 0                           # leading padded samples still to drop from the output
         self.n_in = self.n_out = 0
+        self.first_synthesis = True
         self.last_inference_ms = []
 
     def _run(self, frames_per_run):
@@ -123,14 +147,29 @@ class Stream:
             k = fixed or min(frames_per_run, 1 + (len(self.buf) - NFFT) // HOP)
             seg = self.buf[: (k - 1) * HOP + NFFT]
             started = time.perf_counter()
-            fr, self.h, self.c = self.vl.chunk.run(None, {"wav": seg[None], **self.voice, "h": self.h, "c": self.c})
+            if self.binding is None:
+                fr, self.h, self.c = self.vl.chunk.run(None, {"wav": seg[None], **self.voice, "h": self.h, "c": self.c})
+            else:
+                # The speaker is fixed. Rebind each new waveform and recurrent state.
+                for name, value in (("wav", seg[None]), ("h", self.h), ("c", self.c)):
+                    self.binding.bind_cpu_input(name, value)
+                self.vl.chunk.run_with_iobinding(self.binding)
+                fr, self.h, self.c = self.binding.copy_outputs_to_cpu()
             self.last_inference_ms.append(1000 * (time.perf_counter() - started))
             ola = np.concatenate([self.ola, np.zeros(k * HOP, np.float32)])
             env = np.concatenate([self.env, np.zeros(k * HOP, np.float32)])
+            advance = self.synthesis_advance
             for j in range(k):
-                ola[j * HOP: j * HOP + NFFT] += fr[0, j]; env[j * HOP: j * HOP + NFFT] += WIN2
+                # The first frame also owns the segment onset, before any
+                # earlier window could have contributed to these samples.
+                start = 0 if j == 0 and self.first_synthesis else advance
+                region = slice(j * HOP + start, j * HOP + NFFT)
+                ola[region] += fr[0, j, start:]
+                env[region] += WIN2[start:]
             done = k * HOP                         # samples no later frame will touch
-            y = ola[:done] / np.where(env[:done] > 1e-11, env[:done], 1.0)
+            region = slice(0 if self.first_synthesis else advance, done + advance)
+            self.first_synthesis = False
+            y = ola[region] / np.where(env[region] > 1e-11, env[region], 1.0)
             self.ola, self.env = ola[done:], env[done:]
             self.buf = self.buf[done:]
             cut = min(self.dropped, len(y)); self.dropped -= cut
@@ -159,15 +198,26 @@ class Stream:
         segment with the same voice."""
         if self.vl.fixed_frames is not None:
             raise RuntimeError("A fixed live stream cannot flush a partial frame batch.")
-        if self.buf is None:
+        return self.finish_file(frames_per_run=100)
+
+    def finish_file(self, frames_per_run=1):
+        """Reflect the true end of a file, including a one-frame static graph's tail."""
+        if self.vl.fixed_frames not in (None, 1):
+            raise RuntimeError("File synthesis requires a dynamic or single-frame graph.")
+        if self.buf is None and not len(self.head):
             self._start()
             return np.zeros(0, np.float32)
+        if self.buf is None:
+            self.buf = np.pad(self.head, (PAD, 0), mode="reflect")
+            self.dropped = PAD
         x = np.concatenate([self.buf, self.buf[-PAD - 1: -1][::-1]])  # end padding (reflect)
         nfr = 1 + (len(x) - NFFT) // HOP
         x = np.pad(x, (0, max(0, (nfr - 1) * HOP + NFFT - len(x))))
         self.buf = x
-        y = self._run(100)
-        y = np.concatenate([y, self.ola / np.where(self.env > 1e-11, self.env, 1.0) * GAIN])
+        y = self._run(frames_per_run)
+        advance = self.synthesis_advance
+        tail = self.ola[advance:] / np.where(self.env[advance:] > 1e-11, self.env[advance:], 1.0)
+        y = np.concatenate([y, tail * GAIN])
         y = y[: max(0, self.n_in - self.n_out)]   # past the input there is only padding, under a near-zero window
         self._start()
         return y

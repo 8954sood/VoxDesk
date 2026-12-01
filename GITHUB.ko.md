@@ -18,11 +18,11 @@ git push -u origin main
 
 ## Windows 실행 파일 배포
 
-`voxdesk/__init__.py`와 한국어 README의 버전을 맞추고 변경을 main에 푸시한 다음 같은 버전의 태그를 푸시한다. 예를 들어 1.0.7의 태그는 `v1.0.7`이다.
+`voxdesk/__init__.py`와 한국어 README의 버전을 맞추고 변경을 main에 푸시한 다음 같은 버전의 태그를 푸시한다. 릴리스 태그는 `vMAJOR.MINOR.PATCH` 형식이며 Fast가 기본인 Windows 포터블 한 개를 게시한다.
 
 ```sh
-git tag v1.0.7
-git push origin v1.0.7
+git tag v1.0.9
+git push origin v1.0.9
 ```
 
 GitHub Actions가 Windows x64 포터블 ZIP을 빌드하고 Windows 러너에서 ZIP 체크섬과 동봉된 EXE의 자체 진단을 검사한다. 검사를 통과하면 해당 태그의 GitHub Release에 ZIP과 SHA256SUMS.txt를 게시한다. 사용자는 ZIP 전체를 풀고 VoxDesk.exe를 실행한다. Python 런타임과 제거 도구는 ZIP에 포함되며 모델은 앱에서 설치한다.

@@ -184,6 +184,30 @@ def test_wdmks_pin_uses_its_selected_index_and_estimates_dac_time(monkeypatch, n
     assert p.output_backend["backend"] == "WDM-KS"
 
 
+@pytest.mark.parametrize("reject_mono, expected", [(False, [1]), (True, [1, 2])])
+def test_fast_fp32_monophonic_cable_keeps_the_same_pin_on_retry(monkeypatch, reject_mono, expected):
+    from dataclasses import replace
+    pin = engine.Device(71, "Output (VB-Audio Point)", 0, 2, "Windows WDM-KS", 48000)
+    reader = engine.Device(27, "CABLE Output (VB-Audio Virtual Cable)", 1, 0, "Windows WASAPI", 48000)
+    calls = []
+
+    def output(**kwargs):
+        assert kwargs["device"] == pin.index
+        calls.append(kwargs["channels"])
+        if reject_mono and kwargs["channels"] == 1:
+            raise OSError("unsupported channel count")
+        return SimpleNamespace(latency=.002)
+
+    monkeypatch.setattr(engine, "devices", lambda: [pin, reader])
+    monkeypatch.setattr(engine, "_sd", lambda: SimpleNamespace(OutputStream=output))
+    cfg = replace(CFG, device="gpu", precision="fp32", chunk_ms=8, buffer_ms=0, denoise=True, low_latency_denoise=True)
+    pipe = engine._Pipeline(FakeModel(), None, cfg)
+    pipe.open_output(pin)
+    assert calls == expected
+    assert pipe.output_backend["channels"] == expected[-1]
+    assert bool(pipe.output_backend.get("fallback_reason")) == reject_mono
+
+
 def test_only_virtual_render_pin_is_added_to_wasapi_choices(monkeypatch):
     sd = SimpleNamespace(query_hostapis=lambda: [{"name": "Windows WDM-KS"}, {"name": "Windows WASAPI"}],
                          query_devices=lambda: [dict(hostapi=api, name=name, max_input_channels=ins,

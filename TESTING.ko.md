@@ -172,6 +172,8 @@ Windows에서 VoxDesk의 출력 장치로 `Output (VB-Audio Point) · WDM-KS`를
 
 VAC Lite가 설치된 PC에서는 VoxDesk에서 `Line Out (Virtual Cable 1) · WDM-KS`를, 수신 앱에서 녹음 장치 `Line 1 (Virtual Audio Cable)`을 선택한다. VB-CABLE과 VAC Lite는 다른 드라이버다. VoxDesk는 VAC 드라이버를 포함하지 않는다. 설치 파일과 이용 조건은 [VAC 공식 배포 페이지](https://vac.muzychenko.net/en/download.htm)에서 확인할 수 있다.
 
+Windows 11에서 VAC Lite 4.71 설치 기본값, 48 kHz, WDM-KS 240프레임과 일반 WASAPI 수신으로 Fast.2를 측정했다. 같은 합성 단어 12개를 FIFINE 마이크 콜백에 넣었을 때 CPU INT8 2스레드의 수신 p95는 VB-CABLE 114.1 ms, VAC 82.9 ms였다. RTX 5070 Ti의 DirectML FP16은 각각 109.0 ms와 78.1 ms였다. 네 회차 모두 12/12개를 검출했다. 선명도 05를 켜고 VAC에서 24개로 늘리면 DirectML FP16은 24/24개에 82.3 ms였다. CPU INT8은 23/24개에 84.5 ms, 스트림을 다시 열어 24/24개에 84.1 ms였다. 헤드폰을 Windows 기본 재생으로 설정하고 스트림을 새로 연 최종 24개 시험에서도 모두 검출했다. CPU INT8은 p95 84.4 ms, DirectML FP16은 80.6 ms였다. 시스템 기본 재생이 Line 1이면 다른 앱의 소리도 가상 마이크에 들어갈 수 있으니 실제 듣는 장치를 확인한다.
+
 ```powershell
 python scripts/measure_cable.py --list
 python scripts/measure_cable.py --models models --speech speech.wav --reference enrollment.wav --output 29 --reader 27 --engine gpu --repeat 10
@@ -195,3 +197,26 @@ Windows 11과 RTX 5070 Ti에서 같은 합성 음성, INT8·8ms·버퍼 0, 추�
 모든 표식의 상관은 0.999 이상이었다. RTX와 CPU를 쓰는 양쪽에서 가상 출력 경로를 바꿨을 때의 차이가 추론 엔진 사이의 차이보다 컸다.
 
 CPU를 4스레드로만 바꾼 WDM-KS에서는 18/18 검출, p50 126.0ms, p95 133.0ms, 재생 부족 288샘플이었다. 별도 고정 프레임 추론 실행의 프로세스별 Windows GPU 카운터를 DXGI 어댑터와 대조해 RTX 5070 Ti 사용을 확인했다.
+
+#### 저지연 음성 분리 측정
+
+고급 설정에서 마이크 소음 억제와 **저지연 음성 분리**를 켜고 청크 8ms, 추가 버퍼 0을 선택한다. 표준 DeepFilterNet3가 걸러낸 신호를 VoxLock에 보낸다. VoxLock은 같은 가중치에서 더 일찍 합성한 샘플을 사용한다. 출력은 등록 화자 분리 결과에서만 가져온다.
+
+포터블 폴더의 PowerShell에서 다음처럼 재현할 수 있다. 장치 번호와 파일 경로는 PC에 맞춘다. 등록 음성과 같은 화자의 0.25~10초 음원을 사용한다. 여러 음원을 지정하면 한 세션 안에서 번갈아 재생한다.
+
+```powershell
+.\runtime\python.exe .\app\measure_cable.py --list
+.\runtime\python.exe .\app\measure_cable.py --low-latency --engine cpu --precision int8 --threads 2 --reference ref.wav --speech word1.wav --speech word2.wav --models "$env:LOCALAPPDATA\VoxDesk\models\2413b292bc2c337bfc19a9802aaf3e011e68e9c4" --microphone 26 --output 29 --reader 27 --repeat 6
+```
+
+선명도 05를 사용하는 경우 `--clarity`를 추가하면 파일 기준과 실시간 경로에 같은 보정을 적용한다.
+
+같은 정밀도의 DirectML은 `--engine gpu --precision int8 --threads 1`로 비교한다. `--low-latency`를 빼면 표준 합성으로 측정한다. `reader_callback_ms`는 입력 블록의 샘플 시각부터 실제 수신 앱 콜백까지의 시간이다. `provider_match`, 검출/전체 개수, 상관, 입력 누락, 오래된 출력 폐기, 재생 부족, 장치 언더런을 지연과 함께 확인한다.
+
+위 명령에 `--max-p95-ms 90`을 추가하면 요청한 엔진이 실행되고 측정 가능한 모든 표식이 검출되며 수신 p95가 90 ms 이하일 때 `latency_target_met`이 참이다. GPU가 CPU로 전환되거나 표식이 빠지면 종료 코드 1이다. 모든 기준 표식이 무음이면 결과는 `null`이고 종료 코드는 2다. 각 PC에서 드라이버를 다시 열고 여러 번 측정해 회차별 결과를 확인한다.
+
+`--trace-render`를 추가하면 각 표식의 `stages`에서 파일 분리 결과와 실제 출력 콜백 파형의 상관, 실제 출력과 케이블 수신 파형의 상관을 확인할 수 있다. 같은 표식이 세 곳에서 일치하면 입력부터 출력 콜백까지의 시간과 그 콜백부터 수신까지의 시간을 ms로 기록한다. 기준 파형이 무음이거나 표식을 확실히 대응시킬 수 없는 구간은 단계별 지연에서 제외한다. 콜백의 분리 파형은 측정 중 메모리에서만 비교한다.
+
+`--microphone 장치번호`를 추가하면 실제 마이크의 콜백 크기와 시계를 쓰고, 녹음 버퍼 대신 지정한 WAV를 엔진에 전달한다. 측정 기준은 콜백 도착 시각에서 블록 길이를 뺀 뒤 표식의 샘플 위치를 더한 값이다. 마이크 캡슐과 ADC 사이의 지연, 수신 앱의 후속 처리는 따로 측정해야 한다.
+
+표준 DeepFilterNet3와 같은 VoxLock 가중치로 출력 창의 겹침을 288샘플(16 kHz에서 18 ms) 줄였다. 로컬 두 화자 혼합물에서 등록 화자가 12 dB 작을 때 출력의 신호 투영으로 추정한 화자 분리비는 표준 1.27 dB, Fast 1.31 dB였다. 같은 크기의 혼합에서는 24.72 dB와 24.60 dB였다. 이 값은 해당 음원과 등록 프로필에 대한 결과다.

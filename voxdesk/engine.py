@@ -18,7 +18,7 @@ import onnxruntime as ort
 from .dsp import (RATE, MODEL_RATE, MicTest, Resample3,
                   SampleBlocks, meter_db)
 from .deepfilter import DeepFilterNet3, DELAY, HOP as DF_HOP
-from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT
+from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT, FAST_SYNTHESIS_ADVANCE
 
 
 @dataclass(frozen=True)
@@ -44,9 +44,14 @@ class EngineConfig:
     prewarm: bool = False
     clarity: bool = True
     short_output_period: bool = False
+    low_latency_denoise: bool = False
+
+    @property
+    def use_low_latency_denoise(self):
+        return self.low_latency_denoise and self.denoise and self.chunk_ms == 8 and self.buffer_ms == 0
 
     def checked(self):
-        if type(self.short_output_period) is not bool:
+        if type(self.short_output_period) is not bool or type(self.low_latency_denoise) is not bool:
             raise ValueError("출력 주기 설정이 올바르지 않습니다.")
         if self.precision not in PRECISIONS or self.device not in ("auto", "cpu", "gpu"):
             raise ValueError("유효한 모델과 추론 장치를 선택해 주세요.")
@@ -69,6 +74,20 @@ PRESETS = {
 def _sd():
     import sounddevice
     return sounddevice
+
+
+def _directml_error(exc):
+    if not isinstance(exc, UnicodeDecodeError):
+        return str(exc).strip() or type(exc).__name__
+    # ORT can pass a localized Windows driver message to pybind11 as UTF-8.
+    # The native HRESULT survives in the original bytes, even on a Korean PC.
+    match = re.search(rb"\b(?:0x)?(887a[0-9a-f]{4})\b", exc.object, re.I)
+    if match:
+        code = match[1].decode("ascii").upper()
+        if code == "887A0005":
+            return "Windows에서 그래픽 장치를 사용할 수 없습니다 (DXGI_ERROR_DEVICE_REMOVED, 0x887A0005)."
+        return f"그래픽 장치 오류 (HRESULT 0x{code})."
+    return "DirectML 오류 메시지를 해석할 수 없습니다."
 
 
 _device_lock = threading.RLock()
@@ -187,7 +206,8 @@ def create_model(model_dir, config, *, live=False):
     else:
         providers = ["CPUExecutionProvider"]
     fixed = config.chunk_ms * MODEL_RATE // (1000 * HOP) if live and config.device == "gpu" else None
-    return VoxLock(model_dir, config.precision, config.threads, providers, fixed_frames=fixed)
+    extra = {"synthesis_advance": FAST_SYNTHESIS_ADVANCE} if config.use_low_latency_denoise else {}
+    return VoxLock(model_dir, config.precision, config.threads, providers, fixed_frames=fixed, **extra)
 
 
 def warm_model(model, reference, config):
@@ -229,6 +249,9 @@ class FixedVoice:
 
     def flush(self):
         return self._discard(self.inner.flush())
+
+    def finish_file(self):
+        return self._discard(self.inner.finish_file())
 
     def reset(self):
         """Rebase after lost input without re-encoding or playing the reference."""
@@ -288,7 +311,12 @@ def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None
         raise ValueError("지원하지 않는 테스트 출력 샘플레이트입니다.")
     raw = read_audio(input_path, RATE)
     ref = prepare_reference(reference_paths)
-    vl = create_model(model_dir, config)
+    if config.use_low_latency_denoise and config.device == "gpu":
+        # The 8 ms file path has exactly one recurrent frame per invocation.
+        # Giving DirectML that same static shape avoids dynamic dispatch overhead.
+        vl = create_model(model_dir, config, live=True)
+    else:
+        vl = create_model(model_dir, config)
     down, up = _resamplers(config)
     delay = up.delay + down.delay
     gained = _gain(raw, config.input_gain_db)
@@ -309,7 +337,7 @@ def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None
         if cancel is not None and cancel():
             raise InterruptedError("파일 테스트를 취소했습니다.")
         parts.append(up.process(ss.push(model_input[i:i+block])))
-    parts.append(up.process(ss.flush()))
+    parts.append(up.process(ss.finish_file() if config.use_low_latency_denoise else ss.flush()))
     sep = np.concatenate(parts)[delay:delay+len(raw)]
     if len(sep) != len(raw) or not np.isfinite(sep).all():
         raise RuntimeError("모델이 잘못된 값을 반환했습니다.")
@@ -414,9 +442,12 @@ class _Pipeline:
             self.fail("마이크 입력이 밀렸습니다. 다시 연결하는 중입니다.")
             return
         stamp = now + _offset(timing, "inputBufferAdcTime", -frames / RATE)
-        self.capture_age_ms.append(1000*(now-stamp))
         if stamp > now + .001:
             self.capture_clock_ahead_blocks += 1
+            # Some WASAPI microphone drivers report the next period instead of
+            # this packet's first sample. Never use future audio as the time origin.
+            stamp = now - frames / RATE
+        self.capture_age_ms.append(1000*(now-stamp))
         x = np.array(indata[:,0], dtype=np.float32, copy=True)
         start_pos = self.input_pos
         self.input_pos += frames
@@ -586,7 +617,7 @@ class _Pipeline:
                 # A fixed Stream already waits for a complete ONNX batch. A
                 # second chunk-size gate here delays it by up to another batch.
                 # Feed partial chunks immediately; never pad recurrent input.
-                eager = self.fixed_frames is not None
+                eager = self.fixed_frames is not None or self.cfg.use_low_latency_denoise
                 while (len(fifo) >= (1 if eager else block) and epoch == self.epoch and
                        not self.stop_event.is_set() and not self.fault.is_set()):
                     n = min(len(fifo), block)
@@ -632,7 +663,7 @@ class _Pipeline:
             return y
         except Exception as exc:
             if directml:
-                self.model_error = f"DirectML 추론 오류: {exc}"
+                self.model_error = f"DirectML 추론 오류: {_directml_error(exc)}"
             raise
         finally:
             elapsed_ms = 1000 * (time.perf_counter() - started)
@@ -664,11 +695,31 @@ class _Pipeline:
             def render(data, frames, timing, status):
                 now = time.perf_counter()
                 callback(data, frames, SimpleNamespace(currentTime=now, outputBufferDacTime=now + lead), status)
-            stream = sd.OutputStream(device=outlet.index, channels=min(outlet.outputs, 2), callback=render,
-                                     samplerate=RATE, blocksize=0, dtype="float32", latency=lead)
+            channels = min(outlet.outputs, 2)
+            if self.cfg.use_low_latency_denoise and self.cfg.device == "gpu" and self.cfg.precision == "fp32":
+                from . import vbcable
+                if vbcable.is_ks_render(outlet):
+                    connected = {d.index: d for d in devices()}
+                    _, capture = vbcable.endpoints(connected)
+                    if len(capture) == 1 and connected[capture[0]].inputs == 1:
+                        channels = 1
+            args = dict(device=outlet.index, callback=render, samplerate=RATE, blocksize=0,
+                        dtype="float32", latency=lead)
+            fallback = ""
+            try:
+                stream = sd.OutputStream(channels=channels, **args)
+            except Exception as exc:
+                if channels != 1 or outlet.outputs < 2:
+                    raise
+                channels = 2
+                fallback = f"모노 출력을 열 수 없어 같은 장치의 스테레오 출력을 사용합니다. {exc}"
+                stream = sd.OutputStream(channels=channels, **args)
             lead = float(stream.latency)
-            self.output_backend = {"backend": "WDM-KS", "requested_frames": period, "stream_latency_s": lead,
+            self.output_backend = {"backend": "WDM-KS", "channels": channels, "requested_frames": period, "stream_latency_s": lead,
                                    "clock": "callback + reported output latency"}
+            if fallback:
+                self.output_backend["fallback_reason"] = fallback
+                self.notice = f"{self.notice} / {fallback}" if self.notice else fallback
             return stream
         cfg = self.cfg
         cpu = cfg.device != "gpu"
@@ -796,6 +847,10 @@ class _Pipeline:
                           source_age_limit_ms=1000*self.max_age,
                           output_queue_samples=self.output.size, input_queue_blocks=self.pending.qsize(),
                           inference_ms=summary(self.inference_ms), latency_ms=summary(self.latencies),
+                          noise_filter="deepfilternet3" if self.cfg.denoise else "off",
+                          synthesis_advance_ms=1000 * getattr(self.stream.inner, "synthesis_advance", 0) / MODEL_RATE,
+                          speaker_on_gpu=getattr(self.stream.inner, "binding", None) is not None,
+                          speaker_binding_notice=getattr(self.stream.inner, "binding_notice", ""),
                           processing_ms=summary(self.processing_ms), queue_wait_ms=summary(self.queue_wait_ms),
                           capture_age_ms=summary(self.capture_age_ms),dac_lead_ms=summary(self.dac_lead_ms),
                           capture_frames=summary(self.capture_frames), playout_frames=summary(self.playout_frames),
@@ -870,7 +925,7 @@ class LiveEngine:
             except InterruptedError:
                 raise
             except Exception as exc:
-                fallback = str(exc).strip() or type(exc).__name__
+                fallback = _directml_error(exc)
         with self._lock:
             if self._generation != epoch:
                 raise InterruptedError("음성 분리 준비가 취소됐어요.")

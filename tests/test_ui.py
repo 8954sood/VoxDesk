@@ -87,6 +87,7 @@ def desk(monkeypatch, tmp_path, app):
     rows = [microphone, fake_mic, speaker, cable]
     monkeypatch.setattr(api, "devices", lambda **_: rows[:])
     monkeypatch.setattr(api, "gpu_available", lambda: False)
+    Settings(preset="balanced").save(tmp_path / "settings.json")
     w = ui.MainWindow(Path("/models"), settings_dir=tmp_path, engine=e,
                       model_store=SimpleNamespace(root=Path("/models"), ready=lambda _: True,
                                                   prepare=lambda *a, **kw: True))
@@ -458,7 +459,9 @@ def test_setup_chooses_precision_and_downloads_only_that_one(app, monkeypatch, t
     assert requested == ["enroll_fp16.onnx", "chunk_fp16.onnx"] and w.model_ready()
     assert dialog.model_summary.text() == "FP16 사용 중"
     assert dialog.model_details.isHidden()
-    assert Settings.load(w.settings_path).advanced["balanced"]["precision"] == "fp16"
+    saved = Settings.load(w.settings_path)
+    assert saved.preset == "custom" and saved.advanced[saved.preset]["precision"] == "fp16"
+    assert w.config().use_low_latency_denoise
     assert not engine.started
     dialog.window.settings_dialog.done_btn.click()
     w.poll.stop()
@@ -684,6 +687,23 @@ def test_custom_is_seeded_once_and_builtins_stay_unchanged(desk, app):
     wait(app, lambda: w.model_event is None)
     w.preset.setCurrentIndex(w.preset.findData("custom"))
     assert w.config().chunk_ms == 8 and w.config().precision == "fp32"
+
+
+def test_low_latency_denoise_saved_in_settings_drives_the_engine_config(desk, app):
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    prefs = hub.preferences
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+    prefs.chunk.setCurrentIndex(prefs.chunk.findData(8))
+    prefs.buffer.setValue(0)
+    prefs.denoise.setChecked(True)
+    prefs.low_latency_denoise.setChecked(True)
+    hub.save_btn.click()
+    w.settings = Settings.load(w.settings_path)
+    assert w.config().use_low_latency_denoise
+    assert not w.config("balanced").use_low_latency_denoise
 
 
 def test_legacy_active_tuning_becomes_custom_before_audio_starts(desk, app):

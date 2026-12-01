@@ -48,20 +48,29 @@ class Settings:
     profile: str = ""
     preset: str = "balanced"
     theme: str = "system"
+    config_version: int = 2
     setup_seen: bool = False
     advanced: dict = field(default_factory=dict)
+
+    @classmethod
+    def fast_defaults(cls) -> Settings:
+        return cls(preset="custom", advanced={"custom": dict(
+            device="cpu", precision="int8", threads=2, chunk_ms=8, buffer_ms=0,
+            denoise=True, low_latency_denoise=True, short_output_period=True, clarity=False,
+        )})
 
     @classmethod
     def load(cls, path: Path) -> Settings:
         try:
             obj = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(obj, dict):
-                return cls()
+                return cls.fast_defaults()
             allowed = {f.name for f in fields(cls)}
             settings = cls(**{k: v for k, v in obj.items() if k in allowed and
                               ((k == "advanced" and isinstance(v, dict)) or
                                (k == "setup_seen" and type(v) is bool) or
-                               (k not in {"advanced", "setup_seen"} and isinstance(v, str)))})
+                               (k == "config_version" and type(v) is int) or
+                               (k not in {"advanced", "setup_seen", "config_version"} and isinstance(v, str)))})
             if settings.profile and not ID.fullmatch(settings.profile):
                 settings.profile = ""
             if settings.preset not in {"low", "balanced", "strong", "custom"}:
@@ -70,7 +79,7 @@ class Settings:
                 settings.theme = "system"
             return settings
         except (ValueError, TypeError, OSError):
-            return cls()
+            return cls.fast_defaults()
 
     def save(self, path: Path) -> None:
         json_write(path, asdict(self))
@@ -108,3 +117,32 @@ def set_startup(enable: bool) -> None:
                 winreg.DeleteValue(key, APP)
             except FileNotFoundError:
                 pass
+
+
+def migrate_startup():
+    """Keep a previously enabled Windows startup entry pointing to the single installed app."""
+    import winreg
+    from .upgrade import PREVIEW
+
+    launcher = os.environ.get("VOXDESK_LAUNCHER")
+    if not launcher or Path(launcher).name.lower() != "voxdesk.exe":
+        return
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE)
+    except (FileNotFoundError, PermissionError):
+        return
+    with key:
+        previous = {}
+        for name in (APP, PREVIEW):
+            try:
+                value, kind = winreg.QueryValueEx(key, name)
+            except FileNotFoundError:
+                continue
+            if kind == winreg.REG_SZ and re.fullmatch(r'(?:"[^"]*\\VoxDesk\.exe"|[^"]*\\VoxDesk\.exe) --tray', value, re.I):
+                previous[name] = value
+        if previous:
+            command = startup_command()
+            if previous.get(APP) != command:
+                winreg.SetValueEx(key, APP, 0, winreg.REG_SZ, command)
+            if PREVIEW in previous:
+                winreg.DeleteValue(key, PREVIEW)

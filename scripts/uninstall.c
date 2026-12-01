@@ -250,6 +250,7 @@ int WINAPI wWinMain(HINSTANCE a,HINSTANCE b,PWSTR cmd,int show) {
         remove_data_item(L"profiles",1);
         remove_data_item(L"models",1);
         remove_data_item(L"settings.json",0);
+        remove_data_item(L"settings.before-1.0.9.json",0);
     }
     if (cancelled) {
         MessageBoxW(NULL,L"삭제를 중단했어요. 이미 휴지통으로 이동한 항목은 휴지통에서 복원할 수 있어요.",

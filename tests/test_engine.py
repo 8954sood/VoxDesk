@@ -30,6 +30,16 @@ def push(p, freq=321, frames=384):
     return x,t
 
 class TestDsp(unittest.TestCase):
+    def test_future_microphone_timestamp_uses_received_packet_duration(self):
+        pipe = engine._Pipeline(FakeModel(), np.ones(48000, np.float32), engine.EngineConfig())
+        pipe.armed = True
+        timing = SimpleNamespace(currentTime=1., inputBufferAdcTime=1.01)
+        with patch.object(engine.time, "perf_counter", return_value=20.):
+            pipe.capture(np.zeros((480, 1), np.float32), 480, timing, None)
+        self.assertEqual(pipe.capture_clock_ahead_blocks, 1)
+        self.assertAlmostEqual(pipe.capture_age_ms[-1], 10.)
+        self.assertAlmostEqual(pipe.capture_clock[1], 20.)
+
     def test_blocks_exact_alignment(self):
         r=SampleBlocks(7)
         self.assertEqual(r.append(np.arange(5),0.),0)

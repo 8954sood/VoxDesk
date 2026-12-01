@@ -2,7 +2,7 @@ name: Windows portable release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -73,6 +73,9 @@ jobs:
           Expand-Archive $archive -DestinationPath package
           $env:VOXDESK_DATA_DIR = Join-Path $env:RUNNER_TEMP 'VoxDesk-test'
           $exe = (Resolve-Path package/VoxDesk/VoxDesk.exe).Path
+          if (!(Test-Path package/VoxDesk/VoxDesk-Uninstall.exe) -or (Test-Path package/VoxDesk/Fast.preview)) { throw 'Unexpected edition' }
+          & package/VoxDesk/runtime/python.exe -c "from pathlib import Path; from voxdesk.settings import Settings; from voxdesk.engine import EngineConfig; s=Settings.load(Path(r'$env:VOXDESK_DATA_DIR/settings.json')); c=EngineConfig(**s.advanced[s.preset]); assert c.use_low_latency_denoise and c.device=='cpu' and c.precision=='int8' and c.short_output_period"
+          if ($LASTEXITCODE -ne 0) { throw 'Fresh portable does not enable Fast' }
           $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Self-test exited with $($process.ExitCode)" }
           $report = Get-Content "$env:VOXDESK_DATA_DIR/diagnostics.json" -Raw | ConvertFrom-Json
@@ -92,6 +95,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt --latest \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxDesk ${GITHUB_REF_NAME#v}" \
-            --notes 'Windows 11 x64용 포터블입니다. ZIP 전체를 압축 해제하고 VoxDesk.exe를 실행하세요. 설정 → 음성 처리에서 모델과 가정용 VAC Lite를 설치할 수 있습니다. VoxDesk 출력은 Line Out (Virtual Cable 1), 게임 마이크는 Line 1 (Virtual Audio Cable)을 선택하세요.'
+            --notes 'Windows 11 x64용 포터블입니다. ZIP 전체를 압축 해제하고 VoxDesk.exe를 실행하세요. Fast 저지연 처리가 기본인 단일 정식판입니다. 설정 → 음성 처리에서 가정용 VAC Lite를 설치할 수 있습니다. VoxDesk 출력은 Line Out (Virtual Cable 1), 게임 마이크는 Line 1 (Virtual Audio Cable)을 선택하세요.'
