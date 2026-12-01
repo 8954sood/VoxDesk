@@ -315,11 +315,16 @@ def _resamplers(config):
 
 
 def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None, output_rate=MODEL_RATE):
-    import soxr
     if output_rate not in (MODEL_RATE, RATE):
         raise ValueError("지원하지 않는 테스트 출력 샘플레이트입니다.")
     raw = read_audio(input_path, RATE)
     ref = prepare_reference(reference_paths)
+    return _separate_samples(raw, ref, model_dir, config, cancel=cancel, output_rate=output_rate)
+
+
+def _separate_samples(raw, ref, model_dir, config, *, output_rate, cancel=None):
+    """Process one continuous, already decoded 48 kHz signal with one voice."""
+    import soxr
     if config.use_low_latency_denoise and config.device == "gpu":
         # The 8 ms file path has exactly one recurrent frame per invocation.
         # Giving DirectML that same static shape avoids dynamic dispatch overhead.

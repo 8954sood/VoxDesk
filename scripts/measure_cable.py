@@ -4,13 +4,11 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import sys
-import tempfile
 import threading
 import time
 from types import SimpleNamespace
 
 import numpy as np
-import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from voxdesk import engine
@@ -45,6 +43,11 @@ def detect(wave, positions, arrivals, template, sent, *, with_index=False):
     sample_lag = float(np.interp(sample, positions, arrivals) - sent)
     result = {"reader_callback_ms": round(1000 * lag, 2), "interpolated_ms": round(1000 * sample_lag, 2),
               "correlation": round(corr, 4), "valid": corr >= .85 and lag >= 0}
+    # The marker detector tolerates gain and polarity changes. Compare the
+    # aligned samples at their original level as a separate fidelity measure.
+    ref64 = template.astype(np.float64)
+    error_ratio = np.linalg.norm(match - ref64) / np.linalg.norm(ref64)
+    result["wave_error_db"] = round(float(20 * np.log10(max(error_ratio, 1e-12))), 2)
     if with_index:
         result["sample_index"] = sample
     return result
@@ -96,8 +99,13 @@ def feed_microphone_clock(pipe, inlet, outlet, raw):
     try:
         pipe.open(inlet, outlet)
         pipe.armed = True
-        if not finished.wait(len(raw) / RATE + 5):
-            raise TimeoutError("Microphone callbacks stopped before the last test sample.")
+        deadline = time.perf_counter() + len(raw) / RATE + 5
+        while not finished.wait(.24):
+            problem = pipe.directml_problem() or pipe.stalled()
+            if problem:
+                raise RuntimeError(f"Live engine watchdog: {problem}")
+            if time.perf_counter() >= deadline:
+                raise TimeoutError("Microphone callbacks stopped before the last test sample.")
         if pipe.fault.is_set():
             raise RuntimeError(pipe.reason)
         return positions, first_sample_times, pipe.diagnostics()
@@ -133,6 +141,31 @@ def feed_timer(pipe, out, raw):
             reducer.close()
 
 
+def probe_signal(paths, utterances, repeats):
+    if repeats < 2 or len(utterances) != len(paths) or not utterances:
+        raise ValueError("Provide speech clips and at least two repetitions.")
+    if any(not .25 * RATE <= len(clip) <= 10 * RATE for clip in utterances):
+        raise ValueError("Use a 0.25 to 10 second speech clip.")
+    strides = [((len(clip) + RATE // 2 + PACKET - 1) // PACKET) * PACKET for clip in utterances]
+    frames = 2 * RATE + repeats * sum(strides)
+    if frames > 15 * 60 * RATE:
+        raise ValueError("Keep the continuous probe within 15 minutes.")
+    raw = np.zeros(frames, dtype=np.float32)
+    markers = []
+    pos = RATE
+    for _ in range(repeats):
+        for path, clip, stride in zip(paths, utterances, strides):
+            markers.append((pos, path, clip))
+            raw[pos:pos + len(clip)] = clip
+            pos += stride
+    return raw, markers
+
+
+def cpu_reference(raw, voice, args, cfg):
+    _, gold = engine._separate_samples(raw, voice, args.models, replace(cfg, device="cpu"), output_rate=RATE)
+    return gold
+
+
 def measure(args):
     import sounddevice as sd
     devices = {d.index: d for d in engine.devices()}
@@ -145,24 +178,38 @@ def measure(args):
     voice = engine.prepare_reference([args.reference])
     paths = args.speech if isinstance(args.speech, list) else [args.speech]
     utterances = [engine.read_audio(path, RATE) for path in paths]
-    if any(not .25 * RATE <= len(utterance) <= 10 * RATE for utterance in utterances):
-        raise ValueError("Use a 0.25 to 10 second speech clip.")
-    markers = []
-    pos = RATE
-    for _ in range(args.repeat):
-        for path, utterance in zip(paths, utterances):
-            markers.append((pos, path, utterance))
-            pos += ((len(utterance) + RATE // 2 + PACKET - 1) // PACKET) * PACKET
-    raw = np.zeros(pos + RATE, dtype=np.float32)
-    for start, _, utterance in markers:
-        raw[start:start + len(utterance)] = utterance
-    with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp) / "input.wav"
-        sf.write(source, raw, RATE, subtype="FLOAT")
-        _, gold = engine.file_separate(source, [args.reference], args.models,
-                                       replace(cfg, device="cpu"), output_rate=RATE)
+    raw, markers = probe_signal(paths, utterances, args.repeat)
+    gold = cpu_reference(raw, voice, args, cfg)
+    if len(gold) != len(raw):
+        raise ValueError("CPU reference and live stimulus have different lengths.")
     live = engine.LiveEngine(args.models)
     pipe, _ = live._prepare_pipeline(voice, cfg, live._generation)
+    window_seconds = getattr(args, "window_seconds", None)
+    checkpoints = []
+    inference_intervals = []
+    loss_fields = ("input_discarded", "output_discarded", "stale_output_samples", "capture_overflows",
+                   "output_underflows", "starved_samples")
+    if window_seconds:
+        capture = pipe.capture
+        window_frames = window_seconds * RATE
+        infer = pipe._infer
+
+        def timed_inference(chunk):
+            output = infer(chunk)
+            index = max(0, pipe.captured_samples - 1) // window_frames
+            while len(inference_intervals) <= index:
+                inference_intervals.append([])
+            inference_intervals[index].extend(pipe.stream.inner.last_inference_ms)
+            return output
+
+        pipe._infer = timed_inference
+
+        def capture_with_checkpoints(data, count, timing, status):
+            capture(data, count, timing, status)
+            if pipe.captured_samples >= (len(checkpoints) + 1) * window_frames:
+                checkpoints.append({key: getattr(pipe, key) for key in loss_fields})
+
+        pipe.capture = capture_with_checkpoints
     trace = getattr(args, "trace_render", False)
     render_blocks, render_times = [], []
     if trace:
@@ -215,11 +262,28 @@ def measure(args):
             hit["stages"] = (trace_marker(render, (wave, positions, arrivals), template, sent, hit)
                              if render is not None else {"render_match": False, "reason": "no_render_callbacks"})
             hit.pop("sample_index", None)
-        results.append(dict(clip=path.name, **hit))
+        results.append(dict(clip=path.name, input_seconds=round(pos / RATE, 4), **hit))
     valid = [r["reader_callback_ms"] for r in results if r and r["valid"]]
     silent = sum(r.get("reason") == "silent_reference" for r in results)
     expected = "DmlExecutionProvider" if args.engine == "gpu" else "CPUExecutionProvider"
-    return {"output": out.name, "reader": reader.name, "engine_requested": args.engine,
+    window_report = {}
+    if window_seconds:
+        by_time = latency_windows(results, window_seconds, duration_samples=len(raw))
+        final = {key: diagnostics[key] for key in loss_fields}
+        if len(checkpoints) < len(by_time):
+            checkpoints.append(final)
+        else:
+            checkpoints[-1] = final
+        previous = dict.fromkeys(loss_fields, 0)
+        for index, (window, current) in enumerate(zip(by_time, checkpoints)):
+            timings = inference_intervals[index] if index < len(inference_intervals) else []
+            window["inference_ms"] = ({"count": len(timings), "p50": float(np.median(timings)),
+                                       "p95": float(np.percentile(timings, 95))} if timings else None)
+            window["losses"] = {key: current[key] - previous[key] for key in loss_fields}
+            previous = current
+        window_report = {"window_seconds": window_seconds, "latency_windows": by_time}
+    return {**window_report,
+            "duration_s": len(raw) / RATE, "output": out.name, "reader": reader.name, "engine_requested": args.engine,
             "input_clock": microphone.name if microphone else "10 ms timer",
             "input_anchor": "callback arrival minus packet duration plus sample offset",
             "precision": cfg.precision, "clarity": cfg.clarity, "low_latency_denoise": cfg.use_low_latency_denoise,
@@ -232,12 +296,46 @@ def measure(args):
             "p95_ms": float(np.percentile(valid, 95)) if valid else None}
 
 
-def result_code(report, max_p95_ms=None):
+def latency_windows(markers, seconds, *, duration_samples=0):
+    """Report each interval with its detection count so missing audio stays visible."""
+    if seconds <= 0:
+        raise ValueError("Window length must be positive")
+    windows = []
+    for marker in markers:
+        index = int(marker["input_seconds"] // seconds)
+        while len(windows) <= index:
+            windows.append([])
+        windows[index].append(marker)
+    count = (duration_samples + seconds * RATE - 1) // (seconds * RATE)
+    windows.extend([] for _ in range(len(windows), count))
+    result = []
+    for index, rows in enumerate(windows):
+        times = [row["reader_callback_ms"] for row in rows if row["valid"]]
+        result.append(dict(start_s=index * seconds, total=len(rows), detected=len(times),
+                           silent_references=sum(row.get("reason") == "silent_reference" for row in rows),
+                           p50_ms=float(np.median(times)) if times else None,
+                           p95_ms=float(np.percentile(times, 95)) if times else None))
+    return result
+
+
+def result_code(report, max_p95_ms=None, max_wave_error_db=None):
     if report["silent_references"] == report["total"]:
         return 2
     diagnostics = report["diagnostics"]
     if (not report["provider_match"] or report["detected"] + report["silent_references"] != report["total"]
             or diagnostics["fault"] or diagnostics["directml_problem"]):
+        return 1
+    if report.get("latency_windows") and (
+            report.get("monitor_flags") or any(diagnostics.get(key, 0) for key in
+            ("input_discarded", "output_discarded", "capture_overflows", "output_underflows"))):
+        return 1
+    if max_wave_error_db is not None and any(
+            not (hit.get("wave_error_db", float("inf")) <= max_wave_error_db)
+            for hit in report["markers"] if hit.get("reason") != "silent_reference"):
+        return 1
+    if max_p95_ms is not None and any(
+            window["p95_ms"] is not None and window["p95_ms"] > max_p95_ms
+            for window in report.get("latency_windows", [])):
         return 1
     if max_p95_ms is not None and not (report["p95_ms"] is not None and report["p95_ms"] <= max_p95_ms):
         return 1
@@ -262,19 +360,29 @@ if __name__ == "__main__":
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--repeat", type=int, default=6)
     parser.add_argument("--trace-render", action="store_true", help="Match each marker at the render callback and at the receiving endpoint.")
+    parser.add_argument("--window-seconds", type=int,
+                        help="Apply the receiving p95 limit to every interval as well as the entire run.")
     parser.add_argument("--max-p95-ms", type=float, help="Fail if the measured receiving callback p95 exceeds this limit.")
+    parser.add_argument("--max-wave-error-db", type=float,
+                        help="Maximum RMS error relative to each non-silent file reference at the VAC reader (e.g. -30).")
     args = parser.parse_args()
     if args.list:
         for device in engine.devices():
             print(device.index, device.api, device.name, device.inputs, device.outputs)
         sys.exit(0)
-    if None in (args.reference, args.speech, args.output, args.reader) or not 2 <= args.repeat <= 50:
-        parser.error("Provide both WAV files, both device indices and 2–50 repetitions.")
+    if None in (args.reference, args.speech, args.output, args.reader) or args.repeat < 2:
+        parser.error("Provide both WAV files, both device indices and at least two repetitions.")
     if args.max_p95_ms is not None and not (0 < args.max_p95_ms < float("inf")):
         parser.error("--max-p95-ms must be finite and positive.")
+    if args.max_wave_error_db is not None and not np.isfinite(args.max_wave_error_db):
+        parser.error("--max-wave-error-db must be finite.")
+    if args.window_seconds is not None and args.window_seconds <= 0:
+        parser.error("--window-seconds must be positive.")
     report = measure(args)
-    code = result_code(report, args.max_p95_ms)
+    code = result_code(report, args.max_p95_ms, args.max_wave_error_db)
+    if args.max_wave_error_db is not None:
+        report["max_wave_error_db"] = args.max_wave_error_db
     if args.max_p95_ms is not None:
-        report.update(max_p95_ms=args.max_p95_ms, latency_target_met=None if code == 2 else code == 0)
+        report.update(max_p95_ms=args.max_p95_ms, latency_target_met=None if code == 2 else result_code(report, args.max_p95_ms) == 0)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     sys.exit(code)
