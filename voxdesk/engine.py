@@ -50,6 +50,7 @@ class EngineConfig:
     short_output_period: bool = False
     low_latency_denoise: bool = False
     noise_model: str = "standard"
+    exclusive_input: bool = False
 
     @property
     def use_low_latency_denoise(self):
@@ -62,6 +63,8 @@ class EngineConfig:
         return LOW_LATENCY_SYNTHESIS_ADVANCE if self.noise_model == "low_latency" else FAST_SYNTHESIS_ADVANCE
 
     def checked(self):
+        if type(self.exclusive_input) is not bool:
+            raise ValueError("마이크 독점 모드 설정이 올바르지 않습니다.")
         if self.noise_model not in DELAYS:
             raise ValueError("지원하지 않는 DeepFilterNet3 모델입니다.")
         if type(self.short_output_period) is not bool or type(self.low_latency_denoise) is not bool:
@@ -260,7 +263,8 @@ class LiveEngine:
             directory = Path(tmp.name)
             cfg = native_vac.model_config(directory, self.models, prepare_reference(reference_paths), config)
             cfg["live"] = native_vac.live_settings(rows, mic, out, 240 if config.short_output_period else 480, 0)
-            cfg["live"].update(managed=True, chunk_ms=config.chunk_ms, buffer_ms=config.buffer_ms)
+            cfg["live"].update(managed=True, chunk_ms=config.chunk_ms, buffer_ms=config.buffer_ms,
+                               exclusive_input=config.exclusive_input)
             with self.lock:
                 if serial != self.serial:
                     return
@@ -305,12 +309,15 @@ class LiveEngine:
                     msg = json.loads(line)
                     with self.lock:
                         if serial != self.serial: return
-                        if "recorded" in msg:
+                        if msg.get("capture_opened"):
+                            session.capture = {"exclusive": msg["exclusive"], "period_frames": msg["period_frames"],
+                                               "fallback": msg["fallback"]}
+                        elif "recorded" in msg:
                             session.recorded = msg["recorded"]
                             self.record_event.set()
                         else:
                             session.deadline = time.monotonic() + 4
-                            self.state = dict(msg, notice=session.notice)
+                            self.state = dict(msg, notice=session.notice, capture=session.capture)
                             session.ready.set()
                 proc.wait()
                 with self.lock:
@@ -400,6 +407,7 @@ class _Session:
         if self.proc:
             self.proc.stdin.close()
             self.proc.stdout.close()
+        self.capture = {}
         self.failure = ""
         self.deadline = time.monotonic() + 25
         with (self.directory / "error.log").open("w", encoding="utf8") as error:

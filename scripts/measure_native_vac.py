@@ -20,6 +20,21 @@ def percentiles(values):
     return dict(zip(("p50", "p95", "p99"), np.percentile(values, [50, 95, 99]).tolist()))
 
 
+def capture_clocks(capture):
+    events = np.asarray(capture["events"])
+    device = np.asarray(capture["device_qpc"], dtype=float)
+    # A finite probe can finish partway through the final hardware packet.
+    counts = np.append(np.diff(events[:, 0]), capture["last_packet_frames"])
+    arrived = events[:, 1] + counts / RATE
+    age = (arrived - device) * 1000
+    # Drivers can mark individual timestamps invalid, or supply an unrelated clock.
+    valid = np.isfinite(age) & (age >= 0) & (age < 1000)
+    capture["valid_device_timestamps"] = int(valid.sum())
+    capture["device_first_frame_to_arrival_ms"] = percentiles(age[valid])
+    capture["packet_frames"] = percentiles(counts)
+    return np.where(valid, device, np.nan)
+
+
 def measure(args, directory):
     rows = {d.index: d for d in engine.devices()}
     if args.reader not in vac.endpoints(rows)[1]:
@@ -28,6 +43,7 @@ def measure(args, directory):
     cfg = native_vac.configuration(directory, rows, args.microphone, args.output, args.reference,
                                    args.engine, args.clarity, args.period, 1)
     cfg["live"].update(samples=len(raw), trace=True, stage_timing=args.stage_timing)
+    cfg["live"].update(exclusive_input=args.exclusive_input, capture_period=args.capture_period)
     cfg["stimulus"] = str(directory / "synthetic.f32")
     raw.tofile(cfg["stimulus"])
     file_config = engine.EngineConfig(device="cpu", precision="fp16" if cfg["gpu"] else "int8",
@@ -50,8 +66,10 @@ def measure(args, directory):
         time.sleep(.12)
     source = np.asarray(stats["capture"]["events"])
     callbacks = np.asarray(stats["render"]["events"])
+    device = capture_clocks(stats["capture"])
     if not args.stage_timing:
         stats["capture"].pop("events")
+        stats["capture"].pop("device_qpc")
         stats["render"].pop("events")
         stats.pop("packet_times", None)
         stats.pop("model_times", None)
@@ -66,6 +84,8 @@ def measure(args, directory):
         sent = source[i, 1] + (pos - source[i, 0]) / RATE
         template = gold[pos:pos+length]
         hit = detect(*received, template, sent, with_index=True)
+        if hit["valid"] and np.isfinite(device[i]):
+            hit["device_qpc_to_reader_ms"] = hit["reader_callback_ms"] + (source[i, 1] - device[i]) * 1000
         stages = trace_marker(playback, received, template, sent, hit)
         hit.pop("sample_index", None)
         results.append(dict(clip=path.name, input_seconds=pos/RATE, stages=stages, **hit))
@@ -83,6 +103,8 @@ def measure(args, directory):
             ("queue_publish",packets[:,5]-runs[:,3]))}
     stats.update(wave_error_db=percentiles(errors), worst_wave_error_db=max(errors, default=None),
                  above_error_limit=sum(v > args.max_wave_error_db for v in errors), max_wave_error_db=args.max_wave_error_db)
+    stats["device_qpc_to_reader_ms"] = percentiles([r["device_qpc_to_reader_ms"] for r in results
+                                                   if "device_qpc_to_reader_ms" in r])
     stats.update(inference_ms=percentiles(stats["inference_ms"]), receiving_ms=percentiles(latencies),
                  reader_flags=flags, detected=len(latencies), expected=len(results)-silent,
                  silent_references=silent, markers=results)
@@ -95,6 +117,8 @@ if __name__ == "__main__":
     p.add_argument("--speech", type=Path, action="append", required=True)
     for endpoint in ("microphone", "output", "reader"):
         p.add_argument("--"+endpoint, type=int, required=True)
+    p.add_argument("--exclusive-input", action="store_true", help="Require exclusive 48 kHz microphone access for this run.")
+    p.add_argument("--capture-period", type=int, default=0, help="Microphone period in frames (0 uses the driver minimum).")
     p.add_argument("--period", type=int, choices=(192, 240), default=240)
     p.add_argument("--max-wave-error-db", type=float, default=-30.)
     p.add_argument("--stage-timing", action="store_true", help="Include per-hop DF3, VoxLock, synthesis and output queue timestamps.")
@@ -102,6 +126,8 @@ if __name__ == "__main__":
     p.add_argument("--engine", choices=("cpu", "gpu"), default="cpu")
     p.add_argument("--clarity", action="store_true")
     args = p.parse_args()
+    if not 0 <= args.capture_period <= 480:
+        p.error("Capture period must be 0 to 480 frames")
     if not np.isfinite(args.max_wave_error_db):
         p.error("The waveform error limit must be finite")
     if not 2 <= args.repeat <= 120:

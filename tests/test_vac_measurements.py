@@ -75,3 +75,14 @@ def test_continuous_probe_preserves_spacing_and_bounds_generated_audio():
         assert not raw[pos+len(clip):pos+36480].any()
     with pytest.raises(ValueError, match="15 minutes"):
         probe_signal(["a"], [clip], 1_000_000)
+
+
+def test_capture_timestamp_age_keeps_callback_and_device_clocks_separate():
+    from scripts.measure_native_vac import capture_clocks
+    capture = dict(frames=1500, events=[(0,10.),(480,10.010),(960,10.020),(1440,10.030)],
+                   device_qpc=[9.991,None,11.,10.040], last_packet_frames=480)
+    device = capture_clocks(capture)
+    assert capture["valid_device_timestamps"] == 2
+    assert capture["packet_frames"]["p50"] == 480
+    assert capture["device_first_frame_to_arrival_ms"]["p50"] == pytest.approx(9.5)
+    assert np.isnan(device[1:3]).all()

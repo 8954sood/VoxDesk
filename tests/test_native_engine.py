@@ -100,3 +100,10 @@ def test_short_file_reflection_and_enrollment_alignment(size, config, expected, 
     _, voice = engine._separate_samples(signal, ref, Path(os.environ["VOXDESK_TEST_MODELS"]),
                                         config, output_rate=48000)
     np.testing.assert_allclose(voice[np.linspace(0,size-1,12,dtype=int)], expected, atol=tolerance, rtol=0)
+
+
+def test_exclusive_microphone_requires_boolean_and_defaults_to_shared():
+    assert engine.EngineConfig().checked().exclusive_input is False
+    assert engine.EngineConfig(exclusive_input=True).checked().exclusive_input
+    with pytest.raises(ValueError):
+        engine.EngineConfig(exclusive_input="on").checked()

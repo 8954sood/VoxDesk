@@ -1218,3 +1218,15 @@ def test_optional_noise_selection_only_changes_after_successful_download(desk, a
     wait(app, lambda: w.noise_event is None)
     assert w.config().noise_model == "low_latency" and "실패" in panel.noise_status.text()
     w.settings_dialog.reject()
+
+def test_exclusive_input_round_trips_through_custom_profile(desk, app):
+    window, _, _ = desk
+    assert not window.config().exclusive_input
+    window.open_model_settings()
+    prefs = window.settings_dialog.preferences
+    prefs.preset_select.setCurrentIndex(prefs.preset_select.findData("custom"))
+    prefs.exclusive_input.setChecked(True)
+    prefs.apply()
+    assert window.config().exclusive_input
+    assert Settings.load(window.settings_path).advanced["custom"]["exclusive_input"] is True
+    window.settings_dialog.reject()

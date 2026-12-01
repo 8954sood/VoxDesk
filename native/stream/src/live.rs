@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wasapi::{DeviceEnumerator, Direction, SampleType, TimingMode};
+use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, TimingMode, WaveFormat};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -39,6 +39,8 @@ pub struct Settings {
     pub period: u32,
     #[serde(default)]
     pub capture_period: u32,
+    #[serde(default)]
+    pub exclusive_input: bool,
     #[serde(default)]
     pub trace: bool,
     #[serde(default)]
@@ -68,6 +70,7 @@ impl Settings {
             !self.stage_timing || self.trace,
             "Stage timing requires a synthetic trace"
         );
+        ensure!(self.capture_period <= 480, "Invalid microphone period");
         ensure!((48..=480).contains(&self.period), "Invalid VAC period");
         ensure!(
             self.output
@@ -109,6 +112,11 @@ struct Output {
 #[derive(Default, Serialize)]
 struct Capture {
     pub events: Vec<(usize, f64)>,
+    pub device_qpc: Vec<Option<f64>>,
+    pub last_packet_frames: usize,
+    pub stream_latency_hns: Option<i64>,
+    pub exclusive: bool,
+    pub valid_bits: u16,
     pub frames: usize,
     pub discontinuities: u64,
     pub peak_raw_blocks: usize,
@@ -282,6 +290,125 @@ pub fn endpoint(name: &str, direction: Direction) -> Result<wasapi::Device> {
     }
     result.with_context(|| format!("Missing endpoint {name}"))
 }
+#[derive(Clone, Copy)]
+enum CaptureSample {
+    Float,
+    Int16,
+    Int24,
+    Int32,
+}
+impl CaptureSample {
+    fn from_format(fmt: &WaveFormat) -> Result<Self> {
+        match (fmt.get_subformat()?, fmt.get_bitspersample()) {
+            (SampleType::Float, 32) => Ok(Self::Float),
+            (SampleType::Int, 16) => Ok(Self::Int16),
+            (SampleType::Int, 24) => Ok(Self::Int24),
+            (SampleType::Int, 32) => Ok(Self::Int32),
+            _ => bail!("Unsupported microphone sample format"),
+        }
+    }
+    fn decode(self, b: &[u8]) -> f32 {
+        match self {
+            Self::Float => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            Self::Int16 => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.,
+            Self::Int24 => i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2147483648.,
+            Self::Int32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.,
+        }
+    }
+}
+
+fn exclusive_format(client: &wasapi::AudioClient) -> Result<WaveFormat> {
+    // Try higher precision first. Some USB microphones expose only packed 16-bit PCM.
+    for (bits, valid, kind) in [
+        (32, 32, SampleType::Float),
+        (32, 32, SampleType::Int),
+        (32, 24, SampleType::Int),
+        (24, 24, SampleType::Int),
+        (16, 16, SampleType::Int),
+    ] {
+        for channels in [1, 2] {
+            let request = WaveFormat::new(bits, valid, kind, 48000, channels, None);
+            if let Ok(format) = client.is_supported_exclusive_with_quirks(&request) {
+                return Ok(format);
+            }
+        }
+    }
+    bail!("Microphone does not support native 48 kHz exclusive capture")
+}
+
+struct Microphone {
+    client: wasapi::AudioClient,
+    event: wasapi::Handle,
+    stream: wasapi::AudioCaptureClient,
+    format: WaveFormat,
+    sample: CaptureSample,
+    bytes: Vec<u8>,
+    period: u32,
+}
+
+fn open_microphone(device: &wasapi::Device, exclusive: bool, requested: u32) -> Result<Microphone> {
+    let mut client = device.get_iaudioclient()?;
+    let (format, period) = if exclusive {
+        let format = exclusive_format(&client)?;
+        let (_, min) = client.get_device_period()?;
+        let target = (i64::from(requested) * 10_000_000 / 48000).max(min);
+        let period_hns = client.calculate_aligned_period_near(target, None, &format)?;
+        client.initialize_client(
+            &format,
+            Direction::Capture,
+            StreamMode::EventsExclusive { period_hns },
+            None,
+        )?;
+        (format, client.get_buffer_size()?)
+    } else {
+        let format = client.get_mixformat()?;
+        ensure!(
+            format.get_samplespersec() == 48000,
+            "Capture requires a 48 kHz shared endpoint"
+        );
+        let limits = client.get_shared_mode_engine_period(&format)?;
+        let period = if requested == 0 {
+            limits.min
+        } else {
+            requested
+        };
+        client.initialize_shared_audio_stream(&format, TimingMode::Events, period)?;
+        (format, period)
+    };
+    let sample = CaptureSample::from_format(&format)?;
+    let event = client.set_get_eventhandle()?;
+    let stream = client.get_audiocaptureclient()?;
+    let bytes = vec![0; client.get_buffer_size()? as usize * format.get_blockalign() as usize];
+    client.start_stream()?;
+    Ok(Microphone {
+        client,
+        event,
+        stream,
+        format,
+        period,
+        sample,
+        bytes,
+    })
+}
+
+fn negotiate_capture<T>(
+    exclusive: bool,
+    managed: bool,
+    period: u32,
+    mut open: impl FnMut(bool, u32) -> Result<T>,
+) -> Result<(T, bool, Option<String>)> {
+    match open(exclusive, period) {
+        Ok(stream) => Ok((stream, exclusive, None)),
+        Err(reason) if managed && exclusive => {
+            let stream = open(false, 0).with_context(|| {
+                format!("Shared microphone recovery after exclusive failure ({reason})")
+            })?;
+            Ok((stream, false, Some(reason.to_string())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn capture(
     s: &Settings,
     stimulus: Option<&[f32]>,
@@ -292,32 +419,41 @@ fn capture(
     let _audio_task = AudioTask::register();
     wasapi::initialize_mta().ok()?;
     let device = endpoint(&s.microphone, Direction::Capture)?;
-    let mut ac = device.get_iaudioclient()?;
-    let fmt = ac.get_mixformat()?;
-    ensure!(
-        fmt.get_samplespersec() == 48000
-            && fmt.get_subformat()? == SampleType::Float
-            && fmt.get_bitspersample() == 32,
-        "Capture requires a 48 kHz float shared endpoint"
-    );
-    let periods = ac.get_shared_mode_engine_period(&fmt)?;
-    let period = if s.capture_period == 0 {
-        periods.min
-    } else {
-        s.capture_period
-    };
-    ac.initialize_shared_audio_stream(&fmt, TimingMode::Events, period)?;
-    let bytes_per_frame = fmt.get_blockalign() as usize;
-    let event = ac.set_get_eventhandle()?;
-    let mut bytes = vec![0; ac.get_buffer_size()? as usize * bytes_per_frame];
-    let stream = ac.get_audiocaptureclient()?;
-    let mut rec = Capture {
+    let (mic, exclusive, fallback) = negotiate_capture(
+        s.exclusive_input,
+        s.managed,
+        s.capture_period,
+        |exclusive, period| open_microphone(&device, exclusive, period),
+    )?;
+    let Microphone {
+        client: ac,
+        format,
+        sample,
+        event,
+        stream,
+        mut bytes,
         period,
-        events: Vec::with_capacity(if s.trace {
-            s.samples / period as usize + 128
-        } else {
-            0
-        }),
+    } = mic;
+    let bytes_per_frame = format.get_blockalign() as usize;
+    if s.managed {
+        println!(
+            "{}",
+            serde_json::json!({"capture_opened":true, "exclusive":exclusive,
+            "period_frames":period,"fallback":fallback})
+        );
+    }
+    let trace_packets = if s.trace {
+        s.samples / period as usize + 128
+    } else {
+        0
+    };
+    let mut rec = Capture {
+        device_qpc: Vec::with_capacity(trace_packets),
+        stream_latency_hns: ac.get_stream_latency().ok(),
+        exclusive,
+        valid_bits: format.get_validbitspersample(),
+        period,
+        events: Vec::with_capacity(trace_packets),
         ..Default::default()
     };
     let mut packet = Input {
@@ -328,20 +464,29 @@ fn capture(
         raw: [0.; 480],
     };
     let mut offset = 0;
-    ac.start_stream()?;
     while !stop.load(Ordering::Acquire) && rec.frames < s.limit() {
         event.wait_for_event(1500)?;
         loop {
-            if rec.frames >= s.limit() || stream.get_next_packet_size()?.unwrap_or(0) == 0 {
+            if rec.frames >= s.limit()
+                || (!exclusive && stream.get_next_packet_size()?.unwrap_or(0) == 0)
+            {
                 break;
             }
             let (count, info) = stream.read_from_device(&mut bytes)?;
             let now = clock();
+            if count == 0 {
+                break;
+            }
             let count = count as usize;
             // Common marker clock: arrival minus this packet, identical to the Python control.
             let first = now - count as f64 / 48000.;
             if s.trace {
+                rec.last_packet_frames = count;
                 rec.events.push((rec.frames, first));
+                rec.device_qpc.push(
+                    (!info.flags.timestamp_error && info.timestamp != 0)
+                        .then_some(info.timestamp as f64 / 10_000_000.),
+                );
             }
             if rec.frames != 0 && info.flags.data_discontinuity {
                 rec.discontinuities += 1;
@@ -355,7 +500,8 @@ fn capture(
                 let b = i * bytes_per_frame;
                 let v = match stimulus {
                     Some(x) => x[position],
-                    None => f32::from_le_bytes(bytes[b..b + 4].try_into().unwrap()),
+                    None if info.flags.silent => 0.,
+                    None => sample.decode(&bytes[b..]),
                 };
                 ensure!(v.is_finite(), "Nonfinite input");
                 packet.samples[offset] = v;
@@ -376,6 +522,9 @@ fn capture(
                 }
             }
             rec.frames += count.min(s.limit() - rec.frames);
+            if exclusive {
+                break;
+            }
         }
     }
     ac.stop_stream()?;
@@ -623,6 +772,33 @@ pub fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_managed_exclusive_capture_retries_at_shared_default_period() {
+        for (exclusive, managed) in [(true, true), (true, false), (false, true)] {
+            let mut attempts = Vec::new();
+            let result = negotiate_capture(exclusive, managed, 144, |mode, period| {
+                attempts.push((mode, period));
+                ensure!(attempts.len() > 1, "device busy");
+                Ok(480)
+            });
+            if exclusive && managed {
+                assert_eq!(attempts, [(true, 144), (false, 0)]);
+                assert_eq!(result.unwrap(), (480, false, Some("device busy".into())));
+            } else {
+                assert_eq!(attempts, [(exclusive, 144)]);
+                assert_eq!(result.unwrap_err().to_string(), "device busy");
+            }
+        }
+    }
+
+    #[test]
+    fn native_capture_format_preserves_integer_sign_and_scale() {
+        assert_eq!(CaptureSample::Int16.decode(&[0, 128]), -1.);
+        assert_eq!(CaptureSample::Int24.decode(&[0, 0, 128]), -1.);
+        assert_eq!(CaptureSample::Int24.decode(&[0, 0, 64]), 0.5);
+        assert_eq!(CaptureSample::Int32.decode(&[0, 0, 0, 192]), -0.5);
+        assert_eq!(CaptureSample::Float.decode(&0.125_f32.to_le_bytes()), 0.125);
+    }
     #[test]
     fn managed_capture_requires_vac_disables_synthetic_tracing_and_has_no_time_limit() {
         let mut settings: Settings=serde_json::from_str(r#"{"microphone":"USB microphone","output":"Line Out (Virtual Cable 1)","portaudio":"portaudio.dll","samples":0,"period":240,"managed":true}"#).unwrap();
