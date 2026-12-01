@@ -227,6 +227,8 @@ def record_input(device, duration, cancelled, *, output_rate=api.MODEL_RATE):
 
 class Playback:
     """Independent preview playback. Never dispatches to the live output endpoint."""
+    stream_lock = threading.Lock()
+
     def __init__(self):
         self.epoch = 0
         self.lock = threading.Lock()
@@ -288,7 +290,10 @@ class Playback:
                     with self.lock:
                         if epoch == self.epoch:
                             self.position = end / max(1, length)
-        return play
+        def play_when_available():
+            with self.stream_lock:
+                play()
+        return play_when_available
 
 
 class Preferences(QObject):
@@ -1689,7 +1694,7 @@ class SettingsHub(QDialog):
         self.navigate(page)
 
     def navigate(self, page):
-        if self.profiles.recording and page != self.current_page:
+        if (self.profiles.recording or self.window.cable_event is not None) and page != self.current_page:
             return
         if self.current_page == "profiles" and page != "profiles":
             self.profiles.preview.stop()
@@ -1724,7 +1729,7 @@ class SettingsHub(QDialog):
         if not hasattr(self, "done_btn"):
             return
         self.setup.sync()
-        busy = self.profiles.recording
+        busy = self.profiles.recording or self.window.cable_event is not None
         for key, button in self.nav.items():
             button.setEnabled(not busy or key == self.current_page)
         dirty = self.preferences.dirty()
@@ -1742,6 +1747,8 @@ class SettingsHub(QDialog):
         self.done_btn.setText("나중에 / 메인으로" if deferred else "닫기")
 
     def done(self, code):
+        if self.window.cable_event is not None:
+            return
         if self.profiles.recording:
             self.profiles.status.setText("녹음 또는 가져오기가 끝나면 닫을 수 있어요.")
             return
@@ -2146,10 +2153,10 @@ class MainWindow(QMainWindow):
         parent = self.settings_dialog or self
         reply = QMessageBox.question(
             parent, "VAC Lite 설치",
-            "공식 서버에서 VAC Lite 4.71을 내려받아 설치할까요?\n\n"
-            "VAC Lite는 수익 활동과 관계없는 가정용입니다. Windows 관리자 승인을 거쳐 "
-            "공식 설치 창에서 라이선스와 Install을 확인하세요.\n\n"
-            "설치 후 Windows 기본 재생이 Line 1로 바뀌면 평소 쓰는 헤드폰을 선택하세요.",
+            "공식 서버에서 VAC Lite 4.71을 내려받습니다.<br><br>"
+            f'<a href="{vac.LICENSING}">VAC Lite 이용 조건</a>에 동의하고 드라이버를 추가할까요?<br>'
+            "수익 활동과 관계없는 가정용입니다. Windows 관리자 승인이 필요해요.<br>"
+            "기존 기본 스피커·마이크와 통신 장치를 유지합니다.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
@@ -2163,7 +2170,7 @@ class MainWindow(QMainWindow):
         self.worker.run(("cable", event), lambda: vac.install(
             hwnd, cancel=event.is_set,
             status=lambda message: self.cable_progress.emit(event, message),
-            endpoint_ready=self.cable_endpoints_ready))
+            endpoint_ready=self.cable_endpoints_ready, rescan=self.rescan_installed_cable))
 
     def enable_installed_output_period(self):
         advanced = {**self.settings.advanced, "cable_short_period_default": True}
@@ -2175,6 +2182,14 @@ class MainWindow(QMainWindow):
         self.settings = updated
         if self.settings_dialog is not None:
             self.settings_dialog.preferences.cable_default_changed()
+
+    def rescan_installed_cable(self):
+        # WDM-KS discovery is fixed at Pa_Initialize. This runs only while
+        # setup owns the idle audio UI, after pending preview streams close.
+        with Playback.stream_lock:
+            rows = api.devices(reopen=True)
+        render, capture = vac.endpoints(endpoint_keys(rows))
+        return bool(render and capture and any(vac.is_ks_render(dev) for dev in rows))
 
     def cable_endpoints_ready(self):
         try:
@@ -2608,8 +2623,8 @@ class MainWindow(QMainWindow):
                 return
             self.cable_event = None
             if error is None:
-                if value in ("ready", "reboot"):
-                    self.cable_settings_note = "Windows 기본 재생은 평소 쓰는 헤드폰으로 설정하세요."
+                if value in ("ready", "registered", "reboot"):
+                    self.cable_settings_note = "Windows의 기존 기본 장치를 유지합니다."
                     try:
                         self.enable_installed_output_period()
                     except (OSError, ValueError):
@@ -2623,7 +2638,10 @@ class MainWindow(QMainWindow):
             elif value == "present":
                 self.cable_note = "이미 설치된 VAC를 찾았어요. 장치를 다시 확인할게요."
             elif value == "ready":
-                self.cable_note = "VAC 장치를 확인했어요. 기본 재생은 헤드폰, 게임 마이크는 Line 1을 선택하세요."
+                self.cable_note = "VAC 장치를 확인했어요. 게임 마이크에서 Line 1을 선택하세요."
+            elif value == "registered":
+                self.cable_state = "registered"
+                self.cable_note = "드라이버를 등록했어요. 현재 세션에서 가상 장치를 사용할 수 있는지 Windows 소리 설정에서 확인해 주세요."
             elif value == "reboot":
                 self.cable_restart_required = True
                 self.cable_state = "registered"

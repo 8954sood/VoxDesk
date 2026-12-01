@@ -102,10 +102,14 @@ def _directml_error(exc):
 _device_lock = threading.RLock()
 
 
-def devices(refresh=False):
+def devices(refresh=False, *, reopen=False):
     sd = _sd()
     with _device_lock:
-        if refresh and sys.platform == "win32":
+        if reopen and sys.platform == "win32":
+            if sd._initialized:
+                sd._terminate()
+            sd._initialize()
+        elif refresh and sys.platform == "win32":
             # Sounddevice's bundled Windows DLL exports the host API extension.
             # Only request this when the app has closed its live streams.
             try:

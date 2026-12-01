@@ -814,7 +814,7 @@ def test_new_cable_install_enables_short_period_without_replacing_draft_or_prese
     w.install_cable()
     wait(app, lambda: w.cable_event is None and not w.devices_checking)
     assert w.settings.preset == previous
-    assert "헤드폰" in w.settings_dialog.setup.cable_result.text()
+    assert "기존 기본 장치" in w.settings_dialog.setup.cable_result.text()
     assert prefs.dirty() and prefs.short_output_period.isChecked()
     prefs.apply()
     cfg = w.config()

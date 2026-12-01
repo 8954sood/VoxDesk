@@ -8,11 +8,10 @@ import io
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
 PRODUCT = "https://vac.muzychenko.net/en/download.htm"
@@ -60,30 +59,34 @@ def endpoint_state(render, capture, registered=False):
     return "missing"
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise RuntimeError("VAC Lite 공식 다운로드 주소가 변경됐어요. 공식 페이지를 이용해 주세요.")
-
-
 def _check(cancel):
     if cancel():
         raise Cancelled()
 
 
 def download(*, cancel=lambda: False):
-    req = Request(DOWNLOAD, headers={"User-Agent": "VoxDesk-VAC/1", "Accept-Encoding": "identity"})
-    chunks = bytearray()
-    try:
-        with build_opener(_NoRedirect()).open(req, timeout=12) as source:
-            while len(chunks) <= PACK_BYTES:
-                _check(cancel)
-                block = source.read(min(64 * 1024, PACK_BYTES + 1 - len(chunks)))
-                if not block:
-                    break
-                chunks.extend(block)
-    except (URLError, OSError):
-        raise RuntimeError("VAC Lite를 내려받지 못했어요. 연결을 확인하거나 공식 페이지를 이용해 주세요.") from None
-    payload = bytes(chunks)
+    # Windows' bundled curl uses Schannel, including automatic certificate
+    # chain retrieval on a fresh machine. Never read curlrc or follow redirects.
+    system = c.create_unicode_buffer(32768)
+    if not c.windll.kernel32.GetSystemDirectoryW(system, len(system)):
+        raise c.WinError()
+    with tempfile.TemporaryDirectory(prefix="VoxDesk-download-") as tmp:
+        path = Path(tmp) / "vac.zip"
+        args = [str(Path(system.value) / "curl.exe"), "-q", "--proto", "=https", "--fail",
+                "--silent", "--max-time", "45", "--max-filesize", str(PACK_BYTES),
+                "--output", str(path), DOWNLOAD]
+        with subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+            try:
+                while proc.poll() is None:
+                    _check(cancel)
+                    time.sleep(.1)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait()
+        if proc.returncode or not path.is_file() or path.stat().st_size != PACK_BYTES:
+            raise RuntimeError("VAC Lite를 내려받지 못했어요. 연결을 확인하거나 공식 페이지에서 수동 설치하세요.")
+        payload = path.read_bytes()
     if len(payload) != PACK_BYTES or sha256(payload).hexdigest() != PACK_SHA256:
         raise RuntimeError("VAC Lite 패키지가 검증본과 일치하지 않아요. 설치하지 않았어요.")
     return payload
@@ -235,7 +238,17 @@ class _SHELLEXECUTEINFOW(c.Structure):
                 ("dwHotKey", w.DWORD), ("hIconOrMonitor", w.HANDLE), ("hProcess", w.HANDLE)]
 
 
+def _driver_helper():
+    # Packaged app/voxdesk and source checkout use different build layouts.
+    here = Path(__file__).resolve()
+    packaged = here.parents[2] / "VoxDesk-VAC-Setup.exe"
+    return packaged if here.parents[1].name == "app" else here.parents[1] / "build" / packaged.name
+
+
 def _elevated_setup(path, hwnd):
+    helper = _driver_helper()
+    if not helper.is_file():
+        raise RuntimeError("VAC 드라이버 설치 도구가 없어요. 포터블 ZIP 전체를 압축 해제해 주세요.")
     shell = c.WinDLL("shell32", use_last_error=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
     ole = c.WinDLL("ole32", use_last_error=True)
@@ -250,9 +263,10 @@ def _elevated_setup(path, hwnd):
     entry.fMask = 0x40 | 0x100 | 0x400  # Keep process handle, synchronous shell, no shell error UI.
     entry.hwnd = hwnd
     entry.lpVerb = "runas"
-    entry.lpFile = str(path)
-    entry.lpDirectory = str(path.parent)
-    entry.nShow = 1
+    entry.lpFile = str(helper)
+    entry.lpParameters = subprocess.list2cmdline([str(path.parent)])
+    entry.lpDirectory = str(helper.parent)
+    entry.nShow = 0
     rc = init(None, 0x2 | 0x4)  # COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
     if rc < 0:
         raise RuntimeError("Windows 설치 창을 초기화하지 못했어요.")
@@ -261,7 +275,7 @@ def _elevated_setup(path, hwnd):
             error = c.get_last_error()
             if error == 1223:
                 raise Cancelled()
-            raise RuntimeError(f"VAC Lite 공식 설치 프로그램을 열지 못했어요 (Windows 오류 {error}).")
+            raise RuntimeError(f"VAC Lite 드라이버 설치 도구를 열지 못했어요 (Windows 오류 {error}).")
         if not entry.hProcess:
             raise RuntimeError("설치 프로그램을 추적하지 못했어요. 설치 후 장치를 새로고침하세요.")
         try:
@@ -278,9 +292,10 @@ def _elevated_setup(path, hwnd):
 
 
 def install(hwnd, *, status=lambda _: None, cancel=lambda: False,
-            registered=None, fetch=None, verify=None, launch=None, endpoint_ready=None,
+            registered=None, fetch=None, verify=None, launch=None, endpoint_ready=None, rescan=None,
             settle=time.sleep):
-    """Download in user context; run only the verified vendor setup elevated."""
+    """Allowlist the official package and add its driver with normal UAC."""
+    from .audio_defaults import preserve_defaults
     if not supported():
         raise RuntimeError("VAC Lite 설치는 Windows x64용 VoxDesk에서만 지원해요.")
     registered = registered or driver_registered
@@ -301,19 +316,22 @@ def install(hwnd, *, status=lambda _: None, cancel=lambda: False,
         _check(cancel)
         if endpoint_ready() or registered():
             return "present"
-        status("Windows 관리자 승인을 거쳐 VAC Lite 설치 창에서 라이선스와 Install을 확인해 주세요.")
-        code = launch(exe, hwnd)
-    if code == 1223:
-        raise Cancelled()
-    if code not in (0, 1641, 3010):
-        raise RuntimeError(f"VAC Lite 설치가 완료되지 않았어요 (종료 코드 {code}).")
-    status("설치 프로그램이 종료됐어요. Windows에서 가상 오디오 장치를 확인하는 중…")
-    for attempt in range(8):
-        _check(cancel)
-        if endpoint_ready():
-            return "ready"
-        if attempt < 7:
-            settle(.75)
-    if registered() or code in (1641, 3010):
-        return "reboot"
-    return "not_detected"
+        status("Windows 관리자 승인을 기다리는 중…")
+        with preserve_defaults() as restore:
+            code = launch(exe, hwnd)
+            if code == 1223:
+                raise Cancelled()
+            if code not in (0, 183, 3010):
+                raise RuntimeError(f"VAC 드라이버 설치 실패 (Windows 오류 0x{code & 0xffffffff:08X})")
+            status("가상 오디오 장치와 기존 Windows 기본 장치를 확인하는 중…")
+            for attempt in range(6):
+                restore()
+                if (rescan or endpoint_ready)():
+                    return "ready"
+                if attempt < 5:
+                    settle(1.0)
+            if code == 3010:
+                return "reboot"
+            if registered():
+                return "registered"
+            return "not_detected"

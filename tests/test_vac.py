@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from hashlib import sha256
 import io
 from pathlib import Path
@@ -42,6 +43,8 @@ def archive(*names):
 
 @pytest.fixture
 def pinned(monkeypatch):
+    from voxdesk import audio_defaults
+    monkeypatch.setattr(audio_defaults, 'preserve_defaults', lambda: nullcontext(lambda: None))
     data = archive(vac.INSTALLER, "driver.inf")
     monkeypatch.setattr(vac, "supported", lambda: True)
     monkeypatch.setattr(vac, "PACK_BYTES", len(data))
@@ -124,16 +127,19 @@ def test_official_package_can_be_staged(tmp_path):
     assert (tmp_path / "x64/vrtaucbl.sys").is_file()
 
 
-def test_auto_setup_only_calls_signed_vendor_through_normal_elevation(monkeypatch, tmp_path):
+def test_setup_only_calls_bundled_driver_helper_through_normal_elevation(monkeypatch, tmp_path):
     calls = []
     exe = tmp_path / vac.INSTALLER
+    helper = tmp_path / 'VoxDesk-VAC-Setup.exe'
+    helper.touch()
+    monkeypatch.setattr(vac, '_driver_helper', lambda: helper)
     hwnd = 11
     def execute(ptr):
         entry = ptr._obj
         assert entry.lpVerb == "runas"
-        assert entry.lpFile == str(exe)
+        assert entry.lpFile == str(helper)
         assert entry.hwnd == hwnd
-        assert entry.lpParameters is None and entry.nShow == 1
+        assert entry.lpParameters == vac.subprocess.list2cmdline([str(tmp_path)]) and entry.nShow == 0
         assert entry.lpDirectory == str(tmp_path)
         entry.hProcess = 42
         calls.append("execute")
@@ -161,7 +167,7 @@ def test_zero_exit_is_not_success_without_endpoints_or_pnp(pinned):
                 settle=lambda _: None)
     assert vac.install(0, registered=lambda: False, **base) == "not_detected"
     pnp = iter((False, False, True))
-    assert vac.install(0, registered=lambda: next(pnp), **base) == "reboot"
+    assert vac.install(0, registered=lambda: next(pnp), **base) == "registered"
     audio = iter((False, False, False, True))
     assert vac.install(0, registered=lambda: False, endpoint_ready=lambda: next(audio), **base) == "ready"
 
@@ -169,3 +175,30 @@ def test_zero_exit_is_not_success_without_endpoints_or_pnp(pinned):
 def test_existing_active_pair_short_circuits_before_download(pinned):
     assert vac.install(0, endpoint_ready=lambda: True, registered=lambda: pytest.fail("not needed"),
                       fetch=lambda **kw: pytest.fail("not needed")) == "present"
+
+def test_audio_roles_restore_only_defaults_taken_by_vac():
+    from voxdesk.audio_defaults import displaced
+
+    before = {(0, 0): ("speakers", False), (0, 1): ("headphones", False),
+              (0, 2): ("calls", False), (1, 0): None, (1, 1): ("mic", False)}
+    current = {(0, 0): ("vac-out", True), (0, 1): ("headphones", False),
+               (0, 2): ("new-headset", False), (1, 0): ("vac-in", True), (1, 1): ("vac-in", True)}
+    assert displaced(before, current) == {(0, 0): "speakers", (1, 1): "mic"}
+
+
+def test_defaults_restored_when_driver_setup_fails(monkeypatch):
+    from voxdesk import audio_defaults
+
+    roles = {(0, 0): ("speakers", False), (1, 2): ("headset", False)}
+
+    def set_role(key, identifier):
+        roles[key] = identifier, False
+
+    monkeypatch.setattr(audio_defaults, "audio_roles", lambda: nullcontext((roles.copy, set_role)))
+    monkeypatch.setattr(audio_defaults.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="driver failed"):
+        with audio_defaults.preserve_defaults():
+            roles[(0, 0)] = ("vac-out", True)
+            roles[(1, 2)] = ("user-selected mic", False)
+            raise RuntimeError("driver failed")
+    assert roles == {(0, 0): ("speakers", False), (1, 2): ("user-selected mic", False)}

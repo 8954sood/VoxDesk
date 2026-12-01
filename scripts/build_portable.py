@@ -104,6 +104,9 @@ def main():
     launcher=args.launcher or build/"VoxDesk.exe"
     verify_pe(launcher)
     shutil.copy2(launcher,stage/"VoxDesk.exe")
+    helper = build / "VoxDesk-VAC-Setup.exe"
+    verify_pe(helper)
+    shutil.copy2(helper, stage / helper.name)
     add_uninstaller(stage,args.uninstaller or build/"VoxDesk-Uninstall.exe")
     packages=["CPython "+CPYTHON+" "+digest(embed)]
     packages += [wh[k].name+" "+digest(wh[k]) for k in WHEEL_PINS]

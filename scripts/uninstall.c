@@ -242,6 +242,7 @@ int WINAPI wWinMain(HINSTANCE a,HINSTANCE b,PWSTR cmd,int show) {
     remove_bundle_item(L"runtime",1);
     remove_bundle_item(L"licenses",1);
     remove_bundle_item(L"Diagnostics.cmd",0);
+    remove_bundle_item(L"VoxDesk-VAC-Setup.exe",0);
     remove_bundle_item(L"VoxDesk.exe",0);
     wchar_t residue[CAP];
     if (join(residue,root,L"VoxDesk.exe") && GetFileAttributesW(residue)==INVALID_FILE_ATTRIBUTES)

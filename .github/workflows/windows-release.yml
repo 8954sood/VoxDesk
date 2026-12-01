@@ -73,7 +73,7 @@ jobs:
           Expand-Archive $archive -DestinationPath package
           $env:VOXDESK_DATA_DIR = Join-Path $env:RUNNER_TEMP 'VoxDesk-test'
           $exe = (Resolve-Path package/VoxDesk/VoxDesk.exe).Path
-          if (!(Test-Path package/VoxDesk/VoxDesk-Uninstall.exe) -or (Test-Path package/VoxDesk/Fast.preview)) { throw 'Unexpected edition' }
+          if (!(Test-Path package/VoxDesk/VoxDesk-VAC-Setup.exe) -or !(Test-Path package/VoxDesk/VoxDesk-Uninstall.exe) -or (Test-Path package/VoxDesk/Fast.preview)) { throw 'Unexpected edition' }
           & package/VoxDesk/runtime/python.exe -c "from pathlib import Path; from voxdesk.settings import Settings; from voxdesk.engine import EngineConfig; s=Settings.load(Path(r'$env:VOXDESK_DATA_DIR/settings.json')); c=EngineConfig(**s.advanced[s.preset]); assert c.use_low_latency_denoise and c.device=='cpu' and c.precision=='int8' and c.short_output_period"
           if ($LASTEXITCODE -ne 0) { throw 'Fresh portable does not enable Fast' }
           $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
