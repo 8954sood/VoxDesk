@@ -18,6 +18,8 @@ git push -u origin main
 
 ## Windows 실행 파일 배포
 
+일반 브랜치 푸시는 빌드를 시작하지 않는다. 수동 빌드는 GitHub의 **Actions → Windows portable release → Run workflow**에서 브랜치를 선택해 실행한다. 실행이 성공하면 해당 실행의 `windows-portable` 아티팩트에서 ZIP과 체크섬을 받을 수 있다. GitHub Release 게시는 릴리스 태그를 푸시할 때만 진행한다.
+
 `voxdesk/__init__.py`와 한국어 README의 버전을 맞추고 변경을 main에 푸시한 다음 같은 버전의 태그를 푸시한다. 릴리스 태그는 `vMAJOR.MINOR.PATCH` 형식이며 Fast가 기본인 Windows 포터블 한 개를 게시한다.
 
 ```sh
