@@ -44,7 +44,7 @@ def stylesheet(theme):
 QMainWindow, QDialog {{ background: {c['bg']}; color: {c['text']}; }}
 QLabel {{ color: {c['text']}; }}
 QLabel[uiRole="secondary"] {{ color: {c['subtle']}; }}
-QLabel[uiRole="eyebrow"] {{ color: {c['accent']}; font-size: 10px; font-weight: 650; }}
+QLabel[uiRole="eyebrow"] {{ color: {c['accent']}; font-size: 9pt; font-weight: 650; }}
 QLabel[uiRole="heading"] {{ font-size: 27px; font-weight: 750; }}
 QLabel[uiRole="prompter"] {{ background: {c['raised']}; color: {c['text']}; border-left: 2px solid {c['accent']};
     padding: 9px 11px; font-size: 16px; font-weight: 650; }}
@@ -54,9 +54,9 @@ QLabel[uiRole="state"] {{ background: transparent; border: 1px solid {c['line']}
 QLabel[uiRole="state"][tone="running"] {{ color: {c['mint']}; }}
 QLabel[uiRole="state"][tone="warning"] {{ color: {c['amber']}; }}
 QLabel[uiRole="chip"] {{ background: {c['raised']}; color: {c['subtle']};
-    border-radius: 2px; padding: 5px 8px; font-size: 11px; }}
-QLabel[uiRole="badge"] {{ color: {c['accent']}; font-weight: 700; font-size: 11px; }}
-QLabel[uiRole="caption"] {{ color: {c['dim']}; font-size: 11px; }}
+    border-radius: 2px; padding: 5px 8px; font-size: 9.75pt; }}
+QLabel[uiRole="badge"] {{ color: {c['accent']}; font-weight: 700; font-size: 9.75pt; }}
+QLabel[uiRole="caption"] {{ color: {c['dim']}; font-size: 9.75pt; }}
 QWidget[uiRole="card"] {{ background: {c['surface']}; border-radius: 3px; border: 1px solid {c['line']}; }}
 QWidget[uiRole="monitor"] {{ background: {c['surface']}; border: 1px solid {c['line']};
     border-left: 2px solid {c['line']}; border-radius: 3px; }}
@@ -75,7 +75,7 @@ QScrollBar::handle:vertical:hover {{ background: {c['dim']}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 QWidget[uiRole="hairline"] {{ background: {c['line']}; }}
-QLabel[uiRole="meterMark"], QLabel[uiRole="clock"] {{ color: {c['dim']}; font-size: 10px; }}
+QLabel[uiRole="meterMark"], QLabel[uiRole="clock"] {{ color: {c['dim']}; font-size: 9pt; }}
 QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
     background: {c['raised']}; color: {c['text']}; border: 1px solid {c['line']};
     border-radius: 3px; padding: 5px 10px; min-height: 19px;

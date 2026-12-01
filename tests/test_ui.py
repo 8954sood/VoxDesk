@@ -528,6 +528,7 @@ def test_bundled_pretendard_faces_and_hangul(app):
     from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QRawFont
     assert ui.load_ui_font(app)
     assert QFontInfo(app.font()).family() == "Pretendard"
+    assert QFontInfo(app.font()).pixelSize() >= 14
     for weight in (QFont.Weight.Normal, QFont.Weight.DemiBold, QFont.Weight.Bold):
         font = QFont(app.font())
         font.setWeight(weight)
@@ -536,6 +537,22 @@ def test_bundled_pretendard_faces_and_hangul(app):
         assert all(raw.supportsCharacter(code) for code in (ord("V"), ord("한"), ord("글"), ord("값")))
     styles = QFontDatabase.styles("Pretendard")
     assert "Regular" in styles and "Bold" in styles and "SemiBold" in styles
+
+
+def test_main_controls_reachable_on_short_screen(desk, app):
+    w, _, _ = desk
+    ui.load_ui_font(app)
+    ui.apply_theme(app, "dark")
+    w.resize(520, 380)
+    app.processEvents()
+    assert w.height() == 380
+    from PySide6.QtGui import QFontInfo
+    assert QFontInfo(w.route_detail.font()).pixelSize() >= 13
+    area = w.main_scroll
+    assert area.verticalScrollBar().maximum() > 0
+    assert area.horizontalScrollBar().maximum() == 0
+    area.ensureWidgetVisible(w.file_test)
+    assert area.viewport().rect().contains(w.file_test.mapTo(area.viewport(), w.file_test.rect().center()))
 
 
 def test_settings_one_window_draft_and_shortcuts(desk, app, monkeypatch):

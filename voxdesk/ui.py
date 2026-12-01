@@ -131,6 +131,10 @@ def load_ui_font(app):
             return False
         loaded.append(font_id)
     font = QFont(app.font())
+    if font.pointSizeF() > 0:
+        font.setPointSizeF(max(font.pointSizeF(), 10.5))
+    elif font.pixelSize() > 0:
+        font.setPixelSize(max(font.pixelSize(), 14))
     font.setFamily("Pretendard")
     font.setStyleName("")
     font.setWeight(QFont.Weight.Normal)
@@ -1808,8 +1812,9 @@ class MainWindow(QMainWindow):
         self.main_delay = None
         self.setWindowTitle("VoxDesk")
         self.setWindowIcon(app_icon())
-        self.setMinimumSize(480, 607)
-        self.resize(500, 620)
+        self.setMinimumSize(340, 260)
+        self.resize(520, 620)
+        self._auto_height = self.height()
         self.title_label = title("VoxDesk")
         self.state = visual.label("● 준비", "state")
         brand = QVBoxLayout()
@@ -1954,7 +1959,11 @@ class MainWindow(QMainWindow):
         layout.addLayout(actions)
         layout.addWidget(self.tests_hint)
         layout.addStretch(1)
-        self.setCentralWidget(panel)
+        self.main_scroll = QScrollArea()
+        self.main_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.main_scroll.setWidgetResizable(True)
+        self.main_scroll.setWidget(panel)
+        self.setCentralWidget(self.main_scroll)
         self.guard_controls()
         self.setup_tray()
         self.hooks = NativeHooks(self)
@@ -2445,15 +2454,18 @@ class MainWindow(QMainWindow):
         return handled
 
     def fit_main_layout(self):
-        # Wrapped prerequisite text and the model card appear only when needed.
-        # Reserve space for them rather than squeezing the device controls.
-        minimum = max(607, self.centralWidget().minimumSizeHint().height())
-        previous = self.minimumHeight()
-        if minimum != previous:
-            shrink = minimum < previous and self.height() == previous and not self.isMaximized()
-            self.setMinimumHeight(minimum)
-            if shrink:
-                self.resize(self.width(), max(620, minimum))
+        # Follow content changes until the user chooses a window height.
+        if self.isMaximized() or self.height() != self._auto_height:
+            return
+        panel = self.main_scroll.widget()
+        layout = panel.layout()
+        desired = max(620, layout.heightForWidth(self.width()), panel.minimumSizeHint().height())
+        available = self.screen().availableGeometry().height()
+        frame = max(0, self.frameGeometry().height() - self.height())
+        height = max(self.minimumHeight(), min(desired, available - max(frame, 40)))
+        if height != self.height():
+            self._auto_height = height
+            self.resize(self.width(), height)
 
     def guard_controls(self):
         busy = self.requested or bool(self.busy_mode)
