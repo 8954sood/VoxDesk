@@ -15,7 +15,9 @@ FIFINE USB, RTX 5070 Ti, 실제 VAC Lite Line 1. Fast 8 ms, 추가 버퍼 0, DF3
 
 포터블 Qt 시작 버튼에서 실제 마이크 → Rust DirectML → VAC 경로를 열고, 마이크 테스트에서 원본·분리 48,000샘플씩을 반환한 뒤 중지했다. 빈 설정 디렉터리와 로컬 모델이 설치된 설정 디렉터리에서 포터블 EXE 자체 진단을 각각 실행했다.
 
-### FIFINE 공유·독점 입력과 PortAudio의 22 ms
+### FIFINE 공유·독점 입력 비교 실험과 PortAudio의 22 ms
+
+**2026-12-01 결정.** 마이크 독점 입력은 사용자 설정, 진단 CLI, Rust 캡처 경로에서 제거했다. FIFINE의 패킷 주기를 10 ms에서 3 ms로 줄였지만, 같은 표식을 사용한 두 회차에서 CPU와 DirectML 모두 VAC 수신 p95의 개선 방향이 뒤바뀌었다. 아래 표는 제거 전 측정값이다. 당시 코드는 [실험 커밋 cc33b51](https://github.com/8954sood/VoxDesk/commit/cc33b51c1dd7ead4b554c3fe030d11ff6c00f453)에 보존했다.
 
 같은 마이크를 별도 PortAudio WASAPI 공유 입력으로 열었다. 48 kHz, 호스트 선택 블록 크기(0)에서 지연을 3 ms, 5 ms, 10 ms 또는 장치의 low 값으로 요청해도 보고값은 모두 22 ms였다. 실제 콜백은 480프레임씩 도착했고 회차별 콜백 간격 중앙값은 9.88~10.13 ms였다. 현재 앱은 마이크를 네이티브 이벤트 방식 WASAPI로 열고 VAC 출력에는 PortAudio WDM-KS를 사용한다. WASAPI 재생 전용 폴링은 이 경로에서 실행되지 않는다. 이 PC의 PortAudio에는 ASIO 호스트가 등록돼 있지 않았다.
 
@@ -28,13 +30,17 @@ FIFINE에서 같은 로컬 합성 단어 세 개를 여덟 번씩 주입했다. 
 | DirectML FP16 · 공유 | 52.49 / 58.60 / 59.12 | 67.78 | 24/24 | 72샘플 |
 | DirectML FP16 · 독점 | 52.77 / 58.28 / 59.28 | 55.28 | 24/24 | 72샘플 |
 
-네 회차 모두 입력 불연속, 출력 장치 언더런, 오래된 출력 폐기, 수신기 상태 경고가 0이었다. 파일 분리 파형 대비 최악 상대 RMS 오차는 −73.42 dB였다. 출력 부족 72샘플은 회차당 누적 1.5 ms다. 콜백 기준 p95는 별도 18표식 회차에서 CPU 공유 61.02 / 독점 54.81 ms, DirectML 공유 52.44 / 독점 54.81 ms였다. 짧은 패킷만으로 전체 수신 개선이 반복되지는 않아 공유 입력을 기본값으로 유지한다.
+네 회차 모두 입력 불연속, 출력 장치 언더런, 오래된 출력 폐기, 수신기 상태 경고가 0이었다. 파일 분리 파형 대비 최악 상대 RMS 오차는 −73.42 dB였다. 출력 부족 72샘플은 회차당 누적 1.5 ms다. 콜백 기준 p95는 별도 18표식 회차에서 CPU 공유 61.02 / 독점 54.81 ms, DirectML 공유 52.44 / 독점 54.81 ms였다. 전체 수신 지연 개선이 반복되지 않아 독점 입력 실험을 종료했다. 현재 배포 엔진은 공유 입력만 사용한다.
 
 콜백 기준 시각은 도착 시각에서 패킷 길이를 빼고 패킷 내 표식 위치를 더한다. 장치 시각 기준은 같은 표식에 대해 WASAPI가 제공한 첫 프레임의 유효 QPC를 사용한다. 드라이버가 보고한 첫 프레임에서 앱 도착까지의 중앙값은 공유 약 19.2 ms, 독점 약 0.006 ms였다. 모드에 따라 타임스탬프의 위치가 다를 수 있어 장치 기준 차이를 실제 마이크 ADC의 개선량으로 환산할 수 없다. [WASAPI 캡처 패킷 시각](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
 
 DirectML 독점 입력에서 DF3 연산 p95는 1.21 ms, VoxLock은 4.43 ms였다. 파형 표식 기준 앱 입력에서 출력 콜백까지의 p95는 41.45 ms, 출력 콜백에서 VAC 수신까지는 18.38 ms였다. 구간별 백분위는 서로 다른 표식에서 발생할 수 있다. VAC WDM-KS 출력을 96·120프레임으로 줄인 실험은 각각 0/12 검출, 144프레임은 9/12 검출에 검출분 모두 파형 오차 한도(−30 dB)를 넘었다. VAC 수신기에 96프레임의 공유 주기를 별도로 요청한 DirectML 실험도 p95 51.96 → 52.26 ms였다. 배포 기본 출력은 240프레임(Fast)이다.
 
 VAC 재생 장치 자체도 이벤트 방식 WASAPI 독점 출력으로 시험했다. 240프레임에서는 9/9 검출, p95 54.99 ms였다. 192프레임으로 줄이면 9개 중 5개가 파형 오차 한도를 넘었고, 144프레임에서는 7/9만 검출되며 7개 모두 한도를 넘었다.
+
+이 실험을 재현하려면 별도 작업 트리에서 `cc33b51`의 Rust 엔진과 측정 스크립트를 함께 빌드·사용한다. 아래 수신 명령에서 `--repeat 8`로 공유 입력을 측정한 다음, 같은 명령에 `--exclusive-input`을 추가한다. 이 옵션은 해당 실험 버전에서만 제공한다.
+
+제거 후 새 포터블에서 같은 장치로 단어 세 개를 두 번씩 주입했다. 공유 입력은 두 엔진 모두 480프레임이었다. CPU INT8의 VAC 수신 p95는 54.82 ms, DirectML FP16은 53.04 ms였고 각각 6/6을 검출했다. 입력 불연속, 출력 장치 언더런, 오래된 출력 폐기는 모두 0이었다. 앱 재생 부족은 CPU 0샘플, DirectML 72샘플이었다. 이 짧은 시험은 공유 경로의 동작 확인에 사용했다.
 
 ## 재현 명령
 
@@ -50,7 +56,7 @@ python -m voxdesk.native_vac --list
 python scripts/measure_native_vac.py --microphone $mic --output $vacOut --reader $vacIn --reference ref.wav --speech one.wav --speech two.wav --speech three.wav --engine gpu --period 240 --repeat 4 --stage-timing
 ```
 
-위 수신 명령에서 `--repeat 8`로 공유 입력을 측정한 뒤, 같은 인자에 `--exclusive-input`을 추가해 독점 입력을 측정한다. CPU 대조에는 `--engine cpu`를 사용한다. JSON의 `receiving_ms`가 콜백 기준, `device_qpc_to_reader_ms`가 마이크 장치 시각 기준이다. 진단 명령은 독점 열기 실패를 오류로 반환한다.
+위 명령의 `--repeat 8`은 공유 입력 표식 24개를 측정한다. CPU 대조에는 `--engine cpu`를 사용한다. JSON의 `receiving_ms`는 콜백 기준, `device_qpc_to_reader_ms`는 마이크 장치 시각 기준이다.
 
 포터블에서는 `runtime/python.exe`와 `app/measure_native_vac.py`를 사용한다. 장치 번호는 위 목록에서 선택한다. `--stage-timing`은 합성 입력의 프레임별 DF3, 작업 스레드 대기, VoxLock, 합성·상향 FIR, 출력 큐 등록 시간과 콜백 타임스탬프를 JSON에 기록한다.
 

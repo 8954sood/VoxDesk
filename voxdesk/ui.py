@@ -334,8 +334,6 @@ class Preferences(QObject):
         self.clarity = QCheckBox("음성 선명도 보정")
         self.clarity.setToolTip("비교 샘플 05: 입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다. 끄면 기존 필터를 사용합니다.")
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
-        self.exclusive_input = QCheckBox("마이크 독점 입력")
-        self.exclusive_input.setToolTip("마이크가 지원하는 짧은 주기로 입력을 받습니다. 실행 중에는 다른 앱의 직접 마이크 사용이 제한되며, 독점 연결에 실패하면 같은 마이크를 공유 모드로 엽니다.")
         self.short_output_period = QCheckBox("짧은 VAC 출력 주기")
         self.low_latency_denoise = QCheckBox("저지연 음성 분리")
         self.low_latency_denoise.setToolTip("마이크 소음 억제, 8 ms 청크, 추가 버퍼 0에서 적용해요. 선택한 DeepFilterNet3로 소음을 줄인 뒤, 계산이 끝난 음성을 일찍 합성해요.")
@@ -343,7 +341,7 @@ class Preferences(QObject):
         self.short_output_period.setVisible(sys.platform == "win32")
         self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,
                                  self.input_gain, self.output_gain, self.denoise, self.clarity, self.prewarm,
-                                 self.short_output_period, self.exclusive_input, self.low_latency_denoise)
+                                 self.short_output_period, self.low_latency_denoise)
         self.general = QWidget()
         self.processing = QWidget()
         general = QVBoxLayout(self.general)
@@ -391,7 +389,6 @@ class Preferences(QObject):
             ("추론 청크", self.chunk), ("추가 버퍼", self.buffer),
         ]))
         ev.addWidget(muted("Auto는 CPU를 사용해요. 분리가 끊기면 CPU 또는 균형 프리셋으로 돌아오세요."))
-        ev.addWidget(self.exclusive_input)
         ev.addWidget(self.short_output_period)
         ev.addWidget(self.low_latency_denoise)
         processing.addWidget(engine)
@@ -513,7 +510,6 @@ class Preferences(QObject):
         self.denoise.setChecked(config.denoise)
         self.clarity.setChecked(config.clarity)
         self.prewarm.setChecked(config.prewarm)
-        self.exclusive_input.setChecked(config.exclusive_input)
         self.short_output_period.setChecked(config.short_output_period)
         self.low_latency_denoise.setChecked(config.low_latency_denoise)
 
@@ -536,7 +532,6 @@ class Preferences(QObject):
                    buffer_ms=self.buffer.value(), input_gain_db=self.input_gain.value(),
                    output_gain_db=self.output_gain.value(), denoise=self.denoise.isChecked(),
                    prewarm=self.prewarm.isChecked(), clarity=self.clarity.isChecked(),
-                   exclusive_input=self.exclusive_input.isChecked(),
                    short_output_period=self.short_output_period.isChecked(),
                    low_latency_denoise=self.low_latency_denoise.isChecked())
 
@@ -2344,7 +2339,6 @@ class MainWindow(QMainWindow):
             "input_gain_db": lambda v: type(v) in (int, float) and -24 <= v <= 18,
             "output_gain_db": lambda v: type(v) in (int, float) and -24 <= v <= 18,
             "clarity": lambda v: type(v) is bool,
-            "exclusive_input": lambda v: type(v) is bool,
             "short_output_period": lambda v: type(v) is bool,
             "low_latency_denoise": lambda v: type(v) is bool,
             "denoise": lambda v: type(v) is bool,
@@ -2757,15 +2751,12 @@ class MainWindow(QMainWindow):
         capture = s.get("capture") or {}
         input_label = ""
         if capture.get("period_frames"):
-            mode = "독점" if capture["exclusive"] else "공유"
-            input_label = f"  ·  마이크 {mode} {capture['period_frames']/48:g} ms"
+            input_label = f"  ·  마이크 공유 {capture['period_frames']/48:g} ms"
         self.timing.setText(f"지연 {delay}  ·  {shown_provider}  ·  {self.config().precision.upper()}{input_label}"
                             if status == "running" else "지연 —  ·  추론 엔진 대기")
         self.timing.setToolTip("마이크가 미래 시각을 보고해 콜백 도착 시각과 블록 길이로 입력 시각을 추정했어요. 가상 케이블 수신 지연은 별도예요."
                                if s.get("capture_clock_ahead") else
                                "입력과 출력 장치의 콜백 시각으로 추정한 값입니다. 케이블 수신 지연은 별도예요.")
-        if capture.get("fallback"):
-            self.timing.setToolTip(f"마이크 독점 연결 실패로 공유 모드를 사용합니다. {capture['fallback']}")
         inp, out = self.selected_input(), self.selected_output()
         for combo, device in ((self.input, inp), (self.output, out)):
             label = device.name if device else ""

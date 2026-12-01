@@ -72,6 +72,9 @@ class Settings:
                                (k == "setup_seen" and type(v) is bool) or
                                (k == "config_version" and type(v) is int) or
                                (k not in {"advanced", "setup_seen", "config_version"} and isinstance(v, str)))})
+            for preset in settings.advanced.values():
+                if isinstance(preset, dict):
+                    preset.pop("exclusive_input", None)
             if settings.profile and not ID.fullmatch(settings.profile):
                 settings.profile = ""
             if settings.preset not in {"low", "balanced", "strong", "custom"}:

@@ -43,7 +43,7 @@ def measure(args, directory):
     cfg = native_vac.configuration(directory, rows, args.microphone, args.output, args.reference,
                                    args.engine, args.clarity, args.period, 1)
     cfg["live"].update(samples=len(raw), trace=True, stage_timing=args.stage_timing)
-    cfg["live"].update(exclusive_input=args.exclusive_input, capture_period=args.capture_period)
+    cfg["live"]["capture_period"] = args.capture_period
     cfg["stimulus"] = str(directory / "synthetic.f32")
     raw.tofile(cfg["stimulus"])
     file_config = engine.EngineConfig(device="cpu", precision="fp16" if cfg["gpu"] else "int8",
@@ -117,7 +117,6 @@ if __name__ == "__main__":
     p.add_argument("--speech", type=Path, action="append", required=True)
     for endpoint in ("microphone", "output", "reader"):
         p.add_argument("--"+endpoint, type=int, required=True)
-    p.add_argument("--exclusive-input", action="store_true", help="Require exclusive 48 kHz microphone access for this run.")
     p.add_argument("--capture-period", type=int, default=0, help="Microphone period in frames (0 uses the driver minimum).")
     p.add_argument("--period", type=int, choices=(192, 240), default=240)
     p.add_argument("--max-wave-error-db", type=float, default=-30.)

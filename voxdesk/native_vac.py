@@ -115,7 +115,6 @@ def main():
     parser.add_argument("--output", type=int)
     parser.add_argument("--reference", type=Path, help="Local registration WAV, defaults to the active profile.")
     parser.add_argument("--engine", choices=("cpu", "gpu"), default="cpu")
-    parser.add_argument("--exclusive-input", action="store_true", help="Require exclusive 48 kHz microphone access.")
     parser.add_argument("--clarity", action="store_true")
     parser.add_argument("--seconds", type=int, default=60)
     args = parser.parse_args()
@@ -139,7 +138,6 @@ def main():
         directory = Path(tmp)
         cfg = configuration(directory, rows, args.microphone, args.output, args.reference,
                             args.engine, args.clarity, 240, args.seconds)
-        cfg["live"]["exclusive_input"] = args.exclusive_input
         print(json.dumps(run(directory, cfg), ensure_ascii=False))
 
 
