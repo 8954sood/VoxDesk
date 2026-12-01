@@ -56,7 +56,7 @@ def trace_marker(render, capture, template, sent, hit):
         upstream = emitted["reader_callback_ms"]
         downstream = round(hit["reader_callback_ms"] - upstream, 2)
         if downstream >= 0:
-            result.update(input_to_render_ms=upstream, render_to_reader_ms=downstream)
+            result.update(input_to_render_ms=upstream, render_to_reader_ms=downstream, render_sample=start)
     return result
 
 

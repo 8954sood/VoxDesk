@@ -35,6 +35,31 @@ def capture_clocks(capture):
     return np.where(valid, device, np.nan)
 
 
+def render_queue_timing(sample, spans, packets, callbacks):
+    """Follow the rendered sample back to its model hop, across gaps and partial callbacks."""
+    index = np.searchsorted(spans[:, 0], sample, side="right") - 1
+    if index < 0:
+        return None
+    start, generated, length = spans[index]
+    if sample >= start + length:
+        return None
+    generated += sample - start
+    hop = np.searchsorted(packets[:, 0], generated, side="right")
+    callback = np.searchsorted(callbacks[:, 0], sample)
+    if hop == len(packets) or callback == len(callbacks):
+        return None
+    published = packets[hop, 5]
+    served = callbacks[callback, 1]
+    # A producer can publish after callback entry and still be consumed by that callback.
+    eligible = min(callback, np.searchsorted(callbacks[:, 1], published))
+    opportunity = callbacks[eligible, 1]
+    first_wait = max(0., opportunity - published) * 1000
+    later = (served - opportunity) * 1000
+    return dict(next_callback_ms=first_wait, later_callbacks_ms=later,
+                publish_to_render_ms=first_wait + later,
+                offset_in_hop=int(generated - (packets[hop - 1, 0] if hop else 0)))
+
+
 def measure(args, directory):
     rows = {d.index: d for d in engine.devices()}
     if args.reader not in vac.endpoints(rows)[1]:
@@ -76,6 +101,12 @@ def measure(args, directory):
     playback = (np.fromfile(Path(cfg["result"]).with_suffix(".render.f32"), "f"), callbacks[:, 0], callbacks[:, 1])
     received = (np.concatenate(frames), np.asarray(ends), np.asarray(times))
     results = []
+    if args.stage_timing:
+        spans = np.asarray(stats["render"]["spans"], dtype=np.int64).reshape(-1, 3)
+        packets = np.asarray(stats["packet_times"])
+        runs = np.asarray(stats["model_times"])
+        if len(packets) != len(runs) or not len(runs):
+            raise RuntimeError("Incomplete native stage trace")
     for start, path, speech in markers:
         length = min(8640, len(speech))
         power = gold[start:start+len(speech):16].astype(float)**2
@@ -87,16 +118,22 @@ def measure(args, directory):
         if hit["valid"] and np.isfinite(device[i]):
             hit["device_qpc_to_reader_ms"] = hit["reader_callback_ms"] + (source[i, 1] - device[i]) * 1000
         stages = trace_marker(playback, received, template, sent, hit)
+        if args.stage_timing and "render_sample" in stages:
+            queue = render_queue_timing(stages["render_sample"], spans, packets, callbacks)
+            if queue is not None:
+                stages["queue"] = queue
         hit.pop("sample_index", None)
         results.append(dict(clip=path.name, input_seconds=pos/RATE, stages=stages, **hit))
     latencies = [r["reader_callback_ms"] for r in results if r["valid"]]
     silent = sum(r.get("reason") == "silent_reference" for r in results)
     errors = [r["wave_error_db"] for r in results if r["valid"]]
     if args.stage_timing:
-        packets = np.asarray(stats["packet_times"])
-        runs = np.asarray(stats["model_times"])
-        if len(packets) != len(runs) or not len(runs):
-            raise RuntimeError("Incomplete native stage trace")
+        queues = [r["stages"]["queue"] for r in results if "queue" in r["stages"]]
+        stats["render_queue"] = {"matched": len(queues)}
+        if queues:
+            for key in ("next_callback_ms", "later_callbacks_ms", "publish_to_render_ms", "offset_in_hop"):
+                values = [q[key] for q in queues]
+                stats["render_queue"][key] = dict(mean=float(np.mean(values)), **percentiles(values))
         stats["stage_ms"] = {key: percentiles(interval * 1000) for key, interval in (
             ("df3", packets[:,3]-packets[:,2]), ("worker_wait",packets[:,4]-packets[:,3]),
             ("voxlock",runs[:,2]-runs[:,1]), ("synthesis_and_fir",runs[:,3]-runs[:,2]),

@@ -123,6 +123,9 @@ struct Capture {
 #[derive(Default, Serialize)]
 struct Playout {
     pub events: Vec<(usize, f64)>,
+    /// (render start, generated start, length) for contiguous model audio only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Vec<(usize, usize, usize)>>,
     pub requested: usize,
     pub played: usize,
     pub starved: usize,
@@ -132,6 +135,7 @@ struct Playout {
     pub ending: usize,
     pub peak_queued: usize,
     pub recovered_quiet: usize,
+    pub matched_silence: usize,
 }
 pub struct Render {
     meters: Option<Arc<crate::control::Meters>>,
@@ -143,6 +147,7 @@ pub struct Render {
     ready: bool,
     missing: usize,
     gap_frames: usize,
+    silence_credit: Option<usize>,
     quiet_frames: usize,
     period: u32,
     finished: Arc<AtomicBool>,
@@ -158,6 +163,9 @@ impl Render {
         let frames = dst.len() / channels;
         self.report.requested += frames;
         self.report.underflows += u64::from(underflow);
+        if underflow && let Some(credit) = &mut self.silence_credit {
+            *credit = 0;
+        }
         self.report.peak_queued = self.report.peak_queued.max(self.rx.slots());
         dst.fill(0.);
         let mut n = 0;
@@ -179,8 +187,8 @@ impl Render {
                 } else {
                     0
                 };
-                self.partial = Some(block);
                 self.pos = 0;
+                self.partial = Some(block);
             }
             let block = self.partial.as_ref().unwrap();
             let mut age =
@@ -208,10 +216,32 @@ impl Render {
             // Allow late speech to use only the time already lost to an actual underrun.
             // A separate hard limit still bounds stale output after prolonged loss of service.
             if age > self.age_limit + self.missing.min(9600) as f64 / 48000. {
+                if let Some(credit) = &mut self.silence_credit {
+                    *credit = 0;
+                }
                 self.missing = self.missing.saturating_sub(block.len - self.pos);
                 self.report.stale += block.len - self.pos;
                 self.partial = None;
                 continue;
+            }
+            if let Some(credit) = &mut self.silence_credit
+                && *credit > 0
+                && self.pos == 0
+            {
+                // A short callback already rendered these zeros. Only match them
+                // inside the same uninterrupted, exactly silent run of model hops.
+                if block.pcm[..block.len].iter().any(|&x| x != 0.) {
+                    *credit = 0;
+                } else if self.rx.slots() >= 2 {
+                    // Leave a complete callback here and at least one later audio
+                    // hop in the ring. The final ring slot can be an end marker.
+                    let spare = block.len.saturating_sub(frames - n);
+                    let matched = (*credit).min(spare);
+                    *credit -= matched;
+                    self.pos = matched;
+                    age -= matched as f64 / 48000.;
+                    self.report.matched_silence += matched;
+                }
             }
             if n == 0
                 && let Some(m) = &self.meters
@@ -221,6 +251,14 @@ impl Render {
             }
             self.ready = true;
             let take = (frames - n).min(block.len - self.pos);
+            if let Some(spans) = &mut self.report.spans {
+                let generated = self.report.played
+                    + n
+                    + self.report.stale
+                    + self.report.recovered_quiet
+                    + self.report.matched_silence;
+                spans.push((self.report.requested - frames + n, generated, take));
+            }
             for (v, frame) in block.pcm[self.pos..self.pos + take]
                 .iter()
                 .zip(dst[n * channels..].chunks_exact_mut(channels))
@@ -241,8 +279,17 @@ impl Render {
             self.report.ending += frames - n;
         } else if self.ready {
             self.report.starved += frames - n;
-            // An isolated partial callback is normal for asynchronous endpoints. Only a
-            // contiguous service outage of 20 ms can authorize shortening a later pause.
+            if frames > n
+                && let Some(credit) = &mut self.silence_credit
+            {
+                *credit = if self.gap_frames + frames - n >= 960 || self.missing > 0 || underflow {
+                    0
+                } else {
+                    (*credit + frames - n).min(960)
+                };
+            }
+            // A separate policy handles prolonged stalls, including a later quiet pause
+            // if the delayed speech cannot be served at the original time.
             let previous = self.gap_frames;
             self.gap_frames += frames - n;
             if self.gap_frames >= 960 {
@@ -533,10 +580,14 @@ pub fn run(
         ready: false,
         missing: 0,
         gap_frames: 0,
+        silence_credit: (settings.buffer_ms == 0 && settings.chunk_ms <= 8).then_some(0),
         quiet_frames: 0,
         period: settings.period,
         report: Playout {
             events: Vec::with_capacity(if settings.trace { limit / 48 + 4 } else { 0 }),
+            spans: settings
+                .stage_timing
+                .then(|| Vec::with_capacity(limit / 48 + limit / 384 + 8)),
             ..Default::default()
         },
         trace: settings.trace.then(|| Vec::with_capacity(limit)),
@@ -598,6 +649,7 @@ pub fn run(
                             pcm: [0.; crate::model::MAX_OUTPUT],
                         };
                         packet.pcm[..pcm.len()].copy_from_slice(pcm);
+                        let published = if settings.stage_timing { clock() } else { 0. };
                         send_output
                             .push(packet)
                             .map_err(|_| anyhow::anyhow!("Render ring full; stream stopped"))?;
@@ -612,7 +664,7 @@ pub fn run(
                                 block.df_start,
                                 block.df_end,
                                 taken,
-                                clock(),
+                                published,
                             ));
                         }
                         Ok(())
@@ -702,6 +754,7 @@ mod tests {
             ready: false,
             missing: 0,
             gap_frames: 0,
+            silence_credit: Some(0),
             quiet_frames: 0,
             period: 240,
             finished: Arc::new(AtomicBool::new(false)),
@@ -762,6 +815,7 @@ mod tests {
             ready: false,
             missing: 0,
             gap_frames: 0,
+            silence_credit: Some(0),
             quiet_frames: 0,
             period: 480,
             finished: Arc::new(AtomicBool::new(false)),
@@ -794,10 +848,8 @@ mod tests {
         assert!(produced - state.report.played < 1536);
     }
 
-    #[test]
-    fn ordinary_partial_shortage_cannot_shorten_later_audio() {
-        let (mut tx, rx) = RingBuffer::new(8);
-        let mut state = Render {
+    fn running_fast_render(rx: Consumer<Output>) -> Render {
+        Render {
             meters: None,
             prefill: 0,
             age_limit: 0.0995,
@@ -807,13 +859,20 @@ mod tests {
             ready: true,
             missing: 0,
             gap_frames: 0,
+            silence_credit: Some(0),
             quiet_frames: 0,
             period: 240,
             finished: Arc::new(AtomicBool::new(false)),
             report: Playout::default(),
             trace: None,
             max_trace: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn ordinary_partial_shortage_cannot_shorten_later_audio() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut state = running_fast_render(rx);
         state.fill_at(&mut [0.; 240], 1, false, 0.055);
         assert_eq!(state.missing, 0);
         let mut voice = [0.; crate::model::MAX_OUTPUT];
@@ -844,6 +903,44 @@ mod tests {
     }
 
     #[test]
+    fn short_silence_gap_only_matches_exact_zeros_with_spare_audio() {
+        for (blocks, level, expected) in [(3, 0., 144), (2, 0., 0), (3, 1e-12, 0)] {
+            let (mut tx, rx) = RingBuffer::new(8);
+            let mut state = running_fast_render(rx);
+            state.report.spans = Some(Vec::new());
+            let mut dst = [0.; 240];
+            state.fill_at(&mut dst, 1, false, 0.020);
+            for hop in 0..blocks {
+                let mut pcm = [0.; crate::model::MAX_OUTPUT];
+                if hop == 0 {
+                    pcm[40] = level;
+                } else {
+                    pcm[..384].fill(0.25);
+                }
+                assert!(
+                    tx.push(Output {
+                        first: 0.,
+                        len: 384,
+                        pcm
+                    })
+                    .is_ok()
+                );
+            }
+            state.fill_at(&mut dst, 1, false, 0.025);
+            assert_eq!(dst[40], level);
+            state.fill_at(&mut dst, 1, false, 0.030);
+            assert_eq!(dst.iter().position(|&x| x == 0.25), Some(144 - expected));
+            assert_eq!(state.report.matched_silence, expected);
+            assert_eq!(state.report.starved, 240);
+            assert_eq!(state.report.stale, 0);
+            assert_eq!(
+                state.report.spans.as_ref().unwrap()[0],
+                (240, expected, 240)
+            );
+        }
+    }
+
+    #[test]
     fn voiced_samples_survive_a_150ms_stall_and_latency_recovers_in_quiet_audio() {
         let (mut tx, rx) = RingBuffer::new(20);
         let mut state = Render {
@@ -856,6 +953,7 @@ mod tests {
             ready: false,
             missing: 0,
             gap_frames: 0,
+            silence_credit: Some(0),
             quiet_frames: 0,
             period: 240,
             finished: Arc::new(AtomicBool::new(false)),

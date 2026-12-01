@@ -86,3 +86,16 @@ def test_capture_timestamp_age_keeps_callback_and_device_clocks_separate():
     assert capture["packet_frames"]["p50"] == 480
     assert capture["device_first_frame_to_arrival_ms"]["p50"] == pytest.approx(9.5)
     assert np.isnan(device[1:3]).all()
+
+
+def test_queue_timing_tracks_rendered_samples_across_padding_and_discarded_audio():
+    from scripts.measure_native_vac import render_queue_timing
+    spans = np.array([(5, 0, 3), (10, 3, 5), (15, 12, 2)])
+    packets = np.array([(8, 0, 0, 0, 0, .998), (16, 0, 0, 0, 0, 1.012)])
+    callbacks = np.array([(4, 1.), (9, 1.005), (14, 1.010), (19, 1.015)])
+    for gap in [0, 8, 9, 17]:
+        assert render_queue_timing(gap, spans, packets, callbacks) is None
+    timing = render_queue_timing(12, spans, packets, callbacks)
+    assert timing == pytest.approx(dict(next_callback_ms=2., later_callbacks_ms=10.,
+                                        publish_to_render_ms=12., offset_in_hop=5))
+    assert render_queue_timing(15, spans, packets, callbacks)["offset_in_hop"] == 4
