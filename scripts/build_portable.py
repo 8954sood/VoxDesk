@@ -105,6 +105,7 @@ def main():
     shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll"))
     shutil.copy2(ROOT/"scripts"/"run.py",app/"run.py")
     shutil.copy2(ROOT/"scripts"/"measure_cable.py",app/"measure_cable.py")
+    shutil.copy2(ROOT/"scripts"/"stage_timing.py",app/"stage_timing.py")
     shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
     add_native_stream(stage, build)

@@ -167,6 +167,19 @@ def cpu_reference(raw, voice, args, cfg):
 
 
 def measure(args):
+    if getattr(args, "stage_timing", False):
+        if not getattr(args, "trace_render", False) or args.microphone is None:
+            raise ValueError("Stage timing needs --trace-render and --microphone.")
+        if __package__:
+            from .stage_timing import StageTiming
+        else:
+            from stage_timing import StageTiming
+        with StageTiming() as trace:
+            return _measure(args, trace)
+    return _measure(args)
+
+
+def _measure(args, stage_trace=None):
     import sounddevice as sd
     devices = {d.index: d for d in engine.devices()}
     out, reader = devices[args.output], devices[args.reader]
@@ -185,6 +198,8 @@ def measure(args):
         raise ValueError("CPU reference and live stimulus have different lengths.")
     live = engine.LiveEngine(args.models)
     pipe, _ = live._prepare_pipeline(voice, cfg, live._generation)
+    if stage_trace is not None:
+        stage_trace.instrument(pipe)
     window_seconds = getattr(args, "window_seconds", None)
     checkpoints = []
     inference_intervals = []
@@ -266,6 +281,8 @@ def measure(args):
             hit["stages"] = (trace_marker(render, (wave, positions, arrivals), template, sent, hit)
                              if render is not None else {"render_match": False, "reason": "no_render_callbacks"})
             hit.pop("sample_index", None)
+        if stage_trace is not None:
+            hit["source_sample"] = pos
         results.append(dict(clip=path.name, input_seconds=round(pos / RATE, 4), **hit))
     valid = [r["reader_callback_ms"] for r in results if r and r["valid"]]
     silent = sum(r.get("reason") == "silent_reference" for r in results)
@@ -286,6 +303,8 @@ def measure(args):
             window["losses"] = {key: current[key] - previous[key] for key in loss_fields}
             previous = current
         window_report = {"window_seconds": window_seconds, "latency_windows": by_time}
+    if stage_trace is not None:
+        window_report["stage_timing"] = stage_trace.report(results, sent_positions, sent_times, len(raw))
     return {**window_report,
             "duration_s": len(raw) / RATE, "output": out.name, "reader": reader.name, "engine_requested": args.engine,
             "input_clock": microphone.name if microphone else "10 ms timer",
@@ -369,6 +388,7 @@ if __name__ == "__main__":
     parser.add_argument("--clarity", action="store_true", help="Enable the clarity filter in both the live path and file reference.")
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--repeat", type=int, default=6)
+    parser.add_argument("--stage-timing", action="store_true", help="Trace Fast GUI processing stages by sample position.")
     parser.add_argument("--trace-render", action="store_true", help="Match each marker at the render callback and at the receiving endpoint.")
     parser.add_argument("--window-seconds", type=int,
                         help="Apply the receiving p95 limit to every interval as well as the entire run.")
