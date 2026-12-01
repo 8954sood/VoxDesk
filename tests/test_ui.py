@@ -1174,28 +1174,20 @@ def test_file_test_selects_any_registered_profile_without_changing_main(desk, ap
     assert d.file_reference() == external and d.go.isEnabled()
     d.reject()
 
-def test_fresh_vac_selection_and_saved_vb_selection_when_both_are_installed(desk, app):
+def test_only_vac_can_be_selected_with_an_unsupported_saved_output(desk, app):
     window, _, rows = desk
-    rows.extend([
-        api.Device(15, "Output (VB-Audio Point)", 0, 16, "Windows WDM-KS", 48000),
-        api.Device(16, "Line Out (Virtual Cable 1)", 0, 2, "Windows WDM-KS", 48000),
-        api.Device(17, "CABLE Output (VB-Audio Virtual Cable)", 2, 0, "Windows WASAPI", 48000),
-    ])
+    old = api.Device(15, "Output (VB-Audio Point)", 0, 16, "Windows WDM-KS", 48000)
+    rows.extend([old, api.Device(16, "Line Out (Virtual Cable 1)", 0, 2, "Windows WDM-KS", 48000)])
     window.settings.output_device = ""
     window.refresh_devices()
     wait(app, lambda: not window.devices_checking)
     assert window.selected_output().index == 16
-    assert not window.output_blocker()
-    keys = ui.endpoint_keys(rows)
-    saved = next(k for k, d in keys.items() if d.index == 15)
-    window.output.setCurrentIndex(window.output.findData(saved))
+    saved = next(k for k, d in ui.endpoint_keys(rows).items() if d.index == 15)
+    window.settings.output_device = saved
     window.refresh_devices()
     wait(app, lambda: not window.devices_checking)
-    assert window.selected_output().index == 15 and not window.output_blocker()
-    rows[:] = [d for d in rows if d.index != 17]
-    window.refresh_devices()
-    wait(app, lambda: not window.devices_checking)
-    assert window.output_blocker()  # The VAC reader cannot complete a VB-CABLE route.
+    assert window.output.findData(saved) < 0
+    assert window.selected_output() is None and window.output_blocker()
 
 
 def test_optional_noise_selection_only_changes_after_successful_download(desk, app, monkeypatch):

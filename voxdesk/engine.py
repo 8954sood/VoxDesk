@@ -21,6 +21,9 @@ from .deepfilter import DeepFilterNet3, DELAYS, HOP as DF_HOP, synthesis_advance
 from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT, FAST_SYNTHESIS_ADVANCE, LOW_LATENCY_SYNTHESIS_ADVANCE
 
 
+VIRTUAL_DEVICE = re.compile(r"cable|vb.audio|voicemeeter|virtual|loopback|blackhole|vac\b|"
+                     r"stereo mix|monitor of|소나.*가상|가상|스테레오 믹스", re.I)
+
 @dataclass(frozen=True)
 class Device:
     index: int
@@ -124,9 +127,7 @@ def devices(refresh=False, *, reopen=False):
 
 
 def _ks_render_period(name):
-    if name.casefold().endswith("(vb-audio point)"):
-        return 96
-    if re.search(r"\(virtual cable \d+\)$", name, re.I):
+    if re.search(r"\(virtual cable 1\)$", name, re.I):
         return 240
     return None
 
@@ -583,7 +584,7 @@ class _Pipeline:
                     else:
                         w = np.interp(np.linspace(0, n-1, frames), np.arange(n), buf)
                     if not short:
-                        outdata[:] = w[:,None]  # VB-CABLE is often stereo.
+                        outdata[:] = w[:,None]
                         self.rendered_samples += frames
                     delivered = True
                     self.played_samples += n
@@ -702,11 +703,15 @@ class _Pipeline:
         """Use the low-period shared output for supported low-latency configurations."""
         if backend not in ("auto", "portaudio", "wasapi"):
             raise ValueError("Unknown output backend")
+        if sys.platform == "win32":
+            from . import vac
+            if not vac.is_render(outlet):
+                raise ValueError("VAC Line 1 출력을 선택해 주세요.")
         sd = _sd()
         callback = callback or self.playout
         if "WDM-KS" in outlet.api.upper():
             if backend == "wasapi":
-                raise ValueError("WASAPI 출력을 사용하려면 CABLE Input을 선택해 주세요.")
+                raise ValueError("VAC Line 1의 WASAPI 출력을 선택해 주세요.")
             # The PortAudio KS backend may return unusable DAC timestamps.
             # Estimate DAC lead from the negotiated stream latency in the callback clock.
             period = _ks_render_period(outlet.name)
@@ -717,30 +722,12 @@ class _Pipeline:
                 now = time.perf_counter()
                 callback(data, frames, SimpleNamespace(currentTime=now, outputBufferDacTime=now + lead), status)
             channels = min(outlet.outputs, 2)
-            if self.cfg.use_low_latency_denoise and self.cfg.device == "gpu" and self.cfg.precision == "fp32":
-                from . import vbcable
-                if vbcable.is_ks_render(outlet):
-                    connected = {d.index: d for d in devices()}
-                    _, capture = vbcable.endpoints(connected)
-                    if len(capture) == 1 and connected[capture[0]].inputs == 1:
-                        channels = 1
             args = dict(device=outlet.index, callback=render, samplerate=RATE, blocksize=0,
                         dtype="float32", latency=lead)
-            fallback = ""
-            try:
-                stream = sd.OutputStream(channels=channels, **args)
-            except Exception as exc:
-                if channels != 1 or outlet.outputs < 2:
-                    raise
-                channels = 2
-                fallback = f"모노 출력을 열 수 없어 같은 장치의 스테레오 출력을 사용합니다. {exc}"
-                stream = sd.OutputStream(channels=channels, **args)
+            stream = sd.OutputStream(channels=channels, **args)
             lead = float(stream.latency)
             self.output_backend = {"backend": "WDM-KS", "channels": channels, "requested_frames": period, "stream_latency_s": lead,
                                    "clock": "callback + reported output latency"}
-            if fallback:
-                self.output_backend["fallback_reason"] = fallback
-                self.notice = f"{self.notice} / {fallback}" if self.notice else fallback
             return stream
         cfg = self.cfg
         cpu = cfg.device != "gpu"
@@ -753,10 +740,9 @@ class _Pipeline:
                 from .wasapi import SharedOutput
                 # VAC Lite advertises a 1 ms shared period that can distort
                 # the signal with its default cable interrupt interval.
-                vac = outlet.name.casefold().endswith("(virtual audio cable)")
                 output = SharedOutput(name=outlet.name, samplerate=RATE,
                     channels=min(outlet.outputs,2),callback=callback,on_error=self.fail,
-                    period_frames=240 if vac else 0, target_periods=1 if vac else 2)
+                    period_frames=240, target_periods=1)
                 self.output_backend = output.info
                 return output
             except (OSError, ValueError, TimeoutError) as exc:
@@ -982,8 +968,10 @@ class LiveEngine:
                 raise ValueError("물리 마이크와 별도의 가상 출력 장치를 선택해 주세요.")
             if expected is not None and (i.name, i.api, o.name, o.api) != tuple(expected):
                 raise ValueError("장치 목록이 바뀌었습니다. 새로 고친 다음 다시 선택해 주세요.")
-            if sys.platform == "win32" and "cable output" in i.name.casefold():
-                raise ValueError("CABLE Output은 입력 마이크가 아닙니다. 물리 마이크를 선택해 주세요.")
+            if sys.platform == "win32":
+                from . import vac
+                if not vac.is_render(o) or VIRTUAL_DEVICE.search(i.name):
+                    raise ValueError("물리 마이크와 VAC Line 1 출력을 선택해 주세요.")
             reference = prepare_reference(reference_paths)
             p, model = self._prepare_pipeline(reference, config, epoch)
             with self._lock:

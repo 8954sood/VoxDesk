@@ -174,7 +174,7 @@ class TestPipeline(unittest.TestCase):
             started.set()
             release.wait(3)
             return FakeModel()
-        devs=[engine.Device(3,"mic",1,0,"api",RATE),engine.Device(8,"out",0,2,"api",RATE)]
+        devs=[engine.Device(3,"mic",1,0,"api",RATE),engine.Device(8,"Line 1 (Virtual Audio Cable)",0,2,"Windows WASAPI",RATE)]
         with patch.object(engine,"devices",return_value=devs), patch.object(engine,"prepare_reference",return_value=np.ones(48000,np.float32)), patch.object(engine,"create_model",side_effect=model), patch.object(engine._Pipeline,"open") as op:
             th=threading.Thread(target=app.start,args=(3,8,[],engine.EngineConfig()))
             th.start()

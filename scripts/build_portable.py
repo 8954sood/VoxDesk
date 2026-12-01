@@ -22,7 +22,7 @@ def explode(path,dest):
             if addr.is_absolute() or ".." in addr.parts or "\\" in name:
                 raise ValueError(f"Unsafe zip member {name}")
         z.extractall(dest)
-def verify_pe(path):
+def verify_pe(path, subsystem=2):
     with path.open("rb") as f:
         assert f.read(2)==b"MZ",path
         f.seek(0x3c)
@@ -31,7 +31,7 @@ def verify_pe(path):
         assert f.read(4)==b"PE\0\0",path
         assert int.from_bytes(f.read(2),"little")==0x8664,path
         f.seek(off+24+68)
-        assert int.from_bytes(f.read(2),"little")==2,path
+        assert int.from_bytes(f.read(2),"little")==subsystem,path
 def finalize_portable(stage, dest):
     manifest=stage/"SHA256SUMS.txt"
     manifest.write_text("".join(f"{digest(f)}  {f.relative_to(stage).as_posix()}\n"
@@ -48,6 +48,14 @@ def finalize_portable(stage, dest):
             raise RuntimeError("Missing portable uninstaller")
         err=z.testzip()
         if err:raise RuntimeError(f"Archive CRC failed for {err}")
+
+def add_native_stream(stage, build):
+    native = build / "voxdesk-stream.exe"
+    verify_pe(native, subsystem=3)
+    shutil.copy2(native, stage / "app" / "voxdesk" / native.name)
+    shutil.copy2(build / "native-stream-licenses.txt", stage / "licenses")
+    shutil.copy2(ROOT / "scripts" / "measure_native_vac.py", stage / "app")
+
 
 def add_uninstaller(stage, uninstaller):
     verify_pe(uninstaller)
@@ -99,6 +107,7 @@ def main():
     shutil.copy2(ROOT/"scripts"/"measure_cable.py",app/"measure_cable.py")
     shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
+    add_native_stream(stage, build)
     shutil.copy2(ROOT/"README.ko.md",stage/"README.ko.md")
     (stage/"Diagnostics.cmd").write_bytes(b'@echo off\r\nstart "" /wait "%~dp0VoxDesk.exe" --self-test\r\nif errorlevel 1 ( type "%LOCALAPPDATA%\\VoxDesk\\startup-error.log" ) else ( type "%LOCALAPPDATA%\\VoxDesk\\diagnostics.json" )\r\npause\r\n')
     launcher=args.launcher or build/"VoxDesk.exe"

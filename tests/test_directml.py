@@ -88,7 +88,7 @@ def live(monkeypatch):
         InputStream=AudioStream, OutputStream=AudioStream, WasapiSettings=lambda **_: None))
     monkeypatch.setattr(engine, "devices", lambda **_: [
         engine.Device(1, "mic", 1, 0, "host", engine.RATE),
-        engine.Device(2, "cable", 0, 2, "host", engine.RATE),
+        engine.Device(2, "Line 1 (Virtual Audio Cable)", 0, 2, "Windows WASAPI", engine.RATE),
     ])
     monkeypatch.setattr(engine, "prepare_reference", lambda _: voice())
     try:

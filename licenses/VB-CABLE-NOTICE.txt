@@ -1,6 +1,0 @@
-VB-CABLE is a VB-Audio Software product (Vincent Burel).
-Official source: https://vb-audio.com/Cable/
-VB-CABLE is donationware; contributions are welcome.
-Licensing and donation information: https://vb-audio.com/Services/licensing.htm
-
-VoxDesk does not contain VB-CABLE's installer, driver, or audio assets.

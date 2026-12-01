@@ -24,14 +24,13 @@ from PySide6.QtWidgets import (
 import soxr
 
 from . import engine as api
-from . import vac, vbcable, visual
+from . import vac, visual
 from .model_store import Cancelled, DeepFilterStore, ModelStore
 from .profiles import TARGET_SECONDS, ProfileStore, load_audio, mono16, validate_voice, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
 
 PRESET_NAMES = {"low": "저지연", "balanced": "균형", "strong": "강력한 분리", "custom": "사용자 설정"}
-VIRTUAL = re.compile(r"cable|vb.audio|voicemeeter|virtual|loopback|blackhole|vac\b|"
-                     r"stereo mix|monitor of|소나.*가상|가상|스테레오 믹스", re.I)
+VIRTUAL = api.VIRTUAL_DEVICE
 _48K = 48_000
 SOUND_FILES = "오디오 (*.wav *.flac *.mp3 *.ogg *.aiff *.aif);;모든 파일 (*)"
 HOTKEY_ID = 0x32B1
@@ -2273,7 +2272,7 @@ class MainWindow(QMainWindow):
 
     def selected_output(self):
         d = self.device_map.get(self.output.currentData())
-        if not self.devices_failed and d and d.outputs > 0 and VIRTUAL.search(d.name):
+        if not self.devices_failed and d and vac.is_render(d):
             return d
         return None
 
@@ -2402,18 +2401,14 @@ class MainWindow(QMainWindow):
             return "가상 마이크 설치가 끝날 때까지 기다려 주세요."
         out = self.selected_output()
         if out:
-            for cable in (vac, vbcable):
-                render, capture = cable.endpoints(self.device_map)
-                if self.output.currentData() in render or cable.is_ks_render(out):
-                    if not capture:
-                        return "가상 마이크의 녹음 장치가 연결되지 않았어요. Windows 소리 설정을 확인하세요."
-                    break
+            if not vac.endpoints(self.device_map)[1]:
+                return "VAC 가상 마이크의 녹음 장치가 연결되지 않았어요. Windows 소리 설정을 확인하세요."
             return ""
         if self.cable_restart_required:
             return "가상 마이크를 사용하려면 PC를 다시 시작하세요."
         if out or self.cable_state == "registered":
             return "가상 마이크가 연결되지 않았어요. 설정 → 음성 처리에서 상태를 확인하세요."
-        if any(d.outputs > 0 and VIRTUAL.search(d.name) for d in self.device_map.values()):
+        if any(vac.is_render(d) for d in self.device_map.values()):
             return "연결된 장치를 가상 출력에서 선택하세요."
         return "설정 → 음성 처리에서 가상 마이크를 준비하세요."
 
@@ -2677,7 +2672,7 @@ class MainWindow(QMainWindow):
             self.device_map = endpoint_keys(rows)
             ins = [(d.name, k) for k, d in self.device_map.items() if d.inputs > 0 and not VIRTUAL.search(d.name)]
             outs = [(f"{d.name} · WDM-KS" if "WDM-KS" in d.api.upper() else d.name, k)
-                    for k, d in self.device_map.items() if d.outputs > 0 and VIRTUAL.search(d.name)]
+                    for k, d in self.device_map.items() if vac.is_render(d)]
             outs.sort(key=lambda row: (not vac.is_ks_render(self.device_map[row[1]]), row[0].casefold()))
             in_prev = self.settings.input_device
             out_prev = self.settings.output_device
@@ -2765,16 +2760,8 @@ class MainWindow(QMainWindow):
                 combo.setToolTip(label)
         self.route_hint.setText("내 마이크  →  음성 분리  →  가상 마이크" if inp and out else
                                 "내 마이크  →  음성 분리  →  출력 연결 필요")
-        render, capture = vbcable.endpoints(self.device_map)
-        if (out and capture and
-                (any(self.device_map[key] is out for key in render) or vbcable.is_ks_render(out))):
-            self.route_detail.setText("Discord 입력에서 CABLE Output을 선택하세요.")
-        elif out and self.output.currentData() in vac.endpoints(self.device_map)[0]:
+        if out and vac.is_render(out):
             self.route_detail.setText("Discord·게임 입력에서 Line 1 (Virtual Audio Cable)을 선택하세요.")
-        elif out and (line := re.search(r"\(virtual cable (\d+)\)$", out.name, re.I)):
-            self.route_detail.setText(f"Discord·게임 입력에서 Line {line[1]} (Virtual Audio Cable)을 선택하세요.")
-        elif out:
-            self.route_detail.setText("Discord·게임에서는 연결한 가상 장치의 녹음 쪽을 선택하세요.")
         else:
             self.route_detail.setText("설정 → 음성 처리에서 가상 마이크를 준비하세요. 파일 테스트에는 필요 없어요.")
         error = self.last_ui_error or (s.get("error") if status in {"error", "recovering"} else "")

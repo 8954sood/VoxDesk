@@ -37,6 +37,11 @@ def is_ks_render(device):
             device.name.casefold().endswith("(virtual cable 1)"))
 
 
+def is_render(device):
+    return is_ks_render(device) or ("WASAPI" in device.api.upper() and device.outputs > 0
+                                    and bool(_LINE.fullmatch(device.name.strip())))
+
+
 def endpoints(devices):
     """Match the first VAC line in each WASAPI direction."""
     render, capture = [], []

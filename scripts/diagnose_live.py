@@ -65,6 +65,9 @@ def paced(model, ref, cfg, raw, seconds, callback_ms=10, simulate_ms=None):
 def hardware(model, ref, cfg, seconds, inlet, outlet, backend="auto"):
     p = engine._Pipeline(model, ref, cfg)
     rows = {d.index:d for d in engine.devices()}
+    from voxdesk import vac
+    if not vac.is_render(rows[outlet]):
+        raise ValueError('Select a VAC Line 1 output')
     try:
         p.open(rows[inlet], rows[outlet],output_backend=backend)
         p.armed = True
@@ -121,6 +124,9 @@ def managed_live(models, references, cfg, seconds, inlet, outlet, backend="auto"
     latency_history = []
     try:
         if monitor is not None:
+            from voxdesk import vac
+            if monitor not in vac.endpoints({d.index:d for d in engine.devices()})[1]:
+                raise ValueError("Select a VAC Line 1 recording endpoint")
             sd = engine._sd()
             extra = sd.WasapiSettings(exclusive=False,auto_convert=True) if sys.platform == 'win32' else None
             def listen(x,n,t,status):
@@ -189,7 +195,7 @@ def correlation_delay(a, b, max_ms=250, offset_ms=0.):
 
 
 def cable(model, ref, cfg, raw, seconds, outlet, monitor, backend="auto",save_audio_dir=None):
-    """WAV -> real model -> actual WASAPI output -> CABLE Output capture."""
+    """WAV -> real model -> actual WASAPI output -> VAC Line 1 capture capture."""
     if not 1 <= seconds <= 19:
         raise ValueError('cable capture duration must be 1..19 seconds')
     sd = engine._sd()
@@ -216,6 +222,9 @@ def cable(model, ref, cfg, raw, seconds, outlet, monitor, backend="auto",save_au
     listener = None
     try:
         rows = {d.index:d for d in engine.devices()}
+        from voxdesk import vac
+        if not vac.is_render(rows[outlet]) or monitor not in vac.endpoints(rows)[1]:
+            raise ValueError("Select the VAC Line 1 render and recording endpoints")
         p.audio_out = p.open_output(rows[outlet],callback=render,backend=backend)
         listener = sd.InputStream(device=monitor,channels=1,callback=listen,**opts)
         p.worker = threading.Thread(target=p.process,daemon=True)
@@ -251,7 +260,7 @@ def cable(model, ref, cfg, raw, seconds, outlet, monitor, backend="auto",save_au
             save_audio_dir.mkdir(parents=True,exist_ok=True)
             for label,values in (('source',a),('rendered',y),('captured',z)):
                 sf.write(save_audio_dir/f'{backend}-{label}.wav',values,engine.RATE,subtype='FLOAT')
-        result['transport'] = 'local WAV -> model -> CABLE Input -> CABLE Output; not an acoustic mic measurement'
+        result['transport'] = 'local WAV -> model -> VAC Line 1 render -> VAC Line 1 capture; not an acoustic mic measurement'
         return result
     finally:
         p.close()
@@ -333,9 +342,9 @@ def main(argv=None):
     ap.add_argument('--save-audio-dir', type=Path, help='explicitly save local CPU/GPU file outputs')
     ap.add_argument('--inlet', type=int)
     ap.add_argument('--outlet', type=int)
-    ap.add_argument('--monitor', type=int, help='CABLE Output input device, for cable mode')
+    ap.add_argument('--monitor', type=int, help='VAC Line 1 capture input device, for cable mode')
     ap.add_argument('--measure-tracks', action='store_true',
-                    help='correlate up to 10 s of microphone, render and CABLE Output in memory')
+                    help='correlate up to 10 s of microphone, render and VAC Line 1 capture in memory')
     ap.add_argument('--json', type=Path, default=Path('diagnostics.json'))
     args = ap.parse_args(argv)
     if args.measure_tracks and (args.mode != 'live' or args.monitor is None):
@@ -382,7 +391,7 @@ def main(argv=None):
                 inference_ms=args.simulate_ms if args.simulate_ms is not None else 24.)
         elif args.mode == 'cable':
             if args.outlet is None or args.monitor is None:
-                ap.error('cable requires --outlet CABLE Input and --monitor CABLE Output')
+                ap.error('cable requires --outlet VAC Line 1 render and --monitor VAC Line 1 capture')
             result['pipeline'] = cable(m,ref,cfg,raw,args.seconds,args.outlet,args.monitor,args.backend,args.save_audio_dir)
         elif args.mode == 'hardware':
             if args.inlet is None or args.outlet is None:

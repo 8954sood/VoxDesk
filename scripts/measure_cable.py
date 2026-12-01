@@ -170,8 +170,9 @@ def measure(args):
     import sounddevice as sd
     devices = {d.index: d for d in engine.devices()}
     out, reader = devices[args.output], devices[args.reader]
-    if not out.outputs or not reader.inputs or "WASAPI" not in reader.api.upper():
-        raise ValueError("Select a virtual render device and its WASAPI recording endpoint.")
+    from voxdesk import vac
+    if not vac.is_render(out) or args.reader not in vac.endpoints(devices)[1]:
+        raise ValueError("Select VAC Line 1 output and its WASAPI recording endpoint.")
     cfg = engine.EngineConfig(device=args.engine, precision=args.precision, threads=args.threads,
                               chunk_ms=args.chunk_ms, buffer_ms=0, clarity=getattr(args, "clarity", False),
                               denoise=True, noise_model=args.noise_model, short_output_period=True, low_latency_denoise=args.low_latency)
@@ -376,8 +377,13 @@ if __name__ == "__main__":
                         help="Maximum RMS error relative to each non-silent file reference at the VAC reader (e.g. -30).")
     args = parser.parse_args()
     if args.list:
-        for device in engine.devices():
-            print(device.index, device.api, device.name, device.inputs, device.outputs)
+        from voxdesk import vac
+        rows = {d.index: d for d in engine.devices()}
+        _, readers = vac.endpoints(rows)
+        for device in rows.values():
+            if (vac.is_render(device) or device.index in readers or
+                    device.inputs and "WASAPI" in device.api and not engine.VIRTUAL_DEVICE.search(device.name)):
+                print(device.index, device.api, device.name, device.inputs, device.outputs)
         sys.exit(0)
     if None in (args.reference, args.speech, args.output, args.reader) or args.repeat < 2:
         parser.error("Provide both WAV files, both device indices and at least two repetitions.")

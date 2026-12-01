@@ -32,10 +32,18 @@ jobs:
         run: |
           rustup override set 1.94.1
           python scripts/build_deepfilter.py
+      - name: Build and test the native VAC stream
+        run: |
+          cargo test --locked --manifest-path native/stream/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/build_native_stream.py --out voxdesk
       - uses: actions/upload-artifact@v4
         with:
           name: deepfilter-native
-          path: voxdesk/vox_df3.dll
+          path: |
+            voxdesk/vox_df3.dll
+            voxdesk/voxdesk-stream.exe
+            voxdesk/native-stream-licenses.txt
           if-no-files-found: error
 
   build:
@@ -87,6 +95,8 @@ jobs:
           if (!(Test-Path package/VoxDesk/VoxDesk-VAC-Setup.exe) -or !(Test-Path package/VoxDesk/VoxDesk-Uninstall.exe) -or (Test-Path package/VoxDesk/Fast.preview)) { throw 'Unexpected edition' }
           & package/VoxDesk/runtime/python.exe -c "from pathlib import Path; from voxdesk.settings import Settings; from voxdesk.engine import EngineConfig; s=Settings.load(Path(r'$env:VOXDESK_DATA_DIR/settings.json')); c=EngineConfig(**s.advanced[s.preset]); assert c.use_low_latency_denoise and c.device=='cpu' and c.precision=='int8' and c.short_output_period"
           if ($LASTEXITCODE -ne 0) { throw 'Fresh portable does not enable Fast' }
+          & package/VoxDesk/runtime/python.exe -m voxdesk.native_vac --help
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path package/VoxDesk/app/voxdesk/voxdesk-stream.exe)) { throw 'Missing native VAC engine' }
           $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Self-test exited with $($process.ExitCode)" }
           $report = Get-Content "$env:VOXDESK_DATA_DIR/diagnostics.json" -Raw | ConvertFrom-Json

@@ -1,0 +1,716 @@
+use crate::{Config, model::Processor, portaudio::Stream};
+use anyhow::{Context, Result, bail, ensure};
+use rtrb::{Consumer, Producer, RingBuffer};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wasapi::{DeviceEnumerator, Direction, SampleType, TimingMode};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryPerformanceCounter(out: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(out: *mut i64) -> i32;
+}
+fn clock() -> f64 {
+    static FREQ: OnceLock<f64> = OnceLock::new();
+    let hz = *FREQ.get_or_init(|| {
+        let mut n = 0;
+
+        unsafe { QueryPerformanceFrequency(&mut n) };
+        n as f64
+    });
+    let mut t = 0;
+    unsafe { QueryPerformanceCounter(&mut t) };
+    t as f64 / hz
+}
+#[derive(Deserialize)]
+pub struct Settings {
+    pub microphone: String,
+    pub output: String,
+    pub portaudio: PathBuf,
+    pub samples: usize,
+    pub period: u32,
+    #[serde(default)]
+    pub capture_period: u32,
+    #[serde(default)]
+    pub trace: bool,
+}
+impl Settings {
+    pub fn validate(&self, synthetic: bool) -> Result<()> {
+        ensure!(
+            self.samples >= 480 && self.samples.is_multiple_of(480) && self.samples <= 48000 * 3600,
+            "Invalid stream duration"
+        );
+        ensure!((48..=480).contains(&self.period), "Invalid VAC period");
+        ensure!(
+            self.output
+                .trim()
+                .to_lowercase()
+                .ends_with("(virtual cable 1)"),
+            "Select VAC Line 1 WDM-KS output"
+        );
+        ensure!(
+            !self.trace || synthetic,
+            "Waveform tracing requires a synthetic input file"
+        );
+        Ok(())
+    }
+}
+const RAW_CAPACITY: usize = 4;
+const DENOISED_CAPACITY: usize = 20;
+struct Input {
+    first: f64,
+    samples: [f32; 480],
+}
+struct Output {
+    first: f64,
+    len: usize,
+    pcm: [f32; crate::model::MAX_OUTPUT],
+}
+#[derive(Default, Serialize)]
+struct Capture {
+    pub events: Vec<(usize, f64)>,
+    pub frames: usize,
+    pub discontinuities: u64,
+    pub peak_raw_blocks: usize,
+    pub peak_denoised_blocks: usize,
+    pub period: u32,
+}
+#[derive(Default, Serialize)]
+struct Playout {
+    pub events: Vec<(usize, f64)>,
+    pub requested: usize,
+    pub played: usize,
+    pub starved: usize,
+    pub stale: usize,
+    pub underflows: u64,
+    pub priming: usize,
+    pub ending: usize,
+    pub peak_queued: usize,
+    pub recovered_quiet: usize,
+}
+pub struct Render {
+    rx: Consumer<Output>,
+    partial: Option<Output>,
+    pos: usize,
+    ready: bool,
+    missing: usize,
+    gap_frames: usize,
+    quiet_frames: usize,
+    period: u32,
+    finished: Arc<AtomicBool>,
+    report: Playout,
+    trace: Option<Vec<f32>>,
+    max_trace: usize,
+}
+impl Render {
+    pub fn fill(&mut self, dst: &mut [f32], channels: usize, underflow: bool) {
+        self.fill_at(dst, channels, underflow, clock());
+    }
+    fn fill_at(&mut self, dst: &mut [f32], channels: usize, underflow: bool, now: f64) {
+        let frames = dst.len() / channels;
+        self.report.requested += frames;
+        self.report.underflows += u64::from(underflow);
+        self.report.peak_queued = self.report.peak_queued.max(self.rx.slots());
+        dst.fill(0.);
+        let mut n = 0;
+        let mut repair_budget = frames / 4;
+        while n < frames {
+            if self.partial.is_none() {
+                let Ok(block) = self.rx.pop() else { break };
+                if block.len == 0 {
+                    self.finished.store(true, Ordering::Release);
+                    break;
+                }
+                self.quiet_frames = if self.missing > 0
+                    && block.pcm[..block.len].iter().all(|x| x.abs() <= 0.00001)
+                {
+                    self.quiet_frames.saturating_add(block.len)
+                } else {
+                    0
+                };
+                self.partial = Some(block);
+                self.pos = 0;
+            }
+            let block = self.partial.as_ref().unwrap();
+            let mut age =
+                now + self.period as f64 / 48000. - (block.first + self.pos as f64 / 48000.);
+            // An inference stall has already inserted silence at the endpoint. Reclaim only
+            // that time, only from entire quiet model hops, while later audio is available.
+            // Checking the full hop keeps short consonants and within-word zero crossings intact.
+            if self.missing > 0
+                && repair_budget > 0
+                && self.rx.slots() >= 2
+                && age > 0.045
+                && self.quiet_frames >= 2880
+            {
+                let trim = (block.len - self.pos).min(self.missing).min(repair_budget);
+                age -= trim as f64 / 48000.;
+                self.missing -= trim;
+                self.pos += trim;
+                repair_budget -= trim;
+                self.report.recovered_quiet += trim;
+                if self.pos == block.len {
+                    self.partial = None;
+                    continue;
+                }
+            }
+            // Allow late speech to use only the time already lost to an actual underrun.
+            // A separate hard limit still bounds stale output after prolonged loss of service.
+            if age > 0.0995 + self.missing.min(9600) as f64 / 48000. {
+                self.missing = self.missing.saturating_sub(block.len - self.pos);
+                self.report.stale += block.len - self.pos;
+                self.partial = None;
+                continue;
+            }
+            self.ready = true;
+            let take = (frames - n).min(block.len - self.pos);
+            for (v, frame) in block.pcm[self.pos..self.pos + take]
+                .iter()
+                .zip(dst[n * channels..].chunks_exact_mut(channels))
+            {
+                frame.fill(*v);
+            }
+            self.pos += take;
+            n += take;
+            if self.pos == block.len {
+                self.partial = None;
+            }
+        }
+        self.report.played += n;
+        if n > 0 {
+            self.gap_frames = 0;
+        }
+        if self.finished.load(Ordering::Relaxed) {
+            self.report.ending += frames - n;
+        } else if self.ready {
+            self.report.starved += frames - n;
+            // An isolated partial callback is normal for asynchronous endpoints. Only a
+            // contiguous service outage of 20 ms can authorize shortening a later pause.
+            let previous = self.gap_frames;
+            self.gap_frames += frames - n;
+            if self.gap_frames >= 960 {
+                let lost = if previous < 960 {
+                    self.gap_frames
+                } else {
+                    frames - n
+                };
+                self.missing = (self.missing + lost).min(9600);
+            }
+        } else {
+            self.report.priming += frames;
+        }
+        if let Some(trace) = &mut self.trace
+            && trace.len() + frames <= self.max_trace
+        {
+            trace.extend(dst.chunks_exact(channels).map(|s| s[0]));
+            self.report.events.push((trace.len() - 1, now));
+        }
+    }
+}
+pub fn endpoint(name: &str, direction: Direction) -> Result<wasapi::Device> {
+    let devices = DeviceEnumerator::new()?.get_device_collection(direction)?;
+    let norm = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+    let mut result = None;
+    for item in &devices {
+        let dev = item?;
+        if norm(&dev.get_friendlyname()?) == norm(name) {
+            ensure!(result.is_none(), "Ambiguous audio endpoint {name}");
+            result = Some(dev);
+        }
+    }
+    result.with_context(|| format!("Missing endpoint {name}"))
+}
+fn capture(
+    s: &Settings,
+    stimulus: Option<&[f32]>,
+    mut tx: Producer<Input>,
+    worker: thread::Thread,
+    stop: &AtomicBool,
+) -> Result<Capture> {
+    let _audio_task = AudioTask::register();
+    wasapi::initialize_mta().ok()?;
+    let device = endpoint(&s.microphone, Direction::Capture)?;
+    let mut ac = device.get_iaudioclient()?;
+    let fmt = ac.get_mixformat()?;
+    ensure!(
+        fmt.get_samplespersec() == 48000
+            && fmt.get_subformat()? == SampleType::Float
+            && fmt.get_bitspersample() == 32,
+        "Capture requires a 48 kHz float shared endpoint"
+    );
+    let periods = ac.get_shared_mode_engine_period(&fmt)?;
+    let period = if s.capture_period == 0 {
+        periods.min
+    } else {
+        s.capture_period
+    };
+    ac.initialize_shared_audio_stream(&fmt, TimingMode::Events, period)?;
+    let bytes_per_frame = fmt.get_blockalign() as usize;
+    let event = ac.set_get_eventhandle()?;
+    let mut bytes = vec![0; ac.get_buffer_size()? as usize * bytes_per_frame];
+    let stream = ac.get_audiocaptureclient()?;
+    let mut rec = Capture {
+        period,
+        events: Vec::with_capacity(if s.trace {
+            s.samples / period as usize + 128
+        } else {
+            0
+        }),
+        ..Default::default()
+    };
+    let mut packet = Input {
+        first: 0.,
+        samples: [0.; 480],
+    };
+    let mut offset = 0;
+    ac.start_stream()?;
+    while !stop.load(Ordering::Acquire) && rec.frames < s.samples {
+        event.wait_for_event(1500)?;
+        loop {
+            if rec.frames >= s.samples || stream.get_next_packet_size()?.unwrap_or(0) == 0 {
+                break;
+            }
+            let (count, info) = stream.read_from_device(&mut bytes)?;
+            let now = clock();
+            let count = count as usize;
+            // Common marker clock: arrival minus this packet, identical to the Python control.
+            let first = now - count as f64 / 48000.;
+            if s.trace {
+                rec.events.push((rec.frames, first));
+            }
+            if rec.frames != 0 && info.flags.data_discontinuity {
+                rec.discontinuities += 1;
+                bail!("WASAPI capture discontinuity");
+            }
+            for i in 0..count.min(s.samples - rec.frames) {
+                let position = rec.frames + i;
+                if offset == 0 {
+                    packet.first = first + i as f64 / 48000.;
+                }
+                let b = i * bytes_per_frame;
+                let v = match stimulus {
+                    Some(x) => x[position],
+                    None => f32::from_le_bytes(bytes[b..b + 4].try_into().unwrap()),
+                };
+                ensure!(v.is_finite(), "Nonfinite input");
+                packet.samples[offset] = v;
+                offset += 1;
+                if offset == 480 {
+                    tx.push(packet)
+                        .map_err(|_| anyhow::anyhow!("Capture ring full; stream stopped"))?;
+                    rec.peak_raw_blocks = rec.peak_raw_blocks.max(RAW_CAPACITY - tx.slots());
+                    worker.unpark();
+                    offset = 0;
+                    packet = Input {
+                        first: 0.,
+                        samples: [0.; 480],
+                    };
+                }
+            }
+            rec.frames += count.min(s.samples - rec.frames);
+        }
+    }
+    ac.stop_stream()?;
+    Ok(rec)
+}
+// Only the current thread joins MMCSS. Windows restores its priority when the guard drops.
+struct AudioTask(*mut std::ffi::c_void);
+#[link(name = "avrt")]
+unsafe extern "system" {
+    fn AvSetMmThreadCharacteristicsW(name: *const u16, index: *mut u32) -> *mut std::ffi::c_void;
+    fn AvRevertMmThreadCharacteristics(handle: *mut std::ffi::c_void) -> i32;
+}
+impl AudioTask {
+    fn register() -> Self {
+        const AUDIO: [u16; 6] = [65, 117, 100, 105, 111, 0];
+        let mut index = 0;
+        Self(unsafe { AvSetMmThreadCharacteristicsW(AUDIO.as_ptr(), &mut index) })
+    }
+}
+impl Drop for AudioTask {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { AvRevertMmThreadCharacteristics(self.0) };
+        }
+    }
+}
+
+// Run the 10 ms denoiser independently of delayed GPU submissions. Neither the microphone
+// thread nor the WDM-KS callback waits for a model or a Python lock.
+fn denoise(
+    cfg: &Config,
+    s: &Settings,
+    stimulus: Option<&[f32]>,
+    mut tx: Producer<Input>,
+    separator: thread::Thread,
+    stop: &AtomicBool,
+) -> Result<Capture> {
+    let mut df = crate::model::Denoiser::new(cfg)?;
+    let _audio_task = AudioTask::register();
+    let (send, mut rx) = RingBuffer::new(RAW_CAPACITY);
+    let worker = thread::current();
+    thread::scope(|scope| {
+        let mic = scope.spawn(|| capture(s, stimulus, send, worker, stop));
+        let mut peak = 0;
+        let result = (|| -> Result<()> {
+            let mut frames = 0;
+            while frames < s.samples && !stop.load(Ordering::Acquire) {
+                if let Ok(mut block) = rx.pop() {
+                    block.samples = df.process(&block.samples, cfg.input_gain)?;
+                    tx.push(block).map_err(|_| {
+                        anyhow::anyhow!("VoxLock input ring full at {frames} frames")
+                    })?;
+                    peak = peak.max(DENOISED_CAPACITY - tx.slots());
+                    separator.unpark();
+                    frames += 480;
+                } else if mic.is_finished() {
+                    break;
+                } else {
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            stop.store(true, Ordering::Release);
+        }
+        let capture = mic
+            .join()
+            .map_err(|_| anyhow::anyhow!("Capture thread terminated"))?;
+        result?;
+        let mut record = capture?;
+        record.peak_denoised_blocks = peak;
+        Ok(record)
+    })
+}
+pub fn run(
+    cfg: &Config,
+    settings: &Settings,
+    stimulus: Option<&[f32]>,
+    mut processor: Processor,
+) -> Result<()> {
+    ensure!(
+        stimulus.is_none_or(|s| s.len() == settings.samples),
+        "Incorrect stimulus duration"
+    );
+    let (send_input, mut input) = RingBuffer::<Input>::new(DENOISED_CAPACITY);
+    let (mut send_output, output) = RingBuffer::<Output>::new(20);
+    let limit = settings.samples + 48000 * 2;
+    let finished = Arc::new(AtomicBool::new(false));
+    let render = Render {
+        finished: finished.clone(),
+        rx: output,
+        partial: None,
+        pos: 0,
+        ready: false,
+        missing: 0,
+        gap_frames: 0,
+        quiet_frames: 0,
+        period: settings.period,
+        report: Playout {
+            events: Vec::with_capacity(if settings.trace { limit / 48 + 4 } else { 0 }),
+            ..Default::default()
+        },
+        trace: settings.trace.then(|| Vec::with_capacity(limit)),
+        max_trace: limit,
+    };
+    let stream = Stream::start(
+        &settings.portaudio,
+        &settings.output,
+        settings.period,
+        render,
+    )?;
+    let worker = thread::current();
+    let stop = AtomicBool::new(false);
+    let (cap, generated) = thread::scope(|scope| -> Result<_> {
+        let source = scope.spawn(|| denoise(cfg, settings, stimulus, send_input, worker, &stop));
+        let _audio_task = AudioTask::register();
+        let mut captured = 0usize;
+        let mut generated = 0usize;
+        let mut last = Instant::now();
+        let processing = (|| -> Result<()> {
+            while captured < settings.samples {
+                if let Ok(block) = input.pop() {
+                    captured += 480;
+                    last = Instant::now();
+                    processor.process(&block.samples, |pcm| {
+                        let mut packet = Output {
+                            first: block.first
+                                + (generated as f64
+                                    - (captured - 480) as f64
+                                    - (cfg.fir.len() - 1) as f64)
+                                    / 48000.,
+                            len: pcm.len(),
+                            pcm: [0.; crate::model::MAX_OUTPUT],
+                        };
+                        packet.pcm[..pcm.len()].copy_from_slice(pcm);
+                        send_output
+                            .push(packet)
+                            .map_err(|_| anyhow::anyhow!("Render ring full; stream stopped"))?;
+                        generated += pcm.len();
+                        Ok(())
+                    })?;
+                } else if source.is_finished() {
+                    break;
+                } else {
+                    ensure!(
+                        last.elapsed() < Duration::from_secs(3),
+                        "Microphone clock stopped"
+                    );
+                    thread::park_timeout(Duration::from_millis(20));
+                }
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Release);
+        let result = source
+            .join()
+            .map_err(|_| anyhow::anyhow!("Capture thread terminated"))?;
+        processing?;
+        let cap = result?;
+        ensure!(captured == settings.samples, "Incomplete capture");
+        Ok((cap, generated))
+    })?;
+    send_output
+        .push(Output {
+            first: 0.,
+            len: 0,
+            pcm: [0.; crate::model::MAX_OUTPUT],
+        })
+        .map_err(|_| anyhow::anyhow!("Render ring full at end of stream"))?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !finished.load(Ordering::Acquire) {
+        ensure!(
+            Instant::now() < deadline,
+            "VAC output stopped before the separated tail"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let render = stream.finish();
+    if let Some(trace) = &render.trace {
+        crate::write_floats(&cfg.result.with_extension("render.f32"), trace)?;
+    }
+    serde_json::to_writer(
+        std::fs::File::create(&cfg.result)?,
+        &serde_json::json!({"capture":cap,"render":render.report,
+        "generated":generated,"inference_ms":processor.inference,"provider":if cfg.gpu{"DmlExecutionProvider"}else{"CPUExecutionProvider"}}),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playout_partitions_valid_silence_late_data_and_starvation() {
+        let (mut tx, rx) = RingBuffer::new(3);
+        let mut state = Render {
+            rx,
+            partial: None,
+            pos: 0,
+            ready: false,
+            missing: 0,
+            gap_frames: 0,
+            quiet_frames: 0,
+            period: 240,
+            finished: Arc::new(AtomicBool::new(false)),
+            report: Playout::default(),
+            trace: None,
+            max_trace: 0,
+        };
+        let mut stereo = [1.; 8];
+        state.fill_at(&mut stereo, 2, false, 1.);
+        assert_eq!(state.report.priming, 4);
+        let mut speech = [0.; crate::model::MAX_OUTPUT];
+        speech[..6].copy_from_slice(&[0., 1., 2., 3., 4., 5.]);
+        for (first, len) in [(0., 10), (0.976, 6)] {
+            assert!(
+                tx.push(Output {
+                    first,
+                    len,
+                    pcm: speech
+                })
+                .is_ok()
+            );
+        }
+        state.fill_at(&mut stereo, 2, false, 1.);
+        assert_eq!(stereo, [0., 0., 1., 1., 2., 2., 3., 3.]);
+        assert_eq!(state.report.stale, 10);
+        state.fill_at(&mut stereo, 2, true, 1.001);
+        assert_eq!(stereo, [4., 4., 5., 5., 0., 0., 0., 0.]);
+        assert_eq!(
+            (
+                state.report.played,
+                state.report.starved,
+                state.report.underflows
+            ),
+            (6, 2, 1)
+        );
+        assert!(
+            tx.push(Output {
+                first: 0.,
+                len: 0,
+                pcm: speech
+            })
+            .is_ok()
+        );
+        state.fill_at(&mut stereo, 2, false, 1.002);
+        assert_eq!((state.report.starved, state.report.ending), (2, 4));
+    }
+
+    #[test]
+    fn timely_24ms_inference_survives_32ms_chunks_and_10ms_callbacks() {
+        let (mut tx, rx) = RingBuffer::new(20);
+        let mut state = Render {
+            rx,
+            partial: None,
+            pos: 0,
+            ready: false,
+            missing: 0,
+            gap_frames: 0,
+            quiet_frames: 0,
+            period: 480,
+            finished: Arc::new(AtomicBool::new(false)),
+            report: Playout::default(),
+            trace: None,
+            max_trace: 0,
+        };
+        let mut produced = 0;
+        let mut next = 0.056;
+        for i in 0..190 {
+            let now = f64::from(i) * 0.01;
+            while next <= now {
+                for offset in [0, 384, 768, 1152] {
+                    assert!(
+                        tx.push(Output {
+                            first: next - 0.056 + f64::from(offset) / 48000.,
+                            len: 384,
+                            pcm: [0.5; crate::model::MAX_OUTPUT]
+                        })
+                        .is_ok()
+                    );
+                }
+                produced += 1536;
+                next += 0.032;
+            }
+            state.fill_at(&mut [0.; 480], 1, false, now);
+        }
+        assert!(state.report.played > 85000);
+        assert_eq!(state.report.stale, 0);
+        assert!(produced - state.report.played < 1536);
+    }
+
+    #[test]
+    fn ordinary_partial_shortage_cannot_shorten_later_audio() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut state = Render {
+            rx,
+            partial: None,
+            pos: 0,
+            ready: true,
+            missing: 0,
+            gap_frames: 0,
+            quiet_frames: 0,
+            period: 240,
+            finished: Arc::new(AtomicBool::new(false)),
+            report: Playout::default(),
+            trace: None,
+            max_trace: 0,
+        };
+        state.fill_at(&mut [0.; 240], 1, false, 0.055);
+        assert_eq!(state.missing, 0);
+        let mut voice = [0.; crate::model::MAX_OUTPUT];
+        voice[50] = 0.1;
+        for pcm in [
+            voice,
+            [0.; crate::model::MAX_OUTPUT],
+            [0.; crate::model::MAX_OUTPUT],
+            [0.; crate::model::MAX_OUTPUT],
+            [0.; crate::model::MAX_OUTPUT],
+        ] {
+            assert!(
+                tx.push(Output {
+                    first: 0.,
+                    len: 240,
+                    pcm
+                })
+                .is_ok()
+            );
+        }
+        let mut block = [0.; 240];
+        state.fill_at(&mut block, 1, false, 0.060);
+        assert_eq!(block[50], 0.1);
+        assert_eq!(state.report.recovered_quiet, 0);
+        state.fill_at(&mut block, 1, false, 0.065);
+        assert_eq!((state.report.recovered_quiet, state.missing), (0, 0));
+        assert_eq!(state.report.stale, 0);
+    }
+
+    #[test]
+    fn voiced_samples_survive_a_150ms_stall_and_latency_recovers_in_quiet_audio() {
+        let (mut tx, rx) = RingBuffer::new(20);
+        let mut state = Render {
+            rx,
+            partial: None,
+            pos: 0,
+            ready: false,
+            missing: 0,
+            gap_frames: 0,
+            quiet_frames: 0,
+            period: 240,
+            finished: Arc::new(AtomicBool::new(false)),
+            report: Playout::default(),
+            trace: None,
+            max_trace: 0,
+        };
+        let mut generated = 0;
+        let mut emitted_voice = 0;
+        let mut heard_voice = 0;
+        let mut second_voice_time = None;
+        for tick in 0..650 {
+            let now = f64::from(tick) * 0.005;
+            if !(1.0..1.15).contains(&now) {
+                for _ in 0..2 {
+                    let first = f64::from(generated) / 48000.;
+                    if first + 0.032 > now || tx.slots() == 0 {
+                        break;
+                    }
+                    let active = (0.92..1.08).contains(&first) || (2.0..2.24).contains(&first);
+                    let level = if active { 0.125 } else { 0. };
+                    assert!(
+                        tx.push(Output {
+                            first,
+                            len: 384,
+                            pcm: [level; crate::model::MAX_OUTPUT]
+                        })
+                        .is_ok()
+                    );
+                    if active {
+                        emitted_voice += 384;
+                    }
+                    generated += 384;
+                }
+            }
+            let mut dst = [0.; 240];
+            state.fill_at(&mut dst, 1, false, now);
+            let actual = dst.iter().filter(|&&v| v == 0.125).count();
+            heard_voice += actual;
+            if now > 1.8 && actual > 0 {
+                second_voice_time.get_or_insert(now);
+            }
+        }
+        assert_eq!(emitted_voice, heard_voice);
+        assert_eq!(state.report.stale, 0);
+        assert!(state.report.recovered_quiet > 4000);
+        assert!(second_voice_time.unwrap() < 2.055);
+    }
+}
