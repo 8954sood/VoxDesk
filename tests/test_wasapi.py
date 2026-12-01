@@ -68,6 +68,7 @@ def test_selects_shared_period_for_the_cable_driver(streams, name, period):
     p = engine._Pipeline(FakeModel(), None, CFG)
     stream = p.open_output(replace(OUT, name=name))
     assert stream.kwargs["period_frames"] == period
+    assert stream.kwargs["target_periods"] == (1 if period else 2)
 
 
 @pytest.mark.parametrize(
@@ -219,3 +220,15 @@ def test_only_virtual_render_pin_is_added_to_wasapi_choices(monkeypatch):
                                                    (1, "physical microphone", 1, 0)]])
     monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="win32"))
     assert [d.index for d in engine._device_rows(sd)] == [2, 3]
+
+
+def test_render_clock_keeps_valid_timestamps_and_recovers_from_virtual_clock_drift():
+    # A VAC render stream's accumulated writer position advanced far beyond
+    # its 528-frame buffer. It made fresh speech look hundreds of ms old.
+    estimate = wasapi._render_timestamp
+    now = 20.0
+    assert estimate(now, now + .007, 240, 528, 48000, 0) == (now + .007, False)
+    assert estimate(now, now + .100, 240, 528, 48000, .100) == (now + .100, False)
+    for bad in (now + .250, now - 10, float("nan")):
+        assert estimate(now, bad, 240, 528, 48000, 0) == (now + .005, True)
+    assert estimate(now, now + 10, 0, 528, 48000, 0) == (now, True)

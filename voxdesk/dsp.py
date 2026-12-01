@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections import deque
 import time
+import math
 import numpy as np
 
 RATE = 48000
@@ -146,7 +147,11 @@ class ResidualReducer:
         return out
 
 
-def meter_db(a):
-    if not len(a):
-        return -90.0
-    return float(max(-90.0, 10 * np.log10(np.mean(a * a) + 1e-12)))
+def meter_energy(samples):
+    energy = float(np.dot(samples, samples))
+    db = 10 * math.log10(energy / max(len(samples), 1) + 1e-12)
+    return max(-90.0, db), energy
+
+
+def meter_db(samples):
+    return meter_energy(samples)[0]

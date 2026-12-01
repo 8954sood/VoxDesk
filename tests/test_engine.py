@@ -11,6 +11,9 @@ class FakeStream:
         self.broken=broken
         self.h=np.zeros(1,np.float32)
         self.c=np.zeros(1,np.float32)
+    def reset_recurrence(self):
+        self.h.fill(0)
+        self.c.fill(0)
     def _start(self):
         pass
     def push(self,x):

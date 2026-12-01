@@ -16,7 +16,7 @@ class FixedModel:
 
     def __init__(self, silent=False, invalid=False, frames=4):
         self.fixed_frames = frames
-        self.enroll = SimpleNamespace(run=lambda *args: (0,0,0))
+        self.encode_voice = lambda _: dict(enroll_n=0, k=0, v=0)
         def run(_, feed):
             assert feed['wav'].shape == (1, NFFT + (frames-1)*HOP)
             value = np.nan if invalid else (0. if silent else .01)

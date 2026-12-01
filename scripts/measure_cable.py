@@ -236,10 +236,13 @@ def measure(args):
 
     with sd.InputStream(device=reader.index, channels=1, callback=receive, samplerate=RATE, blocksize=0,
                         dtype="float32", latency="low", extra_settings=sd.WasapiSettings(auto_convert=True)):
+        wall_start, cpu_start = time.perf_counter(), time.process_time()
         if microphone:
             sent_positions, sent_times, diagnostics = feed_microphone_clock(pipe, microphone, out, raw)
         else:
             sent_positions, sent_times, diagnostics = feed_timer(pipe, out, raw)
+        cpu_seconds = time.process_time() - cpu_start
+        wall_seconds = time.perf_counter() - wall_start
     if not frames:
         raise RuntimeError("No audio callbacks arrived from the selected recording device.")
     positions = np.cumsum([len(x) for x in frames]) - 1
@@ -292,8 +295,15 @@ def measure(args):
             "reader_packet_frames_p50": int(np.median([len(frame) for frame in frames])),
             "reader_rms": float(np.sqrt(np.mean(wave.astype(np.float64) ** 2))),
             "markers": results, "detected": len(valid), "total": len(results), "silent_references": silent,
-            "p50_ms": float(np.median(valid)) if valid else None,
-            "p95_ms": float(np.percentile(valid, 95)) if valid else None}
+            "capture_process_cpu_cores": cpu_seconds / wall_seconds,
+            **latency_percentiles(valid)}
+
+
+def latency_percentiles(times):
+    if not times:
+        return dict(p50_ms=None, p95_ms=None, p99_ms=None, jitter_p95_p50_ms=None)
+    median, p95, p99 = map(float, np.percentile(times, [50, 95, 99]))
+    return dict(p50_ms=median, p95_ms=p95, p99_ms=p99, jitter_p95_p50_ms=p95-median)
 
 
 def latency_windows(markers, seconds, *, duration_samples=0):
@@ -313,8 +323,7 @@ def latency_windows(markers, seconds, *, duration_samples=0):
         times = [row["reader_callback_ms"] for row in rows if row["valid"]]
         result.append(dict(start_s=index * seconds, total=len(rows), detected=len(times),
                            silent_references=sum(row.get("reason") == "silent_reference" for row in rows),
-                           p50_ms=float(np.median(times)) if times else None,
-                           p95_ms=float(np.percentile(times, 95)) if times else None))
+                           **latency_percentiles(times)))
     return result
 
 

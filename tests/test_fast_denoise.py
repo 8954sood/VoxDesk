@@ -17,7 +17,7 @@ def test_early_synthesis_preserves_first_samples_and_emits_one_window_earlier():
     audio = rng.uniform(-.5, .5, HOP * 30 + 17).astype("float32")
     first_lengths = []
     for advance in (0, FAST_SYNTHESIS_ADVANCE):
-        model = SimpleNamespace(enroll=SimpleNamespace(run=lambda *args: (0, 0, 0)),
+        model = SimpleNamespace(encode_voice=lambda _: dict(enroll_n=0, k=0, v=0),
                                 chunk=IdentityFrames(), state=(1,), fixed_frames=None, synthesis_advance=advance)
         stream = Stream(model, audio)
         parts = [stream.push(audio[:8 * HOP])]
@@ -77,6 +77,8 @@ def test_dml_resident_speaker_rebinds_each_waveform_and_reset_state():
         waves = [np.concatenate([s.push(x) for x in np.split(raw, 25)]) for s in (a, b)]
         assert np.max(np.abs(waves[0])) > 1e-4
         np.testing.assert_allclose(waves[0], waves[1], atol=1e-6, rtol=2e-5)
+        np.testing.assert_allclose(a.inner.h, b.inner.h, atol=1e-6, rtol=2e-5)
+        np.testing.assert_allclose(a.inner.c, b.inner.c, atol=1e-6, rtol=2e-5)
         a.reset()
         b.reset()
 
@@ -93,3 +95,52 @@ def test_accelerated_filter_only_changes_opted_in_low_latency_pipeline():
     for disabled in (replace(low, denoise=False), replace(low, low_latency_denoise=False),
                      replace(low, buffer_ms=8), replace(low, chunk_ms=16)):
         assert disabled.synthesis_advance == 0 and not disabled.use_low_latency_denoise
+
+
+def test_encode_voice_reuses_only_identical_audio(monkeypatch):
+    from threading import Lock
+    from voxdesk.voxlock_core import VoxLock, ort
+
+    model = VoxLock.__new__(VoxLock)
+    model._threads = 1
+    model._enroll_path = "unused"
+    model._voice_lock = Lock()
+    model._voice_key = model._voice = None
+    calls = []
+
+    class Encoder:
+        def __init__(self, *args, **kwargs):
+            calls.append("create")
+
+        def run(self, names, inputs):
+            return [np.copy(inputs["enroll"]) for _ in range(3)]
+
+    monkeypatch.setattr(ort, "InferenceSession", Encoder)
+    sample = np.arange(16, dtype=np.float32)[::2]
+    original = model.encode_voice(sample)
+    repeated = model.encode_voice(sample.copy())
+    assert original["k"] is repeated["k"] and not original["k"].flags.writeable
+    repeated.clear()
+    sample[0] = -1
+    updated = model.encode_voice(sample)
+    assert calls == ["create", "create"]
+    assert updated["k"][0, 0] == -1 and original["k"][0, 0] == 0
+
+
+@pytest.mark.parametrize("advance", [288, 312])
+def test_single_hop_synthesis_matches_general_overlap_add_across_batch_changes(advance):
+    from types import SimpleNamespace
+    from voxdesk.voxlock_core import HOP, NFFT, Stream
+
+    rng = np.random.default_rng(345)
+    frames = rng.normal(size=(40, NFFT)).astype("float32")
+    model = SimpleNamespace(synthesis_advance=advance, fixed_frames=None, state=(1,), encode_voice=lambda _: {})
+    fast, regular = (Stream(model, None) for _ in range(2))
+    regular._hop_envelope = None
+    offset = 0
+    for batch in (1, 1, 7, 1, 1, 1, 3, 1, 1):
+        data = frames[offset:offset + batch]
+        np.testing.assert_array_equal(fast._synthesize(data), regular._synthesize(data))
+        np.testing.assert_array_equal(fast.ola[advance:], regular.ola[advance:])
+        np.testing.assert_array_equal(fast.env[advance:], regular.env[advance:])
+        offset += batch

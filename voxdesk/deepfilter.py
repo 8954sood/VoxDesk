@@ -20,7 +20,7 @@ def synthesis_advance(variant, fast_synthesis):
     return FAST_ADVANCE if fast_synthesis and variant == "low_latency" else 0
 
 
-FLOAT = ct.POINTER(ct.c_float)
+_EMPTY = np.frombuffer(b"", dtype=np.float32)
 
 
 @lru_cache(maxsize=1)
@@ -30,7 +30,7 @@ def library():
     lib.vox_df3_create_stream.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_size_t, ct.c_size_t]
     lib.vox_df3_create_stream.restype = ct.c_void_p
     for name, args, result in (
-        ("vox_df3_frame", [ct.c_void_p, FLOAT, FLOAT], ct.c_bool),
+        ("vox_df3_frame", [ct.c_void_p, ct.c_void_p, ct.c_void_p], ct.c_bool),
         ("vox_df3_reset", [ct.c_void_p], ct.c_bool),
         ("vox_df3_free", [ct.c_void_p], None),
     ):
@@ -48,10 +48,11 @@ class DeepFilterNet3:
         self.state = self.lib.vox_df3_create_stream(blob, len(blob), DELAYS[variant], advance)
         if not self.state:
             raise RuntimeError("DeepFilterNet3 모델을 초기화하지 못했습니다.")
+        self._partial = np.empty(HOP, np.float32)
         self._clear()
 
     def _clear(self):
-        self.tail = np.empty(0, np.float32)
+        self._filled = 0
         self.skip = self.delay
         self.pending_samples = 0
         self.finished = False
@@ -77,15 +78,30 @@ class DeepFilterNet3:
             raise RuntimeError("DeepFilterNet3 stream is closed")
         x = np.ascontiguousarray(samples, dtype=np.float32)
         self.pending_samples += len(x)
-        if self.tail.size:
-            x = np.concatenate((self.tail, x))
-        end = len(x) // HOP * HOP
-        self.tail = x[end:].copy()
+        end = (self._filled + len(x)) // HOP * HOP
+        if not end:
+            self._partial[self._filled:self._filled + len(x)] = x
+            self._filled += len(x)
+            return _EMPTY
         out = np.empty(end, np.float32)
-        for start in range(0, end, HOP):
-            if not self.lib.vox_df3_frame(self.state, x[start:].ctypes.data_as(FLOAT),
-                                         out[start:].ctypes.data_as(FLOAT)):
+        dest = out.ctypes.data
+        read = written = 0
+        if self._filled:
+            read = HOP - self._filled
+            self._partial[self._filled:] = x[:read]
+            if not self.lib.vox_df3_frame(self.state, self._partial.ctypes.data, dest):
                 raise RuntimeError("DeepFilterNet3 프레임 처리 실패")
+            written = HOP
+        # Both float32 arrays remain alive until all synchronous native calls return.
+        source = x.ctypes.data + read * x.itemsize
+        for position in range(written, end, HOP):
+            if not self.lib.vox_df3_frame(self.state, source, dest + position * out.itemsize):
+                raise RuntimeError("DeepFilterNet3 프레임 처리 실패")
+            source += HOP * x.itemsize
+        read += end - written
+        self._filled = len(x) - read
+        if self._filled:
+            self._partial[:self._filled] = x[read:]
         skip = min(self.skip, end)
         self.skip -= skip
         out = out[skip:]
@@ -96,7 +112,7 @@ class DeepFilterNet3:
         if self.finished:
             return np.empty(0, np.float32)
         remaining = self.pending_samples
-        padding = ((self.delay + HOP - 1) // HOP) * HOP + (-len(self.tail) % HOP)
+        padding = ((self.delay + HOP - 1) // HOP) * HOP + (-self._filled % HOP)
         final = self.process(np.zeros(padding, np.float32))[:remaining]
         self.finished = True
         self.pending_samples = 0

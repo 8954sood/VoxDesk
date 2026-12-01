@@ -126,6 +126,15 @@ def choose_period(minimum, fundamental, maximum, requested=0):
     return value
 
 
+def _render_timestamp(now, correlated, padding, capacity, rate, latency):
+    """Estimate the first writable frame's DAC time if the device clock drifts off the queue."""
+    # Shared-mode padding is the number of already-queued render frames. A
+    # virtual clock can count frames at a different rate from the writer.
+    if now <= correlated <= now + capacity / rate + latency:
+        return correlated, False
+    return now + padding / rate, True
+
+
 class SharedOutput:
     def __init__(
         self,
@@ -135,6 +144,7 @@ class SharedOutput:
         channels=2,
         samplerate=48000,
         period_frames=0,
+        target_periods=2,
         on_error=lambda reason: None,
         **unused,
     ):
@@ -142,6 +152,7 @@ class SharedOutput:
             raise OSError("IAudioClient3 output requires Windows x64")
         self.name, self.callback, self.channels, self.rate = name, callback, channels, samplerate
         self.requested_period = period_frames
+        self.target_periods = target_periods
         self.on_error = on_error
         self.latency = None
         self.info = {}
@@ -267,9 +278,9 @@ class SharedOutput:
             kernel.QueryPerformanceCounter(c.byref(qpc))
             qpc_offset = (before + time.perf_counter()) / 2 - qpc.value / qpf.value
             self.latency = latency.value / 1e7
-            # Keep one period playing and one available for scheduling jitter.
-            # GetBufferSize includes endpoint headroom, not a fill target.
-            target_frames = min(buffer_frames.value, 2 * period)
+            # VAC can report two free periods after a single interrupt. Refilling
+            # both consumes separated audio faster than the input clock.
+            target_frames = min(buffer_frames.value, self.target_periods * period)
             self.info = dict(
                 backend="IAudioClient3",
                 period_frames=period,
@@ -278,6 +289,7 @@ class SharedOutput:
                 default_period_frames=default,
                 stream_latency_s=self.latency,
                 clock="IAudioClock/QPC",
+                padding_clock_callbacks=0,
             )
             self._prepared.set()
             while not self._start.wait(0.1):
@@ -335,6 +347,10 @@ class SharedOutput:
                     written = math.ceil(played)
                 now = time.perf_counter()
                 dac = stamp.value / 1e7 + qpc_offset + (written - played) / self.rate
+                dac, estimated = _render_timestamp(now, dac, padding.value, buffer_frames.value,
+                                                   self.rate, self.latency)
+                if estimated:
+                    self.info["padding_clock_callbacks"] += 1
                 timing = SimpleNamespace(currentTime=now, outputBufferDacTime=dac)
                 _check(get_buffer(render, n, c.byref(pointer)), "GetBuffer")
                 try:

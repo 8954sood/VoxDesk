@@ -16,7 +16,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .dsp import (RATE, MODEL_RATE, MicTest, Resample3,
-                  SampleBlocks, meter_db)
+                  SampleBlocks, meter_energy)
 from .deepfilter import DeepFilterNet3, DELAYS, HOP as DF_HOP, synthesis_advance
 from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT, FAST_SYNTHESIS_ADVANCE, LOW_LATENCY_SYNTHESIS_ADVANCE
 
@@ -269,8 +269,7 @@ class FixedVoice:
     def reset(self):
         """Rebase after lost input without re-encoding or playing the reference."""
         self.skip = 0
-        self.inner.h.fill(0)
-        self.inner.c.fill(0)
+        self.inner.reset_recurrence()
         self.inner._start()
 
 
@@ -472,8 +471,8 @@ class _Pipeline:
         self.input_pos += frames
         self.captured_samples += frames
         self.capture_clock = (self.input_pos, stamp + frames/RATE)
-        self.input_db = meter_db(x)
-        self.input_energy += float(np.dot(x,x))
+        self.input_db, energy = meter_energy(x)
+        self.input_energy += energy
         with self.lock:
             if self.test:
                 self.test.write("raw",x,stamp)
@@ -594,8 +593,8 @@ class _Pipeline:
                         self.latency_ms = raw if self.latency_ms is None else .85*self.latency_ms+.15*raw
             if not delivered:
                 self.empty_callbacks += 1
-            self.output_db = meter_db(outdata[:,0])
-            self.output_energy += float(np.dot(outdata[:,0], outdata[:,0]))
+            self.output_db, energy = meter_energy(outdata[:,0])
+            self.output_energy += energy
             if self.test:
                 self.test.write("proc",outdata[:,0],stamp)
 
@@ -629,10 +628,11 @@ class _Pipeline:
                             self.input_discarded += discarded
                         fifo = np.empty(0,np.float32)
                     epoch, out_pos = chunk_epoch,pos
-                mic = x * self.ig
+                mic = x if self.ig == 1 else x * self.ig
                 if reducer is not None:
                     mic = reducer.process(mic)
-                fifo = np.concatenate((fifo,down.process(mic)))
+                samples = down.process(mic)
+                fifo = np.concatenate((fifo, samples)) if fifo.size else samples
                 # A fixed Stream already waits for a complete ONNX batch. A
                 # second chunk-size gate here delays it by up to another batch.
                 # Feed partial chunks immediately; never pad recurrent input.
@@ -647,7 +647,9 @@ class _Pipeline:
                     y = up.process(y)
                     if not np.isfinite(y).all():
                         raise FloatingPointError("후처리 결과에 유효하지 않은 샘플이 있습니다.")
-                    y = np.clip(y*self.og,-.98,.98)
+                    if self.og != 1:
+                        y *= self.og
+                    np.clip(y, -.98, .98, out=y)
                     self.generated_samples += len(y)
                     cap_pos, cap_time = self.capture_clock
                     attrib = cap_time - (cap_pos - out_pos + down.delay + up.delay) / RATE
@@ -751,9 +753,10 @@ class _Pipeline:
                 from .wasapi import SharedOutput
                 # VAC Lite advertises a 1 ms shared period that can distort
                 # the signal with its default cable interrupt interval.
-                period = 240 if outlet.name.casefold().endswith("(virtual audio cable)") else 0
+                vac = outlet.name.casefold().endswith("(virtual audio cable)")
                 output = SharedOutput(name=outlet.name, samplerate=RATE,
-                    channels=min(outlet.outputs,2),callback=callback,on_error=self.fail,period_frames=period)
+                    channels=min(outlet.outputs,2),callback=callback,on_error=self.fail,
+                    period_frames=240 if vac else 0, target_periods=1 if vac else 2)
                 self.output_backend = output.info
                 return output
             except (OSError, ValueError, TimeoutError) as exc:
@@ -843,10 +846,6 @@ class _Pipeline:
 
     def diagnostics(self):
         """Bounded metadata only; silent but valid samples count as delivered."""
-        def summary(values):
-            a = np.asarray(list(values), dtype=np.float64)
-            return dict(count=len(a), p50=float(np.percentile(a, 50)),
-                        p95=float(np.percentile(a, 95)), max=float(a.max())) if len(a) else None
         with self.lock:
             result = dict(provider=self.model_name, notice=self.notice,
                           output_backend=dict(self.output_backend),
@@ -865,19 +864,26 @@ class _Pipeline:
                           reset_output_samples=self.reset_output_samples,
                           source_age_limit_ms=1000*self.max_age,
                           output_queue_samples=self.output.size, input_queue_blocks=self.pending.qsize(),
-                          inference_ms=summary(self.inference_ms), latency_ms=summary(self.latencies),
                           filter_synthesis_advance_ms=1000 * synthesis_advance(self.cfg.noise_model, self.cfg.use_low_latency_denoise) / RATE,
                           noise_model=self.cfg.noise_model if self.cfg.denoise else None,
                           noise_filter="deepfilternet3" if self.cfg.denoise else "off",
                           synthesis_advance_ms=1000 * getattr(self.stream.inner, "synthesis_advance", 0) / MODEL_RATE,
                           speaker_on_gpu=getattr(self.stream.inner, "binding", None) is not None,
                           speaker_binding_notice=getattr(self.stream.inner, "binding_notice", ""),
-                          processing_ms=summary(self.processing_ms), queue_wait_ms=summary(self.queue_wait_ms),
-                          capture_age_ms=summary(self.capture_age_ms),dac_lead_ms=summary(self.dac_lead_ms),
-                          capture_frames=summary(self.capture_frames), playout_frames=summary(self.playout_frames),
-                          capture_period_ms=summary(self.capture_period_ms),
-                          playout_period_ms=summary(self.playout_period_ms), fault=self.reason,
-                          directml_problem=self.directml_problem())
+                          fault=self.reason, directml_problem=self.directml_problem())
+            windows = {name: list(getattr(self, attr)) for name, attr in (
+                ("inference_ms", "inference_ms"), ("latency_ms", "latencies"),
+                ("processing_ms", "processing_ms"), ("queue_wait_ms", "queue_wait_ms"),
+                ("capture_age_ms", "capture_age_ms"), ("dac_lead_ms", "dac_lead_ms"),
+                ("capture_frames", "capture_frames"), ("playout_frames", "playout_frames"),
+                ("capture_period_ms", "capture_period_ms"), ("playout_period_ms", "playout_period_ms"))}
+        # Never hold the playout lock while sorting thousands of timing samples.
+        for name, values in windows.items():
+            if values:
+                median, p95, p99 = map(float, np.percentile(values, [50, 95, 99]))
+                result[name] = dict(count=len(values), p50=median, p95=p95, p99=p99, max=max(values))
+            else:
+                result[name] = None
         result.update(self.losses())
         return result
 
