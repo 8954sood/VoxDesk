@@ -1,0 +1,102 @@
+import os
+from dataclasses import replace
+from pathlib import Path
+import numpy as np
+import pytest
+
+from voxdesk import engine, native_vac
+
+
+def test_vac_alias_resolves_only_to_its_render_pin():
+    mic = engine.Device(1, "USB Mic", 1, 0, "Windows WASAPI", 48000)
+    line = engine.Device(2, "Line 1 (Virtual Audio Cable)", 0, 2, "Windows WASAPI", 48000)
+    reader = replace(line, index=3, inputs=2, outputs=0)
+    ks = engine.Device(4, "Line Out (Virtual Cable 1)", 0, 2, "Windows WDM-KS", 48000)
+    rows = {d.index:d for d in (mic,line,reader,ks)}
+    assert native_vac.live_settings(rows, mic, line, 240, 0)["output"] == ks.name
+    with pytest.raises(ValueError):
+        native_vac.live_settings(rows, mic, replace(line,name="Other Virtual Output"),240,0)
+    with pytest.raises(ValueError):
+        native_vac.live_settings(rows, reader, ks, 240,0)
+    with pytest.raises(ValueError):
+        native_vac.live_settings({**rows,5:replace(ks,index=5)},mic,line,240,0)
+
+
+@pytest.mark.parametrize("variant,advance,df_advance", [("low_latency",312,264),("standard",288,0)])
+def test_native_fast_config_retains_profile_choices(monkeypatch,tmp_path,variant,advance,df_advance):
+    monkeypatch.setattr(native_vac.DeepFilterStore,"prepare",lambda *a,**k:True)
+    config = engine.EngineConfig(precision="fp16",device="gpu",threads=1,chunk_ms=8,buffer_ms=0,
+                                 noise_model=variant,denoise=True,low_latency_denoise=True,output_gain_db=-6)
+    c = native_vac.model_config(tmp_path,tmp_path,np.zeros(48000,"f"),config)
+    assert c["gpu"] and c["advance"] == advance and c["df_advance"] == df_advance
+    assert c["chunk"].endswith("chunk_fp16.onnx")
+    assert c["output_gain"] == pytest.approx(10**(-6/20))
+    assert replace(config, buffer_ms=8).synthesis_advance == 0
+    assert replace(config, denoise=False).synthesis_advance == 0
+
+
+@pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"),reason="local models required")
+@pytest.mark.parametrize("size,denoise,prewarm", [(1,False,False),(3907,True,False),(23217,False,True)])
+def test_native_file_keeps_partial_frames_silence_and_tail(size,denoise,prewarm):
+    models=Path(os.environ["VOXDESK_TEST_MODELS"])
+    rng=np.random.default_rng(477)
+    ref=rng.normal(0,.07,48000).astype("f")
+    cfg=engine.EngineConfig(device="cpu",prewarm=prewarm,denoise=denoise)
+    quiet=np.zeros(size,"f")
+    _, silence=engine._separate_samples(quiet,ref,models,cfg,output_rate=48000)
+    assert len(silence)==size and np.max(np.abs(silence)) < 1e-4
+    if size > 1:
+        raw=rng.normal(0,.09,size).astype("f")
+        source,voice=engine._separate_samples(raw,ref,models,cfg,output_rate=48000)
+        assert source is raw and voice.shape==raw.shape and np.isfinite(voice).all()
+        assert np.any(voice) and not np.array_equal(voice,raw)
+
+
+def test_native_driver_failure_retries_only_in_rust_and_closes_private_session(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    calls = []
+    folders = []
+    mic = engine.Device(1, "USB Mic", 1, 0, "Windows WASAPI", 48000)
+    out = engine.Device(2, "Line Out (Virtual Cable 1)", 0, 2, "Windows WDM-KS", 48000)
+    reader = engine.Device(3, "Line 1 (Virtual Audio Cable)", 1, 0, "Windows WASAPI", 48000)
+    monkeypatch.setattr(engine, "devices", lambda:[mic,out,reader])
+    monkeypatch.setattr(engine, "prepare_reference", lambda paths: np.zeros(48000, "f"))
+
+    def fake_spawn(directory, cfg, **pipes):
+        calls.append(cfg["gpu"])
+        folders.append(directory)
+        if cfg["gpu"]:
+            script = 'import sys; sys.exit("VoxLock initialization: test device removed")'
+        else:
+            script = """import sys;print('{"state":"running","provider":"CPUExecutionProvider"}');sys.stdin.read()"""
+        return subprocess.Popen([sys.executable, "-u", "-c", script], text=True, **pipes)
+
+    monkeypatch.setattr(native_vac, "spawn", fake_spawn)
+    live = engine.LiveEngine(tmp_path)
+    try:
+        live.start(1, 2, [], engine.EngineConfig(device="gpu"))
+        assert calls == [True, False]
+        status = live.status()
+        assert status["provider"] == "CPUExecutionProvider" and "device removed" in status["notice"]
+    finally:
+        live.stop()
+    assert live.status()["state"] == "stopped"
+    assert not folders[-1].exists()
+
+
+@pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"), reason="local models required")
+@pytest.mark.parametrize("size,config,expected,tolerance", [
+    (191, engine.EngineConfig(), [-.008407,-.005508,-.051971,-.060992,-.048918,-.033304,
+                                 .007644,.054530,.080322,.079437,.074652,.072037], .0005),
+    (6981, engine.PRESETS["strong"], [.000088,.005991,.032863,-.036977,.026143,-.034232,
+                                     .040332,-.031877,.028989,-.031666,.041854,-.049761], .004),
+])
+def test_short_file_reflection_and_enrollment_alignment(size, config, expected, tolerance):
+    # Sampled from the pre-migration engine on the same analytic signal and pinned INT8 model.
+    ref = (.12 * np.sin(np.arange(48000) * 2*np.pi*191/16000)).astype("f")
+    t = np.arange(size) / 48000
+    signal = (.13*np.sin(2*np.pi*191*t) + .02*np.sin(2*np.pi*621*t)).astype("f")
+    _, voice = engine._separate_samples(signal, ref, Path(os.environ["VOXDESK_TEST_MODELS"]),
+                                        config, output_rate=48000)
+    np.testing.assert_allclose(voice[np.linspace(0,size-1,12,dtype=int)], expected, atol=tolerance, rtol=0)

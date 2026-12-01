@@ -4,7 +4,35 @@ from ctypes import wintypes as w
 from contextlib import contextmanager
 import time
 
-from .wasapi import _guid, _method, _check, _release, _Key, _Value
+import uuid
+
+GUID = c.c_ubyte * 16
+
+def _guid(value):
+    return GUID.from_buffer_copy(uuid.UUID(value).bytes_le)
+
+
+def _method(pointer, index, result, *args):
+    table = c.cast(pointer, c.POINTER(c.POINTER(c.c_void_p))).contents
+    return c.WINFUNCTYPE(result, c.c_void_p, *args)(table[index])
+
+
+def _check(hr, operation):
+    if hr < 0:
+        raise OSError(f"{operation}: HRESULT 0x{hr & 0xFFFFFFFF:08x}")
+
+
+def _release(pointer):
+    if pointer:
+        _method(pointer, 2, w.ULONG)(pointer)
+
+
+class _Key(c.Structure):
+    _fields_ = [("guid", GUID), ("pid", w.DWORD)]
+
+
+class _Value(c.Structure):
+    _fields_ = [("vt", w.WORD), ("reserved", w.WORD * 3), ("value", c.c_void_p), ("extra", c.c_void_p)]
 
 
 def _create(clsid, iid):

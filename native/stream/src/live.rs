@@ -18,7 +18,7 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(out: *mut i64) -> i32;
     fn QueryPerformanceFrequency(out: *mut i64) -> i32;
 }
-fn clock() -> f64 {
+pub(crate) fn clock() -> f64 {
     static FREQ: OnceLock<f64> = OnceLock::new();
     let hz = *FREQ.get_or_init(|| {
         let mut n = 0;
@@ -41,12 +41,32 @@ pub struct Settings {
     pub capture_period: u32,
     #[serde(default)]
     pub trace: bool,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub stage_timing: bool,
+    #[serde(default)]
+    pub buffer_ms: usize,
+    #[serde(default)]
+    pub chunk_ms: usize,
 }
 impl Settings {
     pub fn validate(&self, synthetic: bool) -> Result<()> {
         ensure!(
-            self.samples >= 480 && self.samples.is_multiple_of(480) && self.samples <= 48000 * 3600,
+            (self.managed && !synthetic && self.samples == 0)
+                || (self.samples >= 480
+                    && self.samples.is_multiple_of(480)
+                    && self.samples <= 48000 * 3600
+                    && !self.managed),
             "Invalid stream duration"
+        );
+        ensure!(
+            self.buffer_ms <= 60 && matches!(self.chunk_ms, 0 | 8 | 16 | 24 | 32 | 40 | 48),
+            "Invalid buffering"
+        );
+        ensure!(
+            !self.stage_timing || self.trace,
+            "Stage timing requires a synthetic trace"
         );
         ensure!((48..=480).contains(&self.period), "Invalid VAC period");
         ensure!(
@@ -63,11 +83,23 @@ impl Settings {
         Ok(())
     }
 }
+impl Settings {
+    fn limit(&self) -> usize {
+        if self.managed {
+            usize::MAX
+        } else {
+            self.samples
+        }
+    }
+}
 const RAW_CAPACITY: usize = 4;
 const DENOISED_CAPACITY: usize = 20;
 struct Input {
+    df_start: f64,
+    df_end: f64,
     first: f64,
     samples: [f32; 480],
+    raw: [f32; 480],
 }
 struct Output {
     first: f64,
@@ -97,6 +129,9 @@ struct Playout {
     pub recovered_quiet: usize,
 }
 pub struct Render {
+    meters: Option<Arc<crate::control::Meters>>,
+    prefill: usize,
+    age_limit: f64,
     rx: Consumer<Output>,
     partial: Option<Output>,
     pos: usize,
@@ -122,7 +157,10 @@ impl Render {
         dst.fill(0.);
         let mut n = 0;
         let mut repair_budget = frames / 4;
-        while n < frames {
+        if self.prefill > 0 && self.rx.slots() >= self.prefill {
+            self.prefill = 0;
+        }
+        while n < frames && self.prefill == 0 {
             if self.partial.is_none() {
                 let Ok(block) = self.rx.pop() else { break };
                 if block.len == 0 {
@@ -164,11 +202,17 @@ impl Render {
             }
             // Allow late speech to use only the time already lost to an actual underrun.
             // A separate hard limit still bounds stale output after prolonged loss of service.
-            if age > 0.0995 + self.missing.min(9600) as f64 / 48000. {
+            if age > self.age_limit + self.missing.min(9600) as f64 / 48000. {
                 self.missing = self.missing.saturating_sub(block.len - self.pos);
                 self.report.stale += block.len - self.pos;
                 self.partial = None;
                 continue;
+            }
+            if n == 0
+                && let Some(m) = &self.meters
+            {
+                m.latency_us
+                    .store((age.max(0.) * 1e6) as u64, Ordering::Relaxed);
             }
             self.ready = true;
             let take = (frames - n).min(block.len - self.pos);
@@ -206,6 +250,16 @@ impl Render {
             }
         } else {
             self.report.priming += frames;
+        }
+        if let Some(m) = &self.meters {
+            m.output_power
+                .store(crate::control::power(dst).to_bits(), Ordering::Relaxed);
+            m.stale.store(self.report.stale as u64, Ordering::Relaxed);
+            m.underflows
+                .store(self.report.underflows, Ordering::Relaxed);
+            if self.ready && n < frames {
+                m.starves.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Some(trace) = &mut self.trace
             && trace.len() + frames <= self.max_trace
@@ -267,15 +321,18 @@ fn capture(
         ..Default::default()
     };
     let mut packet = Input {
+        df_start: 0.,
+        df_end: 0.,
         first: 0.,
         samples: [0.; 480],
+        raw: [0.; 480],
     };
     let mut offset = 0;
     ac.start_stream()?;
-    while !stop.load(Ordering::Acquire) && rec.frames < s.samples {
+    while !stop.load(Ordering::Acquire) && rec.frames < s.limit() {
         event.wait_for_event(1500)?;
         loop {
-            if rec.frames >= s.samples || stream.get_next_packet_size()?.unwrap_or(0) == 0 {
+            if rec.frames >= s.limit() || stream.get_next_packet_size()?.unwrap_or(0) == 0 {
                 break;
             }
             let (count, info) = stream.read_from_device(&mut bytes)?;
@@ -290,7 +347,7 @@ fn capture(
                 rec.discontinuities += 1;
                 bail!("WASAPI capture discontinuity");
             }
-            for i in 0..count.min(s.samples - rec.frames) {
+            for i in 0..count.min(s.limit() - rec.frames) {
                 let position = rec.frames + i;
                 if offset == 0 {
                     packet.first = first + i as f64 / 48000.;
@@ -310,12 +367,15 @@ fn capture(
                     worker.unpark();
                     offset = 0;
                     packet = Input {
+                        df_start: 0.,
+                        df_end: 0.,
                         first: 0.,
                         samples: [0.; 480],
+                        raw: [0.; 480],
                     };
                 }
             }
-            rec.frames += count.min(s.samples - rec.frames);
+            rec.frames += count.min(s.limit() - rec.frames);
         }
     }
     ac.stop_stream()?;
@@ -353,7 +413,7 @@ fn denoise(
     separator: thread::Thread,
     stop: &AtomicBool,
 ) -> Result<Capture> {
-    let mut df = crate::model::Denoiser::new(cfg)?;
+    let mut df = crate::model::Denoiser::optional(cfg)?;
     let _audio_task = AudioTask::register();
     let (send, mut rx) = RingBuffer::new(RAW_CAPACITY);
     let worker = thread::current();
@@ -362,9 +422,18 @@ fn denoise(
         let mut peak = 0;
         let result = (|| -> Result<()> {
             let mut frames = 0;
-            while frames < s.samples && !stop.load(Ordering::Acquire) {
+            while frames < s.limit() && !stop.load(Ordering::Acquire) {
                 if let Ok(mut block) = rx.pop() {
-                    block.samples = df.process(&block.samples, cfg.input_gain)?;
+                    if s.managed {
+                        block.raw = block.samples;
+                    }
+                    if s.stage_timing {
+                        block.df_start = clock();
+                    }
+                    block.samples = crate::model::filter(&mut df, &block.samples, cfg.input_gain)?;
+                    if s.stage_timing {
+                        block.df_end = clock();
+                    }
                     tx.push(block).map_err(|_| {
                         anyhow::anyhow!("VoxLock input ring full at {frames} frames")
                     })?;
@@ -405,7 +474,12 @@ pub fn run(
     let (mut send_output, output) = RingBuffer::<Output>::new(20);
     let limit = settings.samples + 48000 * 2;
     let finished = Arc::new(AtomicBool::new(false));
+    let mut control = settings.managed.then(crate::control::Control::new);
     let render = Render {
+        meters: control.as_ref().map(|c| c.meters.clone()),
+        prefill: settings.buffer_ms.div_ceil(8),
+        age_limit: 0.0995
+            + (settings.buffer_ms + settings.chunk_ms.saturating_sub(8)) as f64 / 1000.,
         finished: finished.clone(),
         rx: output,
         partial: None,
@@ -430,6 +504,11 @@ pub fn run(
     )?;
     let worker = thread::current();
     let stop = AtomicBool::new(false);
+    let mut packet_times = Vec::with_capacity(if settings.stage_timing {
+        settings.samples / 384 + 2
+    } else {
+        0
+    });
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
         let source = scope.spawn(|| denoise(cfg, settings, stimulus, send_input, worker, &stop));
         let _audio_task = AudioTask::register();
@@ -437,8 +516,29 @@ pub fn run(
         let mut generated = 0usize;
         let mut last = Instant::now();
         let processing = (|| -> Result<()> {
-            while captured < settings.samples {
+            while captured < settings.limit() {
+                if settings.chunk_ms > 10
+                    && captured % (settings.chunk_ms * 48) < 480
+                    && input.slots() < settings.chunk_ms.div_ceil(10)
+                    && !source.is_finished()
+                {
+                    ensure!(
+                        last.elapsed() < Duration::from_secs(3),
+                        "Microphone clock stopped"
+                    );
+                    thread::park_timeout(Duration::from_millis(2));
+                    continue;
+                }
                 if let Ok(block) = input.pop() {
+                    if let Some(c) = &mut control {
+                        c.input(
+                            &block.raw,
+                            captured,
+                            cfg.result.parent().unwrap_or(std::path::Path::new(".")),
+                            cfg.gpu,
+                        )?;
+                    }
+                    let taken = if settings.stage_timing { clock() } else { 0. };
                     captured += 480;
                     last = Instant::now();
                     processor.process(&block.samples, |pcm| {
@@ -455,7 +555,20 @@ pub fn run(
                         send_output
                             .push(packet)
                             .map_err(|_| anyhow::anyhow!("Render ring full; stream stopped"))?;
+                        if let Some(c) = &mut control {
+                            c.output(pcm, generated);
+                        }
                         generated += pcm.len();
+                        if settings.stage_timing {
+                            packet_times.push((
+                                generated,
+                                captured,
+                                block.df_start,
+                                block.df_end,
+                                taken,
+                                clock(),
+                            ));
+                        }
                         Ok(())
                     })?;
                 } else if source.is_finished() {
@@ -501,7 +614,7 @@ pub fn run(
     serde_json::to_writer(
         std::fs::File::create(&cfg.result)?,
         &serde_json::json!({"capture":cap,"render":render.report,
-        "generated":generated,"inference_ms":processor.inference,"provider":if cfg.gpu{"DmlExecutionProvider"}else{"CPUExecutionProvider"}}),
+        "packet_times":packet_times,"model_times":processor.model_times,"generated":generated,"inference_ms":processor.inference,"provider":if cfg.gpu{"DmlExecutionProvider"}else{"CPUExecutionProvider"}}),
     )?;
     Ok(())
 }
@@ -511,9 +624,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_capture_requires_vac_disables_synthetic_tracing_and_has_no_time_limit() {
+        let mut settings: Settings=serde_json::from_str(r#"{"microphone":"USB microphone","output":"Line Out (Virtual Cable 1)","portaudio":"portaudio.dll","samples":0,"period":240,"managed":true}"#).unwrap();
+        assert!(settings.validate(false).is_ok());
+        assert_eq!(settings.limit(), usize::MAX);
+        assert!(settings.validate(true).is_err());
+        settings.trace = true;
+        assert!(settings.validate(false).is_err());
+        settings.trace = false;
+        settings.output = "Other virtual device".into();
+        assert!(settings.validate(false).is_err());
+    }
+    #[test]
     fn playout_partitions_valid_silence_late_data_and_starvation() {
         let (mut tx, rx) = RingBuffer::new(3);
         let mut state = Render {
+            meters: None,
+            prefill: 0,
+            age_limit: 0.0995,
             rx,
             partial: None,
             pos: 0,
@@ -571,6 +699,9 @@ mod tests {
     fn timely_24ms_inference_survives_32ms_chunks_and_10ms_callbacks() {
         let (mut tx, rx) = RingBuffer::new(20);
         let mut state = Render {
+            meters: None,
+            prefill: 0,
+            age_limit: 0.0995,
             rx,
             partial: None,
             pos: 0,
@@ -613,6 +744,9 @@ mod tests {
     fn ordinary_partial_shortage_cannot_shorten_later_audio() {
         let (mut tx, rx) = RingBuffer::new(8);
         let mut state = Render {
+            meters: None,
+            prefill: 0,
+            age_limit: 0.0995,
             rx,
             partial: None,
             pos: 0,
@@ -659,6 +793,9 @@ mod tests {
     fn voiced_samples_survive_a_150ms_stall_and_latency_recovers_in_quiet_audio() {
         let (mut tx, rx) = RingBuffer::new(20);
         let mut state = Render {
+            meters: None,
+            prefill: 0,
+            age_limit: 0.0995,
             rx,
             partial: None,
             pos: 0,

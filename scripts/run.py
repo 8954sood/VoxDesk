@@ -15,52 +15,47 @@ MODELS = ROOT.parent / "models"
 
 
 def self_test():
-    import onnxruntime as ort
+    import subprocess
+    import tempfile
+    from dataclasses import replace
     import numpy as np
-    from voxdesk.engine import EngineConfig, create_model, devices, gpu_available
-    from voxdesk.model_store import ModelStore
+    from voxdesk import native_vac
+    from voxdesk.engine import EngineConfig, _separate_samples, devices
+    from voxdesk.model_store import DF_FILES, DeepFilterStore, ModelStore
     store = ModelStore(DATA, MODELS)
-    result = {"python":sys.version,"ort":ort.__version__,"providers":ort.get_available_providers()}
-    ref = (np.sin(np.arange(48000,dtype=np.float32)*2*np.pi*173/16000)*.06).astype(np.float32)
-    from voxdesk.deepfilter import DeepFilterNet3, library
-    from voxdesk.model_store import DF_FILES, DeepFilterStore
-    library()  # validate the weight-free native runtime even on first install
     noise = DeepFilterStore(DATA)
-    filters = {}
-    for variant in DF_FILES:
-        if not noise.installed(variant):
-            filters[variant] = "not installed"
+    cfg = EngineConfig(device="cpu", chunk_ms=8, buffer_ms=0, low_latency_denoise=True)
+    ref = (.06*np.sin(np.arange(48000)*2*np.pi*173/16000)).astype(np.float32)
+    result = {"engine":"Rust", "providers":["CPUExecutionProvider"], "deepfilternet3_models":{}}
+    with tempfile.TemporaryDirectory(prefix="VoxDesk-probe-") as tmp:
+        for variant in (None, *DF_FILES):
+            if variant and not noise.installed(variant):
+                result["deepfilternet3_models"][variant] = "not installed"
+                continue
+            config = replace(cfg, denoise=bool(variant), noise_model=variant or "standard")
+            args = native_vac.model_config(Path(tmp), store.root, ref, config)
+            with native_vac.spawn(Path(tmp), args, arguments=["--probe"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    output, error = proc.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+                if proc.returncode:
+                    raise RuntimeError(error)
+            if not variant and json.loads(output)["directml"]:
+                result["providers"].append("DmlExecutionProvider")
+            if variant:
+                result["deepfilternet3_models"][variant] = "ok"
+    for key, precision, device in (("cpu_inference","int8","cpu"),("gpu_fp16_inference","fp16","gpu")):
+        if not store.prepare(precision, online=False):
+            result[key] = "not installed"
             continue
-        with DeepFilterNet3(variant, fast_synthesis=True) as reducer:
-            audio = np.concatenate((reducer.process(ref), reducer.flush()))
-            if len(audio) != len(ref) or not np.isfinite(audio).all() or not audio.any():
-                raise RuntimeError(f"DeepFilterNet3 streaming self-test failed ({variant})")
-        filters[variant] = "ok"
-    result["deepfilternet3_models"] = filters
-    result["deepfilternet3_inference"] = "ok" if "ok" in filters.values() else "미실행: 선택 모델 미설치"
-    # A model/ABI smoke test, not a separation-quality test.
-    if store.prepare("int8"):
-        vc = create_model(store.root, EngineConfig(device="cpu"))
-        y = vc.isolate(np.r_[ref[:2048],ref[:2048]],sample=ref)
-        assert len(y)==4096 and np.isfinite(y).all()
-        result["cpu_inference"]="ok"
-        fast = EngineConfig(device="cpu", precision="int8", chunk_ms=8, buffer_ms=0,
-                            denoise=True, low_latency_denoise=True)
-        voice = create_model(store.root, fast).stream(ref)
-        fast_audio = np.concatenate((voice.push(ref[:4096]), voice.finish_file()))
-        if len(fast_audio) != 4096 or not np.isfinite(fast_audio).all() or not fast_audio.any():
-            raise RuntimeError("Low latency synthesis self-test failed")
-        result["low_latency_synthesis"] = "ok"
-    else:
-        result["cpu_inference"]="미실행: VoxDesk에서 INT8 모델을 먼저 다운로드하세요."
-    if gpu_available() and store.prepare("fp16"):
-        try:
-            vg=create_model(store.root, EngineConfig(device="gpu",precision="fp16"))
-            gy=vg.isolate(ref[:4096],sample=ref)
-            assert len(gy)==4096 and np.isfinite(gy).all()
-            result["gpu_fp16_inference"]="ok; CPU fallback operators possible"
-        except Exception as e:
-            result["gpu_fp16_inference"]=str(e)
+        config = replace(cfg, precision=precision, device=device)
+        _, voice = _separate_samples(ref[:4097], ref, store.root, config, output_rate=48000)
+        if not np.isfinite(voice).all() or not voice.any():
+            raise RuntimeError("Rust VoxLock self-test failed")
+        result[key] = "ok"
     try:
         result["devices"] = [vars(d) for d in devices()]
     except Exception as e:

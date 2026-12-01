@@ -1,4 +1,4 @@
-"""Build the optional VAC native engine plus the notices for its pinned Rust dependencies."""
+"""Build the production VAC native engine plus the notices for its pinned Rust dependencies."""
 import argparse
 import json
 from pathlib import Path

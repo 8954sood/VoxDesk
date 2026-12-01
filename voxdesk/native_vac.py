@@ -1,61 +1,114 @@
-"""Run the experimental Rust Fast engine against the local VAC Line 1 endpoint."""
+"""Run the Rust engine against the local VAC Line 1 endpoint."""
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import os
+import sys
 import subprocess
 import tempfile
 
-from . import engine, vac
-from .dsp import Resample3
+from . import vac
+from .dsp import fir_coefficients
 from .model_store import DF_FILES, DeepFilterStore, ModelStore, PRECISIONS
 from .profiles import ProfileStore
 from .settings import Settings, data_dir
-from .voxlock_core import WIN2
+import numpy as np
+import importlib.util
+
+
+def runtime_dir():
+    bundled = Path(__file__).resolve().parent / "onnxruntime"
+    if bundled.is_dir():
+        return bundled
+    # Development installs use the native libraries from the DirectML wheel.
+    spec = importlib.util.find_spec("onnxruntime")
+    if spec and spec.origin:
+        return Path(spec.origin).parent / "capi"
+    return bundled
+
+
+def model_config(directory, model_dir, reference, config):
+    config.checked()
+    path = directory / "enrollment.f32"
+    np.asarray(reference, dtype="<f4").tofile(path)
+    df = DeepFilterStore(data_dir())
+    if config.denoise and not df.prepare(config.noise_model, online=False):
+        raise ValueError("선택한 DeepFilterNet3 모델을 먼저 설치해 주세요.")
+    enroll, chunk = PRECISIONS[config.precision]
+    window = (0.5 - 0.5 * np.cos(2*np.pi*np.arange(512)/512)).astype(np.float32)**2
+    return dict(ort_library=str(runtime_dir() / "onnxruntime.dll"),
+                df_library=str(Path(__file__).with_name("vox_df3.dll")),
+                weights=str(df.root / DF_FILES[config.noise_model]),
+                enroll=str(Path(model_dir) / (enroll+".onnx")), chunk=str(Path(model_dir) / (chunk+".onnx")),
+                reference=str(path), gpu=config.device == "gpu", threads=config.threads,
+                fir=fir_coefficients(config.clarity).tolist(), win=window.tolist(),
+                input_gain=10**(config.input_gain_db/20), output_gain=10**(config.output_gain_db/20),
+                denoise=config.denoise, advance=config.synthesis_advance, prewarm=config.prewarm,
+                df_delay=480 if config.noise_model == "low_latency" else 1440,
+                df_advance=264 if config.use_low_latency_denoise and config.noise_model=="low_latency" else 0,
+                result=str(directory / "result.bin"))
+
+
+def live_settings(rows, mic, out, period, samples):
+    import sounddevice
+    from .engine import VIRTUAL_DEVICE
+    if not mic.inputs or "WASAPI" not in mic.api or VIRTUAL_DEVICE.search(mic.name):
+        raise ValueError("물리 WASAPI 마이크를 선택해 주세요.")
+    if not vac.is_render(out) or not vac.endpoints(rows)[1]:
+        raise ValueError("VAC Line 1 출력과 녹음 장치를 확인해 주세요.")
+    if not vac.is_ks_render(out):
+        pins = [dev for dev in rows.values() if vac.is_ks_render(dev)]
+        if len(pins) != 1:
+            raise ValueError("VAC Line 1 WDM-KS 출력을 선택해 주세요.")
+        out = pins[0]
+    return dict(microphone=mic.name, output=out.name, portaudio=str(sounddevice._libname),
+                period=period, samples=samples)
 
 
 def configuration(directory, rows, microphone, output, reference, mode, clarity, period, seconds):
-    import onnxruntime
-    import sounddevice
-
-    mic, out = rows[microphone], rows[output]
-    if not mic.inputs or "WASAPI" not in mic.api or engine.VIRTUAL_DEVICE.search(mic.name):
-        raise ValueError("Select a physical WASAPI microphone.")
-    if not vac.is_ks_render(out) or not vac.endpoints(rows)[1]:
-        raise ValueError("Select VAC Line 1 WDM-KS with its WASAPI recording endpoint enabled.")
-    store, noise = ModelStore(data_dir()), DeepFilterStore(data_dir())
+    from . import engine
     precision = "int8" if mode == "cpu" else "fp16"
-    if not store.prepare(precision, online=False) or not noise.prepare("low_latency", online=False):
-        raise ValueError(f"Install VoxLock {precision} and DeepFilterNet3 low latency in VoxDesk first.")
+    store = ModelStore(data_dir())
+    if not store.prepare(precision, online=False):
+        raise ValueError(f"Install VoxLock {precision} first.")
     if reference is None:
         profiles = ProfileStore(data_dir() / "profiles")
         key = Settings.load(data_dir() / "settings.json").profile
         reference = profiles.path(key, profiles.selected_take(key).key)
-    reference_file = directory / "enrollment.f32"
-    engine.prepare_reference([reference]).tofile(reference_file)
-    enroll, chunk = PRECISIONS[precision]
-    return dict(
-        ort_library=str(Path(onnxruntime.__file__).parent / "capi" / "onnxruntime.dll"),
-        df_library=str(Path(__file__).with_name("vox_df3.dll")), weights=str(noise.root / DF_FILES["low_latency"]),
-        chunk=str(store.root / (chunk + ".onnx")), enroll=str(store.root / (enroll + ".onnx")),
-        reference=str(reference_file), gpu=mode == "gpu", threads=2 if mode == "cpu" else 1,
-        fir=Resample3(True, clarity=clarity).fir.tolist(), win=WIN2.tolist(), input_gain=1., output_gain=1.,
-        live=dict(microphone=mic.name, output=out.name, portaudio=str(sounddevice._libname),
-                  samples=seconds * 48000, period=period),
-        result=str(directory / "stats.json"),
-    )
+    settings = engine.EngineConfig(device=mode, precision=precision, threads=2 if mode=="cpu" else 1,
+                                   chunk_ms=8, buffer_ms=0, clarity=clarity, denoise=True,
+                                   low_latency_denoise=True, noise_model="low_latency")
+    cfg = model_config(directory, store.root, engine.prepare_reference([reference]), settings)
+    cfg["live"] = live_settings(rows, rows[microphone], rows[output], period, seconds * 48000)
+    cfg["result"] = str(directory / "stats.json")
+    return cfg
 
 
-def run(directory, cfg, executable=None):
+def spawn(directory, cfg, executable=None, arguments=(), **pipes):
     config_file = directory / "stream.json"
     config_file.write_text(json.dumps(cfg), encoding="utf-8")
     exe = executable or Path(__file__).with_name("voxdesk-stream.exe")
-    subprocess.run([str(exe), str(config_file)], check=True, timeout=60 + cfg["live"]["samples"] / 48000)
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join((str(runtime_dir()), str(Path(sys.executable).parent), env.get("PATH", "")))
+    return subprocess.Popen([str(exe), str(config_file), *arguments], text=True, encoding="utf-8", errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, **pipes)
+
+
+def run(directory, cfg, executable=None):
+    with spawn(directory, cfg, executable) as proc:
+        try:
+            if proc.wait(timeout=60 + cfg["live"]["samples"]/48000):
+                raise RuntimeError("Rust VAC stream failed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
     return json.loads(Path(cfg["result"]).read_text(encoding="utf-8"))
 
 
 def main():
+    from . import engine
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--microphone", type=int)

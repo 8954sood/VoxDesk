@@ -1,3 +1,40 @@
+# Rust 엔진과 VAC 검증
+
+Windows GUI의 실시간 분리, 파일 분리, Diagnostics.cmd 및 VAC 수신 측정은 동일한 `voxdesk-stream.exe`를 호출한다. Python은 GUI, 장치 선택, 모델 관리와 측정 파형 비교를 담당한다. 실시간 오디오, DeepFilterNet3, VoxLock 및 출력 큐는 Rust 프로세스에서 동작한다.
+
+## Windows 11 실측
+
+FIFINE USB, RTX 5070 Ti, 실제 VAC Lite Line 1. Fast 8 ms, 추가 버퍼 0, DF3 저지연, 선명도 끔, 출력 지연 요청 5 ms. 각 경로에 동일한 로컬 합성 단어 세 개를 네 번씩 주입하고 파일 분리 파형과 VAC 수신 파형을 대조했다. 기준 시각은 마이크 콜백의 도착 시각과 패킷 안 표식 위치로 추정했다. 마이크 ADC와 게임 내부 지연은 측정 범위 밖이다.
+
+| 포터블 경로 | VAC 수신 p50 / p95 / p99 | 표식 | 앱 재생 부족 | 장치 언더런 | 오래된 출력 폐기 |
+|---|---:|---:|---:|---:|---:|
+| Rust CPU INT8 | 48.59 / 53.92 / 54.78 ms | 12/12 | 72샘플 | 0 | 0 |
+| Rust DirectML FP16 | 47.55 / 53.50 / 53.53 ms | 12/12 | 72샘플 | 0 | 0 |
+
+두 회차에서 입력 불연속은 0회였다. CPU / DirectML의 VoxLock 추론 p95는 4.97 / 4.37 ms였다. 이 표는 짧은 수신 시험 결과다. 기존 Python 파일 경로와 별도로 대조한 CPU INT8 파일 출력의 상대 RMS 오차는 표준 DF3 −56.94 dB, 저지연 DF3 −44.93 dB, 등록 음성 사전 입력을 사용하는 강력 프리셋 −31.77 dB, 191샘플 입력 −130.17 dB였다. 수치는 로컬 시험 파형에 해당한다.
+
+포터블 Qt 시작 버튼에서 실제 마이크 → Rust DirectML → VAC 경로를 열고, 마이크 테스트에서 원본·분리 48,000샘플씩을 반환한 뒤 중지했다. 빈 설정 디렉터리와 로컬 모델이 설치된 설정 디렉터리에서 포터블 EXE 자체 진단을 각각 실행했다.
+
+## 재현 명령
+
+소스에서는 Windows용 Rust 및 Python 의존성을 준비한 뒤 아래 명령으로 실행한다. 파일 및 실기기 검사는 해당 모델 설치 후 진행한다.
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python scripts/build_deepfilter.py
+python scripts/build_native_stream.py --out voxdesk
+cargo test --locked --manifest-path native/stream/Cargo.toml
+python -m pytest -q
+python -m voxdesk.native_vac --list
+python scripts/measure_native_vac.py --microphone $mic --output $vacOut --reader $vacIn --reference ref.wav --speech one.wav --speech two.wav --speech three.wav --engine gpu --period 240 --repeat 4 --stage-timing
+```
+
+포터블에서는 `runtime/python.exe`와 `app/measure_native_vac.py`를 사용한다. 장치 번호는 위 목록에서 선택한다. `--stage-timing`은 합성 입력의 프레임별 DF3, 작업 스레드 대기, VoxLock, 합성·상향 FIR, 출력 큐 등록 시간과 콜백 타임스탬프를 JSON에 기록한다.
+
+## 이전 버전 측정 기록
+
+아래 내용은 각 측정 당시 커밋과 실행 도구를 기준으로 한다. Python 실시간 계측기의 마지막 버전은 [0d0cb26](https://github.com/8954sood/VoxDesk/tree/0d0cb2683e3f6efa24990b1be53c33f562df420a)이다.
+
 ## 실시간 단계별 실측 · 2026-12-01
 
 로컬 main `5004d43`, Windows 11 · FIFINE USB · RTX 5070 Ti · VAC Lite Line 1. DF3 저지연과 VoxLock 8 ms, 추가 버퍼 0, 선명도 끔, CPU INT8 2스레드 / DirectML FP16 1스레드. 동일한 로컬 합성 단어 세 개를 8번씩 반복해 회차당 44.56초를 검사했다. GUI 엔진은 합성 파형을 주입하는 기존 실기기 측정기로 실행했다. 평상시 처리 설정에는 변경이 없다.

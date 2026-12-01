@@ -97,19 +97,19 @@ impl Stream {
                 stream: std::ptr::null_mut(),
                 state: Some(Box::new(state)),
             };
-            let device = (0..count())
-                .find(|&i| {
-                    let Some(d) = info(i).as_ref() else {
-                        return false;
-                    };
-                    let Some(h) = host(d.host).as_ref() else {
-                        return false;
-                    };
-                    d.outputs >= 2
-                        && h.kind == 11
-                        && CStr::from_ptr(d.name).to_string_lossy() == name
-                })
+            let mut matches = (0..count()).filter(|&i| {
+                let Some(d) = info(i).as_ref() else {
+                    return false;
+                };
+                let Some(h) = host(d.host).as_ref() else {
+                    return false;
+                };
+                d.outputs >= 2 && h.kind == 11 && CStr::from_ptr(d.name).to_string_lossy() == name
+            });
+            let device = matches
+                .next()
                 .context("Selected VAC WDM-KS render endpoint is unavailable")?;
+            ensure!(matches.next().is_none(), "Ambiguous VAC WDM-KS endpoint");
             let params = Params {
                 device,
                 channels: 2,

@@ -46,8 +46,22 @@ def finalize_portable(stage, dest):
             raise RuntimeError("Optional DeepFilterNet3 weights in portable archive")
         if "VoxDesk/VoxDesk-Uninstall.exe" not in z.namelist():
             raise RuntimeError("Missing portable uninstaller")
+        if any("/site-packages/onnxruntime/" in name for name in z.namelist()):
+            raise RuntimeError("Unexpected Python inference runtime in portable")
         err=z.testzip()
         if err:raise RuntimeError(f"Archive CRC failed for {err}")
+
+def install_ort_dlls(site, app):
+    ort = site / "onnxruntime"
+    native_ort = app / "voxdesk" / "onnxruntime"
+    native_ort.mkdir()
+    for dll in (ort / "capi").glob("*.dll"):
+        shutil.copy2(dll, native_ort)
+    for notice in ("LICENSE", "ThirdPartyNotices.txt", "Privacy.md"):
+        if (ort / notice).is_file():
+            shutil.copy2(ort / notice, native_ort)
+    shutil.rmtree(ort)
+
 
 def add_native_stream(stage, build):
     native = build / "voxdesk-stream.exe"
@@ -102,10 +116,9 @@ def main():
     for f in required:
         if not (site/f).is_file():raise RuntimeError(f"Missing bundled component: {f}")
     app=stage/"app"; app.mkdir()
-    shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll"))
+    shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll","*.exe"))
     shutil.copy2(ROOT/"scripts"/"run.py",app/"run.py")
-    shutil.copy2(ROOT/"scripts"/"measure_cable.py",app/"measure_cable.py")
-    shutil.copy2(ROOT/"scripts"/"stage_timing.py",app/"stage_timing.py")
+    install_ort_dlls(site, app)
     shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
     add_native_stream(stage, build)

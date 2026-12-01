@@ -1,5 +1,5 @@
 use crate::{Config, floats};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use libloading::Library;
 use ort::{
     ep,
@@ -9,13 +9,11 @@ use ort::{
 };
 use std::{ffi::c_void, time::Instant};
 
-// Same trained framing and low-latency overlap as voxlock_core.py and deepfilter.py.
+// VoxLock was trained with a centered 512-sample window and 128-sample hops.
 const FFT: usize = 512;
 const HOP: usize = 128;
 const ADVANCE: usize = 312;
 const END: usize = ADVANCE + HOP;
-const CARRY: usize = FFT - END;
-const DF_ADVANCE: usize = 264;
 pub const MAX_OUTPUT: usize = 3 * (END - FFT / 2);
 
 type Frame = unsafe extern "C" fn(*mut c_void, *const f32, *mut f32) -> bool;
@@ -28,6 +26,9 @@ pub struct Denoiser {
     _library: Library,
 }
 impl Denoiser {
+    pub fn optional(c: &Config) -> Result<Option<Self>> {
+        c.denoise.then(|| Self::new(c)).transpose()
+    }
     pub fn new(c: &Config) -> Result<Self> {
         let weights = std::fs::read(&c.weights)?;
         // The launcher resolves the bundled weight-free library and checks model hashes.
@@ -40,7 +41,7 @@ impl Denoiser {
                     )?;
             let frame = *library.get(b"vox_df3_frame")?;
             let free = *library.get(b"vox_df3_free")?;
-            let handle = create(weights.as_ptr(), weights.len(), 480, DF_ADVANCE);
+            let handle = create(weights.as_ptr(), weights.len(), c.df_delay, c.df_advance);
             ensure!(!handle.is_null(), "DeepFilterNet3 initialization failed");
             Ok(Self {
                 handle,
@@ -60,6 +61,12 @@ impl Denoiser {
             "DeepFilterNet3 frame failed"
         );
         Ok(result)
+    }
+}
+pub fn filter(df: &mut Option<Denoiser>, samples: &[f32; 480], gain: f32) -> Result<[f32; 480]> {
+    match df {
+        Some(denoiser) => denoiser.process(samples, gain),
+        None => Ok(samples.map(|x| x * gain)),
     }
 }
 impl Drop for Denoiser {
@@ -211,10 +218,18 @@ pub struct Processor {
     filled: usize,
     first: bool,
     win: Vec<f32>,
-    tail: [f32; CARRY],
+    advance: usize,
+    head_trim: usize,
+    overlap: [f32; FFT],
+    envelope: [f32; FFT],
     gain_out: f32,
     record_times: bool,
+    watch_gpu: bool,
+    timed_hops: usize,
+    late_hops: usize,
     pub inference: Vec<f64>,
+    stage_timing: bool,
+    pub model_times: Vec<(usize, f64, f64, f64)>,
 }
 impl Processor {
     pub fn new(c: &Config) -> Result<Self> {
@@ -222,18 +237,35 @@ impl Processor {
             matches!(c.fir.len(), 63 | 161) && c.win.len() == 512,
             "Invalid DSP coefficients"
         );
-        Ok(Self {
-            sep: Separator::new(c)?,
+        let mut proc = Self {
+            sep: Separator::new(c).context("VoxLock initialization")?,
             down: Fir::new(c.fir.clone(), c.fir.len()),
             up: Fir::new(c.fir.clone(), c.fir.len().div_ceil(3)),
             phase: 0,
-            skip: 480 - DF_ADVANCE,
+            skip: if c.denoise {
+                c.df_delay - c.df_advance
+            } else {
+                0
+            },
             window: [0.; 512],
             filled: 0,
             first: true,
             win: c.win.clone(),
-            tail: [0.; CARRY],
+            advance: c.advance,
+            head_trim: FFT / 2 + if c.prewarm { 18000 } else { 0 },
+            overlap: [0.; FFT],
+            envelope: [0.; FFT],
             gain_out: c.output_gain,
+            stage_timing: c.live.as_ref().is_some_and(|s| s.stage_timing),
+            model_times: Vec::with_capacity(
+                c.live
+                    .as_ref()
+                    .filter(|s| s.stage_timing)
+                    .map_or(0, |s| s.samples / 384 + 2),
+            ),
+            watch_gpu: c.gpu && c.live.as_ref().is_some_and(|s| s.managed),
+            timed_hops: 0,
+            late_hops: 0,
             record_times: c.live.as_ref().is_some_and(|s| s.trace),
             inference: Vec::with_capacity(
                 c.live
@@ -241,14 +273,156 @@ impl Processor {
                     .filter(|s| s.trace)
                     .map_or(0, |s| s.samples / 384 + 2),
             ),
-        })
+        };
+        if c.prewarm && c.live.is_some() {
+            let lead = Self::lead(c)?;
+            let mut padded: Vec<_> = lead[1..=FFT / 2].iter().rev().copied().collect();
+            padded.extend(lead);
+            let mut used = 0;
+            for frame in padded.windows(FFT).step_by(HOP) {
+                let mut fr = [0.; FFT];
+                proc.sep.run(frame.try_into()?, &mut fr)?;
+                proc.synthesize(&fr, &mut |_| anyhow::bail!("Unexpected enrollment output"))?;
+                proc.first = false;
+                used += HOP;
+            }
+            proc.filled = padded.len() - used;
+            proc.window[..proc.filled].copy_from_slice(&padded[used..]);
+        }
+        Ok(proc)
     }
+    fn lead(c: &Config) -> Result<Vec<f32>> {
+        let reference = floats(&c.reference)?;
+        let mut lead = reference[reference.len() - 16000..].to_vec();
+        lead.resize(18000, 0.);
+        Ok(lead)
+    }
+    fn synthesize(
+        &mut self,
+        fr: &[f32; FFT],
+        emit: &mut impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        let mut out = [0.; MAX_OUTPUT];
+        let begin = if self.first { 0 } else { self.advance };
+        let end = self.advance + HOP;
+        for (t, value) in fr.iter().enumerate().skip(begin) {
+            self.overlap[t] += value;
+            self.envelope[t] += self.win[t];
+        }
+        let trim = self.head_trim.min(end - begin);
+        self.head_trim -= trim;
+        let count = end - begin - trim;
+        for (i, t) in (begin + trim..end).enumerate() {
+            let w = self.envelope[t];
+            let value = if w > 1e-11 {
+                self.overlap[t] / w
+            } else {
+                self.overlap[t]
+            };
+            self.up.put(value * -1.5);
+            for p in 0..3 {
+                out[3 * i + p] = (self.up.value(p, 3) * self.gain_out).clamp(-0.98, 0.98);
+            }
+        }
+        let chunk = &out[..3 * count];
+        ensure!(
+            chunk.iter().all(|v| v.is_finite()),
+            "Nonfinite separator output"
+        );
+        if !chunk.is_empty() {
+            emit(chunk)?;
+        }
+        self.overlap.copy_within(HOP.., 0);
+        self.envelope.copy_within(HOP.., 0);
+        self.overlap[FFT - HOP..].fill(0.);
+        self.envelope[FFT - HOP..].fill(0.);
+        Ok(())
+    }
+
+    pub fn file(
+        &mut self,
+        c: &Config,
+        audio: &[f32],
+        mut emit: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(audio.iter().all(|v| v.is_finite()), "Nonfinite file input");
+        if audio.is_empty() {
+            return Ok(());
+        }
+        let mut df = Denoiser::optional(c)?;
+        let mut model_input = Vec::with_capacity((audio.len() + c.fir.len()).div_ceil(3));
+        if c.prewarm {
+            model_input.extend(Self::lead(c)?);
+        }
+        let mut down = |x| {
+            self.down.put(x);
+            if self.phase == 0 {
+                model_input.push(self.down.value(0, 1));
+            }
+            self.phase = (self.phase + 1) % 3;
+        };
+        // Flush exactly the denoiser delay, then the combined group delay of the two FIRs.
+        let delay = self.skip;
+        for start in (0..audio.len() + delay).step_by(480) {
+            let mut block = [0.; 480];
+            let n = audio.len().saturating_sub(start).min(480);
+            if n != 0 {
+                block[..n].copy_from_slice(&audio[start..start + n]);
+            }
+            let out = filter(&mut df, &block, c.input_gain)?;
+            let begin = delay.saturating_sub(start).min(480);
+            let end = (delay + audio.len() - start).min(480);
+            for &v in &out[begin..end] {
+                down(v);
+            }
+        }
+        for _ in 0..c.fir.len() - 1 {
+            down(0.);
+        }
+        // Center padding reflects the true end, including files shorter than a model window.
+        let len = model_input.len();
+        let reflected = |i: isize| {
+            let cycle = (2 * len - 2) as isize;
+            let pos = i.rem_euclid(cycle) as usize;
+            model_input[if pos < len { pos } else { 2 * len - 2 - pos }]
+        };
+        for start in (0..=len).step_by(HOP) {
+            let window = std::array::from_fn(|i| reflected((start + i) as isize - 256));
+            let mut fr = [0.; FFT];
+            self.sep
+                .run(&window, &mut fr)
+                .context("VoxLock inference")?;
+            self.synthesize(&fr, &mut emit)?;
+            self.first = false;
+        }
+        let mut tail = Vec::with_capacity((FFT - self.advance) * 3);
+        // The accumulated final window starts at the synthesis advance.
+        if !c.prewarm {
+            self.head_trim = 0;
+        }
+        for t in self.advance..FFT {
+            if self.head_trim != 0 {
+                self.head_trim -= 1;
+                continue;
+            }
+            let w = self.envelope[t];
+            let y = self.overlap[t] / if w > 1e-11 { w } else { 1. };
+            self.up.put(-1.5 * y);
+            for phase in 0..3 {
+                tail.push((self.up.value(phase, 3) * self.gain_out).clamp(-0.98, 0.98));
+            }
+        }
+        emit(&tail)
+    }
+
     pub fn process(
         &mut self,
         denoised: &[f32; 480],
         mut emit: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
-        for &x in &denoised[self.skip..] {
+        let skip = self.skip.min(denoised.len());
+        self.skip -= skip;
+        for (offset, &x) in denoised[skip..].iter().enumerate() {
             self.down.put(x);
             if self.phase == 0 {
                 let y = self.down.value(0, 1);
@@ -266,38 +440,53 @@ impl Processor {
                 }
                 if self.filled == 512 {
                     let mut fr = [0.; 512];
+                    let entered = if self.stage_timing {
+                        crate::live::clock()
+                    } else {
+                        0.
+                    };
                     let start = Instant::now();
-                    self.sep.run(&self.window, &mut fr)?;
-                    if self.record_times {
-                        self.inference.push(start.elapsed().as_secs_f64() * 1000.);
-                    }
-                    let mut out = [0.; MAX_OUTPUT];
-                    let begin = if self.first { 256 } else { ADVANCE };
-                    for (i, t) in (begin..END).enumerate() {
-                        let mut v = fr[t];
-                        let mut w = self.win[t];
-                        if !self.first && i < CARRY {
-                            v += self.tail[i];
-                            w += self.win[END + i];
+                    self.sep
+                        .run(&self.window, &mut fr)
+                        .context("VoxLock inference")?;
+                    if self.record_times || self.watch_gpu {
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                        if self.record_times {
+                            self.inference.push(elapsed);
                         }
-                        self.up.put((v / w) * (-0.5) * 3.);
-                        for p in 0..3 {
-                            out[3 * i + p] =
-                                (self.up.value(p, 3) * self.gain_out).clamp(-0.98, 0.98);
+                        if self.watch_gpu {
+                            self.timed_hops += 1;
+                            self.late_hops += usize::from(elapsed > 8.);
+                            if self.timed_hops == 64 {
+                                ensure!(
+                                    self.late_hops < 48,
+                                    "VoxLock inference repeatedly exceeded the 8 ms hop budget"
+                                );
+                                self.timed_hops = 0;
+                                self.late_hops = 0;
+                            }
                         }
                     }
-                    let chunk = &out[..3 * (END - begin)];
-                    ensure!(
-                        chunk.iter().all(|v| v.is_finite()),
-                        "Nonfinite separator output"
-                    );
-                    emit(chunk)?;
-                    self.tail.copy_from_slice(&fr[END..]);
+                    if self.stage_timing {
+                        let inferred = crate::live::clock();
+                        let mut finished = None;
+                        self.synthesize(&fr, &mut |pcm| {
+                            finished = Some(crate::live::clock());
+                            emit(pcm)
+                        })?;
+                        if let Some(ready) = finished {
+                            self.model_times
+                                .push((skip + offset + 1, entered, inferred, ready));
+                        }
+                    } else {
+                        self.synthesize(&fr, &mut emit)?;
+                    }
                     self.window.copy_within(128..512, 0);
                     self.filled = 384;
-                    self.first = false;
+
                     // Sample 256 was part of the reflection AND is next in the real input.
-                    if begin == 256 {
+                    if self.first {
+                        self.first = false;
                         self.window[384] = y;
                         self.filled = 385;
                     }
@@ -305,7 +494,6 @@ impl Processor {
             }
             self.phase = (self.phase + 1) % 3;
         }
-        self.skip = 0;
         Ok(())
     }
 }

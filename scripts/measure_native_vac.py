@@ -8,7 +8,9 @@ import time
 import numpy as np
 import sounddevice as sd
 
-from measure_cable import RATE, detect, probe_signal, trace_marker
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from voxdesk.measurements import RATE, detect, probe_signal, trace_marker
 from voxdesk import engine, native_vac, vac
 
 
@@ -25,7 +27,7 @@ def measure(args, directory):
     raw, markers = probe_signal(args.speech, [engine.read_audio(p, RATE) for p in args.speech], args.repeat)
     cfg = native_vac.configuration(directory, rows, args.microphone, args.output, args.reference,
                                    args.engine, args.clarity, args.period, 1)
-    cfg["live"].update(samples=len(raw), trace=True)
+    cfg["live"].update(samples=len(raw), trace=True, stage_timing=args.stage_timing)
     cfg["stimulus"] = str(directory / "synthetic.f32")
     raw.tofile(cfg["stimulus"])
     file_config = engine.EngineConfig(device="cpu", precision="fp16" if cfg["gpu"] else "int8",
@@ -46,8 +48,13 @@ def measure(args, directory):
                         latency="low", blocksize=0, callback=receive, extra_settings=sd.WasapiSettings(auto_convert=True)):
         stats = native_vac.run(directory, cfg)
         time.sleep(.12)
-    source = np.asarray(stats["capture"].pop("events"))
-    callbacks = np.asarray(stats["render"].pop("events"))
+    source = np.asarray(stats["capture"]["events"])
+    callbacks = np.asarray(stats["render"]["events"])
+    if not args.stage_timing:
+        stats["capture"].pop("events")
+        stats["render"].pop("events")
+        stats.pop("packet_times", None)
+        stats.pop("model_times", None)
     playback = (np.fromfile(Path(cfg["result"]).with_suffix(".render.f32"), "f"), callbacks[:, 0], callbacks[:, 1])
     received = (np.concatenate(frames), np.asarray(ends), np.asarray(times))
     results = []
@@ -65,6 +72,15 @@ def measure(args, directory):
     latencies = [r["reader_callback_ms"] for r in results if r["valid"]]
     silent = sum(r.get("reason") == "silent_reference" for r in results)
     errors = [r["wave_error_db"] for r in results if r["valid"]]
+    if args.stage_timing:
+        packets = np.asarray(stats["packet_times"])
+        runs = np.asarray(stats["model_times"])
+        if len(packets) != len(runs) or not len(runs):
+            raise RuntimeError("Incomplete native stage trace")
+        stats["stage_ms"] = {key: percentiles(interval * 1000) for key, interval in (
+            ("df3", packets[:,3]-packets[:,2]), ("worker_wait",packets[:,4]-packets[:,3]),
+            ("voxlock",runs[:,2]-runs[:,1]), ("synthesis_and_fir",runs[:,3]-runs[:,2]),
+            ("queue_publish",packets[:,5]-runs[:,3]))}
     stats.update(wave_error_db=percentiles(errors), worst_wave_error_db=max(errors, default=None),
                  above_error_limit=sum(v > args.max_wave_error_db for v in errors), max_wave_error_db=args.max_wave_error_db)
     stats.update(inference_ms=percentiles(stats["inference_ms"]), receiving_ms=percentiles(latencies),
@@ -81,6 +97,7 @@ if __name__ == "__main__":
         p.add_argument("--"+endpoint, type=int, required=True)
     p.add_argument("--period", type=int, choices=(192, 240), default=240)
     p.add_argument("--max-wave-error-db", type=float, default=-30.)
+    p.add_argument("--stage-timing", action="store_true", help="Include per-hop DF3, VoxLock, synthesis and output queue timestamps.")
     p.add_argument("--repeat", type=int, default=8)
     p.add_argument("--engine", choices=("cpu", "gpu"), default="cpu")
     p.add_argument("--clarity", action="store_true")

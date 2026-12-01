@@ -1,3 +1,4 @@
+mod control;
 mod live;
 mod model;
 mod portaudio;
@@ -18,12 +19,35 @@ struct Config {
     threads: usize,
     fir: Vec<f32>,
     win: Vec<f32>,
+    #[serde(default = "enabled")]
+    denoise: bool,
+    #[serde(default = "default_df_delay")]
+    df_delay: usize,
+    #[serde(default = "default_df_advance")]
+    df_advance: usize,
+    #[serde(default = "default_advance")]
+    advance: usize,
+    #[serde(default)]
+    prewarm: bool,
     live: Option<live::Settings>,
     input_gain: f32,
     output_gain: f32,
     stimulus: Option<PathBuf>,
     result: PathBuf,
 }
+fn enabled() -> bool {
+    true
+}
+fn default_df_delay() -> usize {
+    480
+}
+fn default_df_advance() -> usize {
+    264
+}
+fn default_advance() -> usize {
+    312
+}
+
 fn floats(p: &Path) -> Result<Vec<f32>> {
     let raw = std::fs::read(p)?;
     ensure!(raw.len() % 4 == 0, "Unaligned float file");
@@ -51,8 +75,39 @@ fn main() -> Result<()> {
         (1..=8).contains(&c.threads) && c.input_gain.is_finite() && c.output_gain.is_finite(),
         "Invalid processing parameters"
     );
+    ensure!(
+        matches!(c.df_delay, 480 | 1440)
+            && matches!(c.df_advance, 0 | 264)
+            && (c.df_advance == 0 || c.df_delay == 480)
+            && matches!(c.advance, 0 | 288 | 312),
+        "Invalid model timing"
+    );
     if let Some(s) = &c.live {
         s.validate(c.stimulus.is_some())?;
+    }
+    if let Some(mode) = std::env::args_os().nth(2) {
+        ensure!(mode == "--probe", "Unknown mode");
+        use ort::ep::ExecutionProvider;
+        let _env = ort::init_from(&c.ort_library)?
+            .with_telemetry(false)
+            .build()?;
+        let gpu = ort::ep::DirectML::is_available()?;
+        if c.denoise {
+            let mut df = model::Denoiser::new(&c)?;
+            let mut energy = 0.;
+            for step in 0..40 {
+                let frame =
+                    std::array::from_fn(|i| (((step * 480 + i) as f32 * 0.025).sin()) * 0.12);
+                let enhanced = df.process(&frame, 1.)?;
+                energy += enhanced.iter().map(|v| v * v).sum::<f32>();
+            }
+            ensure!(
+                energy.is_finite() && energy > 0.,
+                "DeepFilterNet3 probe produced no signal"
+            );
+        }
+        println!("{}", serde_json::json!({"directml":gpu}));
+        return Ok(());
     }
     let mut proc = model::Processor::new(&c)?;
     if let Some(s) = &c.live {
@@ -66,18 +121,19 @@ fn main() -> Result<()> {
     )?;
     use std::io::Write;
     let mut out = std::io::BufWriter::new(std::fs::File::create(&c.result)?);
-    ensure!(
-        audio.len().is_multiple_of(480),
-        "Offline streaming fixture must end on a 480-sample boundary"
-    );
-    let mut denoiser = model::Denoiser::new(&c)?;
-    for block in audio.chunks_exact(480) {
-        proc.process(&denoiser.process(block.try_into()?, c.input_gain)?, |s| {
-            for x in s {
-                out.write_all(&x.to_le_bytes())?;
-            }
-            Ok(())
-        })?;
-    }
+    let mut skip = c.fir.len() - 1;
+    let mut written = 0;
+    proc.file(&c, &audio, |pcm| {
+        let cut = skip.min(pcm.len());
+        skip -= cut;
+        let take = (pcm.len() - cut).min(audio.len() - written);
+        for x in &pcm[cut..cut + take] {
+            out.write_all(&x.to_le_bytes())?;
+        }
+        written += take;
+        Ok(())
+    })?;
+    ensure!(written == audio.len(), "Incomplete file synthesis");
+    out.flush()?;
     Ok(())
 }

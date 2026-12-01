@@ -1,0 +1,77 @@
+import numpy as np
+import pytest
+
+from voxdesk.measurements import RATE, detect, trace_marker, probe_signal
+
+
+def test_stage_timing_uses_the_callback_containing_the_same_sample():
+    rng = np.random.default_rng(59)
+    template = rng.normal(size=1200).astype("float32")
+    wave = np.zeros(RATE, np.float32)
+    wave[5000:6200] = template
+    render_ends = np.arange(95, RATE, 96)
+    reader_ends = np.arange(479, RATE, 480)
+    # Callback time is shared by all samples in its packet, even if the
+    # best match begins partway through that packet.
+    render = (wave, render_ends, 2 + (render_ends + 1) / RATE)
+    reader = (wave, reader_ends, 2.040 + (reader_ends + 1) / RATE)
+    sent = 2.05
+    hit = detect(*reader, template, sent, with_index=True)
+    stages = trace_marker(render, reader, template, sent, hit)
+    assert stages["render_match"] and stages["reader_render_match"]
+    assert stages["input_to_render_ms"] == pytest.approx(56.)
+    assert stages["render_to_reader_ms"] == pytest.approx(44.)
+    assert hit["reader_callback_ms"] == pytest.approx(100.)
+
+    silent_reader = (np.zeros_like(wave), *reader[1:])
+    missing = detect(*silent_reader, template, sent, with_index=True)
+    stages = trace_marker(render, silent_reader, template, sent, missing)
+    assert stages["render_match"] and not stages["reader_render_match"]
+    assert "render_to_reader_ms" not in stages
+    silent = trace_marker(render, reader, np.zeros_like(template), sent, {"valid": False})
+    assert not silent["render_match"] and "input_to_render_ms" not in silent
+
+
+def test_marker_reports_the_packet_arrival_and_the_sample_time():
+    rng = np.random.default_rng(123)
+    template = rng.normal(size=2400).astype("float32")
+    wave = np.zeros(RATE, "float32")
+    offset = RATE // 4
+    wave[offset:offset + len(template)] = template
+    positions = np.arange(479, RATE, 480)
+    arrivals = 1 + (positions + 1) / RATE
+    hit = detect(wave, positions, arrivals, template, 1.15)
+    assert hit["valid"]
+    assert hit["reader_callback_ms"] == pytest.approx(110)
+    assert hit["interpolated_ms"] == pytest.approx(100, abs=.03)
+    assert hit["correlation"] == pytest.approx(1)
+
+
+def test_silent_reference_is_inconclusive():
+    wave = np.zeros(RATE, dtype="float32")
+    positions = np.arange(479, RATE, 480)
+    assert detect(wave, positions, positions / RATE, wave[:2400], .1)["reason"] == "silent_reference"
+    assert detect(wave, positions, positions / RATE, np.ones(2400), .1)["reason"] == "silent_capture"
+
+
+@pytest.mark.parametrize("gain,passes", [(1., True), (.5, False), (-1., False)])
+def test_wave_error_at_actual_gain_and_polarity(gain, passes):
+    ref = np.random.default_rng(13).normal(0, .1, 1200).astype(np.float32)
+    wave = np.zeros(RATE, np.float32)
+    wave[5000:6200] = gain * ref
+    ends = np.arange(479, RATE, 480)
+    hit = detect(wave, ends, (ends + 1) / RATE, ref, .1)
+    assert hit["valid"]
+    assert (hit['wave_error_db'] <= -30.) == passes
+
+
+def test_continuous_probe_preserves_spacing_and_bounds_generated_audio():
+
+    clip = np.ones(12001, np.float32)
+    raw, markers = probe_signal(["a"], [clip], 2)
+    assert [pos for pos, _, _ in markers] == [48000, 84480]
+    for pos, _, _ in markers:
+        np.testing.assert_array_equal(raw[pos:pos+len(clip)], clip)
+        assert not raw[pos+len(clip):pos+36480].any()
+    with pytest.raises(ValueError, match="15 minutes"):
+        probe_signal(["a"], [clip], 1_000_000)
