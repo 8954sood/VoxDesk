@@ -24,6 +24,7 @@ def main():
             raise RuntimeError("Unexpected DeepFilterNet source or model")
         native = ROOT / "native/deepfilter"
         subprocess.run(["git", "apply", "--unidiff-zero", "--ignore-space-change", str(native / "time.patch")], cwd=src, check=True)
+        subprocess.run(["git", "apply", "--ignore-space-change", str(native / "external-model.patch")], cwd=src, check=True)
         shutil.copyfile(native / "capi.rs", src / "libDF/src/capi.rs")
         target = build / "deepfilter-target"
         subprocess.run(["cargo", "rustc", "--locked", "--target-dir", str(target), "-p", "deep_filter",
@@ -31,7 +32,11 @@ def main():
                         "--crate-type", "cdylib"], cwd=src, check=True)
         filename = {"win32": "df.dll", "linux": "libdf.so", "darwin": "libdf.dylib"}[sys.platform]
         output = ROOT / "voxdesk" / ("vox_df3" + Path(filename).suffix)
-        shutil.copyfile(target / "release" / filename, output)
+        compiled = target / "release" / filename
+        binary = compiled.read_bytes()
+        if any(weights.read_bytes() in binary for weights in (src / "models").glob("DeepFilterNet3*onnx.tar.gz")):
+            raise RuntimeError("DeepFilterNet weights embedded in the native runtime")
+        shutil.copyfile(compiled, output)
         print(output)
 
 

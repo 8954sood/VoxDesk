@@ -76,3 +76,20 @@ def test_reset_discards_recurrent_audio_and_pending_samples():
         assert pre.pending_samples == 0
         result = np.r_[pre.process(x[:779]), pre.process(x[779:]), pre.flush()]
     np.testing.assert_array_equal(result, finish(x))
+
+
+def test_low_latency_weights_stream_on_real_ten_ms_hops():
+    from voxdesk.model_store import DeepFilterStore
+    from voxdesk.settings import data_dir
+    if not DeepFilterStore(data_dir()).installed("low_latency"):
+        pytest.skip("optional DeepFilterNet3 low-latency weights required")
+    audio = np.random.default_rng(217).normal(0, .05, 13 * FRAME + 17).astype(np.float32)
+    with DeepFilterNet3("low_latency") as noise:
+        assert noise.process(audio[:FRAME]).size == 0
+        next_hop = noise.process(audio[FRAME:2 * FRAME])
+        assert len(next_hop) == FRAME
+        blocks = np.r_[next_hop, noise.process(audio[2 * FRAME:]), noise.flush()]
+        noise.reset()
+        entire = np.r_[noise.process(audio), noise.flush()]
+    assert len(blocks) == len(audio) and np.isfinite(blocks).all()
+    np.testing.assert_array_equal(blocks, entire)

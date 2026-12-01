@@ -342,12 +342,17 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
         name = url.split("/")[-1].split("?")[0]
         requests.append(name)
         return io.BytesIO(payloads[name])
+    noise_name = ms.DF_FILES["standard"]
+    payloads[noise_name] = b"optional noise model"
+    monkeypatch.setattr(ms.DeepFilterStore, "assets", {noise_name: (
+        len(payloads[noise_name]), hashlib.sha256(payloads[noise_name]).hexdigest())})
     root = tmp_path / "data"
     first = ms.ModelStore(root, fetch=fetch)
     second = ms.ModelStore(root, fetch=lambda _: pytest.fail("offline restart tried network"))
     for fresh, store in ((True, first), (False, second)):
         e = FakeEngine()
         w = ui.MainWindow(tmp_path / "no-bundled-model", settings_dir=root, engine=e, model_store=store)
+        w.noise_store._fetch = fetch if fresh else lambda _: pytest.fail("unexpected noise download")
         w.show()
         wait(app, lambda: w.model_event is None)
         assert w.model_panel.isVisible() == fresh
@@ -368,6 +373,10 @@ def test_first_run_download_button_and_offline_reopen(app, monkeypatch, tmp_path
             w.settings_dialog.setup.model_btn.click()
             wait(app, lambda: w.model_event is None)
             assert requests == ["enroll.onnx", "chunk_int8.onnx"]
+            assert not w.file_test.isEnabled() and "DeepFilterNet3" in w.inference_blocker()
+            w.settings_dialog.setup.noise_btn.click()
+            wait(app, lambda: w.noise_event is None)
+            assert requests == ["enroll.onnx", "chunk_int8.onnx", noise_name]
             w.settings_dialog.done_btn.click()
         assert w.file_test.isEnabled()
         assert not e.started and not w.requested
@@ -1170,3 +1179,33 @@ def test_fresh_vac_selection_and_saved_vb_selection_when_both_are_installed(desk
     window.refresh_devices()
     wait(app, lambda: not window.devices_checking)
     assert window.output_blocker()  # The VAC reader cannot complete a VB-CABLE route.
+
+
+def test_optional_noise_selection_only_changes_after_successful_download(desk, app, monkeypatch):
+    import hashlib
+    import io
+    from voxdesk.model_store import DF_FILES
+    w, _, _ = desk
+    blobs = {name: name.encode() for name in DF_FILES.values()}
+    monkeypatch.setattr(w.noise_store, "assets", {k: (len(v), hashlib.sha256(v).hexdigest()) for k, v in blobs.items()})
+    requests = []
+    def fetch(url):
+        name = url.rsplit("/", 1)[1]
+        requests.append(name)
+        return io.BytesIO(blobs[name])
+    w.noise_store._fetch = fetch
+    w.open_settings("processing")
+    panel = w.settings_dialog.setup
+    panel.noise_select.setCurrentIndex(panel.noise_select.findData("low_latency"))
+    assert not requests and w.config().noise_model == "standard"
+    assert not w.config().denoise and not w.inference_blocker()
+    panel.noise_btn.click()
+    wait(app, lambda: w.noise_event is None)
+    assert requests == [DF_FILES["low_latency"]]
+    assert Settings.load(w.settings_path).noise_model == w.config().noise_model == "low_latency"
+    panel.noise_select.setCurrentIndex(panel.noise_select.findData("standard"))
+    monkeypatch.setattr(w.noise_store, "_fetch", lambda _: io.BytesIO(b"corrupt"))
+    panel.noise_btn.click()
+    wait(app, lambda: w.noise_event is None)
+    assert w.config().noise_model == "low_latency" and "실패" in panel.noise_status.text()
+    w.settings_dialog.reject()

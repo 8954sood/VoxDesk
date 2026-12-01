@@ -42,6 +42,8 @@ def finalize_portable(stage, dest):
             if f.is_file(): z.write(f,f.relative_to(stage.parent).as_posix())
     with ZipFile(dest) as z:
         assert not any(x.lower().endswith(".onnx") or x.startswith("VoxDesk/models/") for x in z.namelist())
+        if any(Path(x).name.startswith("DeepFilterNet3") and x.endswith(".tar.gz") for x in z.namelist()):
+            raise RuntimeError("Optional DeepFilterNet3 weights in portable archive")
         if "VoxDesk/VoxDesk-Uninstall.exe" not in z.namelist():
             raise RuntimeError("Missing portable uninstaller")
         err=z.testzip()

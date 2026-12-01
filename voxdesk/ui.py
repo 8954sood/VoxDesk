@@ -13,7 +13,7 @@ import threading
 import time
 
 import numpy as np
-from PySide6.QtCore import QAbstractNativeEventFilter, QLockFile, QObject, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QLockFile, QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
@@ -25,7 +25,7 @@ import soxr
 
 from . import engine as api
 from . import vac, vbcable, visual
-from .model_store import Cancelled, ModelStore
+from .model_store import Cancelled, DeepFilterStore, ModelStore
 from .profiles import TARGET_SECONDS, ProfileStore, load_audio, mono16, validate_voice, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
 
@@ -1442,6 +1442,22 @@ class DeviceModelSections(QWidget):
         md.addLayout(row)
         md.addWidget(self.model_status)
         md.addWidget(self.progress)
+        noise, nv = visual.card()
+        layout.addWidget(noise)
+        nv.addWidget(visual.label("선택 설치 · DeepFilterNet3 소음 억제", "section"))
+        self.noise_select = visual.Select()
+        add_combo(self.noise_select, [("표준 · 8.0 MB", "standard"), ("저지연 · 36.4 MB", "low_latency")],
+                  window.settings.noise_model)
+        self.noise_btn = QPushButton()
+        self.noise_btn.clicked.connect(lambda: window.install_noise(self.noise_select.currentData()))
+        row = QHBoxLayout()
+        row.addWidget(self.noise_select, 1)
+        row.addWidget(self.noise_btn)
+        nv.addLayout(row)
+        self.noise_status = muted("")
+        self.noise_status.setWordWrap(True)
+        nv.addWidget(self.noise_status)
+        self.noise_select.currentIndexChanged.connect(self.sync)
         self.cable_more.toggled.connect(self.sync)
         self.model_more.toggled.connect(self.sync)
         self.sync()
@@ -1488,6 +1504,19 @@ class DeviceModelSections(QWidget):
     def sync(self, *_):
         w = self.window
         busy = w.cable_event is not None
+        variant = self.noise_select.currentData()
+        downloading = w.noise_event is not None
+        installed = w.noise_store.installed(variant)
+        selected = variant == w.settings.noise_model
+        self.noise_select.setEnabled(not downloading and not w.requested and not w.busy_mode)
+        self.noise_btn.setText("다운로드 취소" if downloading else "선택됨" if installed and selected
+                               else "모델 선택" if installed else "모델 설치 및 선택")
+        self.noise_btn.setEnabled(not w.requested and not w.busy_mode and
+                                  (not w.noise_event.is_set() if downloading else not (installed and selected)))
+        self.noise_status.setText(w.noise_note or (
+            "저지연 모델은 동시 발화와 박수 억제 결과가 표준과 다를 수 있어요." if variant == "low_latency" else
+            "설치됨 · 오프라인 사용 가능" if installed else
+            "필요한 모델만 GitHub에서 받습니다. VoxLock만 쓰려면 사용자 설정에서 마이크 소음 억제를 끄세요."))
         cable = w.cable_state
         labels = {
             "checking": "Windows에서 장치를 확인하는 중…",
@@ -1704,7 +1733,8 @@ class SettingsHub(QDialog):
                           "저장하지 않은 변경이 있어요." if dirty else
                           "이 PC에만 저장" if self.current_page == "profiles" else "")
         deferred = self.first and self.current_page == "processing" and (
-            not self.window.model_ready() or self.window.cable_state != "ready")
+            not self.window.model_ready() or self.window.cable_state != "ready" or
+            (self.window.config().denoise and not self.window.noise_store.installed(self.window.settings.noise_model)))
         self.done_btn.setText("나중에 / 메인으로" if deferred else "닫기")
 
     def done(self, code):
@@ -1721,6 +1751,7 @@ class SettingsHub(QDialog):
 
 
 class MainWindow(QMainWindow):
+    noise_progress = Signal(object, int, int)
     model_progress = Signal(object, int, int)
     cable_progress = Signal(object, str)
 
@@ -1730,6 +1761,10 @@ class MainWindow(QMainWindow):
         self.root = settings_dir or data_dir()
         self.models = model_store if model_store is not None else ModelStore(self.root, model_dir)
         self.model_dir = self.models.root
+        self.noise_store = DeepFilterStore(self.root)
+        self.noise_event = None
+        self.noise_note = ""
+        self.noise_progress.connect(self.on_noise_progress, Qt.ConnectionType.QueuedConnection)
         self.model_event = None
         self.model_precision = None
         self.model_checked = None
@@ -2000,6 +2035,28 @@ class MainWindow(QMainWindow):
         if not self.requested and not self.busy_mode and not self.model_ready():
             self.check_models(online=True)
 
+    def install_noise(self, variant):
+        if self.noise_event is not None:
+            self.noise_event.set()
+            self.noise_note = "다운로드를 취소하는 중…"
+            self.sync_settings()
+            return
+        if self.exiting or self.requested or self.busy_mode:
+            return
+        event = threading.Event()
+        self.noise_event = event
+        self.noise_note = "DeepFilterNet3 모델을 확인하는 중…"
+        self.sync_settings()
+        self.guard_controls()
+        self.worker.run(("noise", (event, variant)), lambda: self.noise_store.prepare(
+            variant, online=True, cancel=event.is_set,
+            progress=lambda done, total: self.noise_progress.emit(event, done, total)))
+
+    def on_noise_progress(self, event, done, total):
+        if not self.exiting and event is self.noise_event and not event.is_set():
+            self.noise_note = f"DeepFilterNet3 다운로드 · {done / 1e6:.1f} / {total / 1e6:.1f} MB"
+            self.sync_settings()
+
     def on_model_progress(self, event, done, total):
         if self.exiting or event is not self.model_event or event.is_set():
             return
@@ -2243,7 +2300,7 @@ class MainWindow(QMainWindow):
 
     def config(self, preset=None, *, include_legacy=False):
         key = preset or self.settings.preset
-        base = api.PRESETS.get(key, api.PRESETS["balanced"])
+        base = replace(api.PRESETS.get(key, api.PRESETS["balanced"]), noise_model=self.settings.noise_model)
         if self.settings.advanced.get("cable_short_period_default") is True:
             base = replace(base, short_output_period=True)
         custom = self.settings.advanced.get(key, {})
@@ -2295,6 +2352,10 @@ class MainWindow(QMainWindow):
                 return ("모델 다운로드가 끝날 때까지 기다려 주세요." if self.model_online
                         else "분리 모델을 확인하고 있어요.")
             return "설정 → 음성 처리에서 분리 모델을 설치하세요."
+        if self.noise_event is not None:
+            return "DeepFilterNet3 모델 선택이 끝날 때까지 기다려 주세요."
+        if self.config().denoise and not self.noise_store.installed(self.settings.noise_model):
+            return "설정 → 음성 처리에서 DeepFilterNet3 모델을 설치하거나 마이크 소음 억제를 끄세요."
         if self.config().device == "gpu" and not self.gpu:
             if not self.gpu_checked:
                 return "GPU 추론을 사용할 수 있는지 확인하고 있어요."
@@ -2376,6 +2437,12 @@ class MainWindow(QMainWindow):
         if self.model_event is None and self.model_panel.isHidden() != self.model_ready():
             self.refresh_model_panel()
         self.fit_main_layout()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest and hasattr(self, "poll"):
+            self.fit_main_layout()
+        return handled
 
     def fit_main_layout(self):
         # Wrapped prerequisite text and the model card appear only when needed.
@@ -2502,6 +2569,27 @@ class MainWindow(QMainWindow):
                 self.last_ui_error = ""
             self.check_models()
             self.refresh_model_panel()
+            self.guard_controls()
+        elif kind == "noise":
+            event, variant = gen
+            if event is not self.noise_event:
+                return
+            self.noise_event = None
+            if event.is_set() or isinstance(error, Cancelled):
+                self.noise_note = "다운로드를 취소했어요."
+            elif error or not value:
+                self.noise_note = str(error) if isinstance(error, (ValueError, RuntimeError)) else "모델을 저장하지 못했어요. 다시 시도해 주세요."
+            else:
+                updated = replace(self.settings, noise_model=variant)
+                try:
+                    updated.save(self.settings_path)
+                except OSError:
+                    self.noise_note = "모델은 설치했지만 선택을 저장하지 못했어요."
+                else:
+                    self.settings = updated
+                    self.noise_note = ""
+            self.refresh_preset_hint()
+            self.sync_settings()
             self.guard_controls()
         elif kind == "cable":
             if gen is not self.cable_event:
@@ -2729,6 +2817,8 @@ class MainWindow(QMainWindow):
         if self.exiting:
             return
         self.exiting = True
+        if self.noise_event is not None:
+            self.noise_event.set()
         if self.model_event is not None:
             self.model_event.set()
         if self.cable_event is not None:

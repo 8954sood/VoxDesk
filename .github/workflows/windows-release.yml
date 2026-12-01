@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Build DeepFilterNet3 streaming library and embedded weights
+      - name: Build DeepFilterNet3 weight-free streaming library
         run: |
           rustup override set 1.94.1
           python scripts/build_deepfilter.py
@@ -79,7 +79,13 @@ jobs:
           $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Self-test exited with $($process.ExitCode)" }
           $report = Get-Content "$env:VOXDESK_DATA_DIR/diagnostics.json" -Raw | ConvertFrom-Json
-          if ($report.deepfilternet3_inference -ne 'ok') { throw 'DeepFilterNet3 self-test failed' }
+          if ($report.deepfilternet3_models.standard -ne 'not installed' -or $report.deepfilternet3_models.low_latency -ne 'not installed') { throw 'Unexpected bundled weights' }
+          & package/VoxDesk/runtime/python.exe -c "from voxdesk.settings import data_dir; from voxdesk.model_store import DF_FILES, DeepFilterStore; s=DeepFilterStore(data_dir()); assert all(s.prepare(v, online=True) for v in DF_FILES)"
+          if ($LASTEXITCODE -ne 0) { throw 'DeepFilterNet3 model installation failed' }
+          $process = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Installed DeepFilterNet3 self-test failed' }
+          $report = Get-Content "$env:VOXDESK_DATA_DIR/diagnostics.json" -Raw | ConvertFrom-Json
+          if ($report.deepfilternet3_models.standard -ne 'ok' -or $report.deepfilternet3_models.low_latency -ne 'ok') { throw 'DeepFilterNet3 inference failed' }
           if ($report.providers -notcontains 'DmlExecutionProvider') { throw 'Missing DirectML provider' }
 
   publish:
@@ -97,4 +103,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt --latest \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxDesk ${GITHUB_REF_NAME#v}" \
-            --notes 'Windows 11 x64용 포터블입니다. ZIP 전체를 압축 해제하고 VoxDesk.exe를 실행하세요. Fast 저지연 처리가 기본인 단일 정식판입니다. 설정 → 음성 처리에서 가정용 VAC Lite를 설치할 수 있습니다. VoxDesk 출력은 Line Out (Virtual Cable 1), 게임 마이크는 Line 1 (Virtual Audio Cable)을 선택하세요.'
+            --notes 'Windows 11 x64용 포터블입니다. ZIP 전체를 압축 해제하고 VoxDesk.exe를 실행하세요. Fast 단일 정식판입니다. 음성 처리에서 DeepFilterNet3 저지연 또는 표준 모델을 선택해 설치하세요. VoxLock만 사용할 수도 있습니다. 설정 → 음성 처리에서 가정용 VAC Lite를 설치할 수 있습니다. VoxDesk 출력은 Line Out (Virtual Cable 1), 게임 마이크는 Line 1 (Virtual Audio Cable)을 선택하세요.'

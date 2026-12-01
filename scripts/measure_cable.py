@@ -109,7 +109,7 @@ def feed_microphone_clock(pipe, inlet, outlet, raw):
 
 def feed_timer(pipe, out, raw):
     positions, first_sample_times = [], []
-    reducer = engine.DeepFilterNet3()
+    reducer = engine.DeepFilterNet3(pipe.cfg.noise_model)
     try:
         render = pipe.open_output(out)
         pipe.audio_out = render
@@ -141,7 +141,7 @@ def measure(args):
         raise ValueError("Select a virtual render device and its WASAPI recording endpoint.")
     cfg = engine.EngineConfig(device=args.engine, precision=args.precision, threads=args.threads,
                               chunk_ms=args.chunk_ms, buffer_ms=0, clarity=getattr(args, "clarity", False),
-                              denoise=True, short_output_period=True, low_latency_denoise=args.low_latency)
+                              denoise=True, noise_model=args.noise_model, short_output_period=True, low_latency_denoise=args.low_latency)
     voice = engine.prepare_reference([args.reference])
     paths = args.speech if isinstance(args.speech, list) else [args.speech]
     utterances = [engine.read_audio(path, RATE) for path in paths]
@@ -253,9 +253,10 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=int)
     parser.add_argument("--reader", type=int)
     parser.add_argument("--microphone", type=int, help="Drive the test with this actual WASAPI mic's callbacks. Only test WAV samples are transmitted.")
+    parser.add_argument("--noise-model", choices=["standard", "low_latency"], default="standard")
     parser.add_argument("--engine", choices=["cpu", "gpu"], default="cpu")
     parser.add_argument("--precision", choices=engine.PRECISIONS, default="int8")
-    parser.add_argument("--low-latency", action="store_true", help="Use early VoxLock synthesis with standard DeepFilterNet3.")
+    parser.add_argument("--low-latency", action="store_true", help="Use early VoxLock synthesis with the selected DeepFilterNet3 model.")
     parser.add_argument("--chunk-ms", type=int, choices=[8, 16], default=8)
     parser.add_argument("--clarity", action="store_true", help="Enable the clarity filter in both the live path and file reference.")
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)

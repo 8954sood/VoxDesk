@@ -64,6 +64,13 @@ def _fetch(url):
 
 
 class ModelStore:
+    @property
+    def assets(self):
+        return ASSETS
+
+    def url(self, name):
+        return BASE + name + "?download=true"
+
     def __init__(self, data_dir, legacy=None, *, fetch=None):
         self.root = Path(data_dir) / "models" / REVISION
         self.legacy = Path(legacy) if legacy else None
@@ -91,12 +98,12 @@ class ModelStore:
         return all(self._trusted(name) for name in self.names(precision))
 
     def bytes_needed(self, precision):
-        return sum(ASSETS[name][0] for name in self.names(precision) if not self._trusted(name))
+        return sum(self.assets[name][0] for name in self.names(precision) if not self._trusted(name))
 
     def _valid_cache(self, name, cancel):
         path = self.root / name
         stamp = self._stamp(path)
-        size, expected = ASSETS[name]
+        size, expected = self.assets[name]
         if not stamp or stamp[0] != size:
             return False
         if self._verified.get(name) == stamp:
@@ -115,7 +122,7 @@ class ModelStore:
         return True
 
     def _install(self, name, src, cancel, update):
-        size, expected = ASSETS[name]
+        size, expected = self.assets[name]
         self.root.mkdir(parents=True, exist_ok=True)
         final = self.root / name
         fd, temp = tempfile.mkstemp(prefix=f".{name}.", suffix=".part", dir=self.root)
@@ -155,7 +162,7 @@ class ModelStore:
                     continue
                 old = self.legacy / name if self.legacy else None
                 stamp = self._stamp(old) if old else None
-                if stamp and stamp[0] == ASSETS[name][0]:
+                if stamp and stamp[0] == self.assets[name][0]:
                     try:
                         with old.open("rb") as src:
                             self._install(name, src, cancel, lambda _: None)
@@ -165,7 +172,7 @@ class ModelStore:
                 missing.append(name)
             if not online or not missing:
                 return not missing
-            total = sum(ASSETS[name][0] for name in missing)
+            total = sum(self.assets[name][0] for name in missing)
             done = 0
             progress(done, total)
             for name in missing:
@@ -178,7 +185,7 @@ class ModelStore:
                         progress(min(done + count, total - 1), total)
                         last = pct
                 try:
-                    with self._fetch(BASE + name + "?download=true") as src:
+                    with self._fetch(self.url(name)) as src:
                         self._install(name, src, cancel, update)
                 except HTTPError as exc:
                     code = exc.code
@@ -186,6 +193,53 @@ class ModelStore:
                     raise RuntimeError(f"모델 서버에서 오류가 발생했어요 (HTTP {code}). 다시 시도해 주세요.") from None
                 except (URLError, TimeoutError, ConnectionError):
                     raise RuntimeError("모델 서버에 연결할 수 없어요. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.") from None
-                done += ASSETS[name][0]
+                done += self.assets[name][0]
                 progress(done, total)
             return True
+
+
+DF_REV = "978576aa8400552a4ce9730838c635aa30db5e61"
+DF_BASE = f"https://raw.githubusercontent.com/Rikorose/DeepFilterNet/{DF_REV}/models/"
+DF_FILES = {"standard": "DeepFilterNet3_onnx.tar.gz", "low_latency": "DeepFilterNet3_ll_onnx.tar.gz"}
+
+
+class DeepFilterStore(ModelStore):
+    assets = {
+        DF_FILES["standard"]: (7983136, "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616"),
+        DF_FILES["low_latency"]: (36359660, "5998e58e8ba0e09bb76986ef97b84afa065a571ef282d4a1222f341e3251cf3a"),
+    }
+
+    def __init__(self, data_dir, *, fetch=None):
+        super().__init__(data_dir, fetch=fetch)
+        self.root = Path(data_dir) / "models" / "deepfilternet3" / DF_REV
+        self._checked = {}
+
+    @staticmethod
+    def names(variant):
+        return (DF_FILES[variant],)
+
+    def url(self, name):
+        return DF_BASE + name
+
+    def installed(self, variant):
+        name = DF_FILES[variant]
+        stamp = self._stamp(self.root / name)
+        if stamp is None:
+            return False
+        if self._checked.get(name) != stamp:
+            self._valid_cache(name, lambda: False)
+            self._checked[name] = stamp
+        return self._trusted(name)
+
+    def weights(self, variant):
+        name = DF_FILES[variant]
+        # Validate the exact bytes passed to the decoder, also for non-UI callers.
+        try:
+            with (self.root / name).open("rb") as src:
+                size, expected = self.assets[name]
+                blob = src.read(size + 1)
+                if len(blob) == size and hashlib.sha256(blob).hexdigest() == expected:
+                    return blob
+        except FileNotFoundError:
+            pass
+        raise RuntimeError("설정 → 음성 처리에서 선택한 DeepFilterNet3 모델을 설치하세요.")

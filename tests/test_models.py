@@ -116,3 +116,28 @@ def test_redirect_allowlist():
     for url in ("http://huggingface.co/", "https://evil-cdn.hf.co/", "https://huggingface.co.test/",
                 "https://user@huggingface.co/", "https://huggingface.co:8080/", "file:///tmp/a"):
         assert not ms._url_allowed(url)
+
+
+@pytest.mark.parametrize("variant", ["standard", "low_latency"])
+def test_optional_noise_download_is_explicit_atomic_and_offline(tmp_path, monkeypatch, variant):
+    name = ms.DF_FILES[variant]
+    blob = b"verified weights"
+    monkeypatch.setattr(ms.DeepFilterStore, "assets", {name: (len(blob), hashlib.sha256(blob).hexdigest())})
+    urls = []
+    def fetch(url):
+        urls.append(url)
+        return io.BytesIO(blob)
+    s = ms.DeepFilterStore(tmp_path, fetch=fetch)
+    assert not s.prepare(variant) and not s.installed(variant) and not urls
+    with pytest.raises(ms.Cancelled):
+        s.prepare(variant, online=True, cancel=lambda: True)
+    assert not urls and not s.root.exists()
+    assert s.prepare(variant, online=True) and s.weights(variant) == blob
+    assert urls == [ms.DF_BASE + name] and list(s.root.iterdir()) == [s.root / name]
+    offline = ms.DeepFilterStore(tmp_path, fetch=lambda _: pytest.fail("unexpected download"))
+    assert offline.installed(variant) and offline.prepare(variant, online=True)
+    (s.root / name).write_bytes(b"x" * len(blob))
+    assert not offline.installed(variant)
+    with pytest.raises(RuntimeError, match="DeepFilterNet3"):
+        offline.weights(variant)
+    assert s.prepare(variant, online=True) and s.weights(variant) == blob

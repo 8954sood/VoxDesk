@@ -22,12 +22,22 @@ def self_test():
     store = ModelStore(DATA, MODELS)
     result = {"python":sys.version,"ort":ort.__version__,"providers":ort.get_available_providers()}
     ref = (np.sin(np.arange(48000,dtype=np.float32)*2*np.pi*173/16000)*.06).astype(np.float32)
-    from voxdesk.deepfilter import DeepFilterNet3
-    with DeepFilterNet3() as reducer:
-        audio = np.concatenate((reducer.process(ref), reducer.flush()))
-        if len(audio) != len(ref) or not np.isfinite(audio).all() or not audio.any():
-            raise RuntimeError("DeepFilterNet3 streaming self-test failed")
-    result["deepfilternet3_inference"] = "ok"
+    from voxdesk.deepfilter import DeepFilterNet3, library
+    from voxdesk.model_store import DF_FILES, DeepFilterStore
+    library()  # validate the weight-free native runtime even on first install
+    noise = DeepFilterStore(DATA)
+    filters = {}
+    for variant in DF_FILES:
+        if not noise.installed(variant):
+            filters[variant] = "not installed"
+            continue
+        with DeepFilterNet3(variant) as reducer:
+            audio = np.concatenate((reducer.process(ref), reducer.flush()))
+            if len(audio) != len(ref) or not np.isfinite(audio).all() or not audio.any():
+                raise RuntimeError(f"DeepFilterNet3 streaming self-test failed ({variant})")
+        filters[variant] = "ok"
+    result["deepfilternet3_models"] = filters
+    result["deepfilternet3_inference"] = "ok" if "ok" in filters.values() else "미실행: 선택 모델 미설치"
     # A model/ABI smoke test, not a separation-quality test.
     if store.prepare("int8"):
         vc = create_model(store.root, EngineConfig(device="cpu"))

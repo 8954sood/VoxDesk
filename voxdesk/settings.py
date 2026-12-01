@@ -48,6 +48,7 @@ class Settings:
     profile: str = ""
     preset: str = "balanced"
     theme: str = "system"
+    noise_model: str = "standard"
     config_version: int = 2
     setup_seen: bool = False
     advanced: dict = field(default_factory=dict)
@@ -75,6 +76,8 @@ class Settings:
                 settings.profile = ""
             if settings.preset not in {"low", "balanced", "strong", "custom"}:
                 settings.preset = "balanced"
+            if settings.noise_model not in {"standard", "low_latency"}:
+                settings.noise_model = "standard"
             if settings.theme not in {"system", "light", "dark"}:
                 settings.theme = "system"
             return settings

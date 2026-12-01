@@ -29,6 +29,7 @@ DeepFilterNet3 켬, 선명도 보정 끔, 1스레드. 짧은 주기는 이 기�
 - 개발 환경에 `requirements-dev.txt`의 의존성을 준비한다.
 - 앱 실행: `python scripts/run.py`. 구 모델을 개발용 `models/`에 둔 경우 앱이 확인 후 가져온다. 개발용 모델을 미리 구하는 선택 명령: `python scripts/fetch_models.py`.
 - 테스트: `python -m pytest tests`. 실제 모델 테스트도 실행하려면 `VOXDESK_TEST_MODELS`에 모델 폴더를 지정한다. 한국어 UI 추론 테스트에는 `VOXDESK_UI_TEST_MODELS`, `VOXDESK_UI_TEST_KO_SAMPLE`, `VOXDESK_UI_TEST_KO_MIX`에 모델/레퍼런스/혼합 WAV 경로를 지정한다. 이전 RNNoise 판의 Linux 테스트는 `build/librnnoise_voxdesk.so`가 필요하다 (공식 RNNoise v0.1 소스를 공유 라이브러리로 컴파일).
+- DeepFilterNet3 실모델 테스트는 먼저 `python scripts/build_deepfilter.py`로 런타임을 빌드하고 설정에서 표준과 저지연 모델을 각각 설치한 뒤 실행한다. CI는 빈 캐시에서 진단한 후 선택 모델을 실제로 설치하여 두 추론 경로를 검증한다.
 - Windows x64 포터블: Zig, Python 3.12 이상, 소스 다운로드 환경에서 `bash scripts/cross_build.sh`. build/vox_df3.dll이 필요하며 VoxLock 가중치는 앱에서 설치한다.
 
 ## Windows에서 추가 확인할 항목
@@ -209,6 +210,8 @@ CPU를 4스레드로만 바꾼 WDM-KS에서는 18/18 검출, p50 126.0ms, p95 13
 .\runtime\python.exe .\app\measure_cable.py --low-latency --engine cpu --precision int8 --threads 2 --reference ref.wav --speech word1.wav --speech word2.wav --models "$env:LOCALAPPDATA\VoxDesk\models\2413b292bc2c337bfc19a9802aaf3e011e68e9c4" --microphone 26 --output 29 --reader 27 --repeat 6
 ```
 
+DeepFilterNet3 저지연 가중치를 설치했으면 위 명령에 `--noise-model low_latency --max-p95-ms 69.999`를 추가한다. 같은 입력의 표준 모델은 `--noise-model standard`로 비교한다.
+
 선명도 05를 사용하는 경우 `--clarity`를 추가하면 파일 기준과 실시간 경로에 같은 보정을 적용한다.
 
 같은 정밀도의 DirectML은 `--engine gpu --precision int8 --threads 1`로 비교한다. `--low-latency`를 빼면 표준 합성으로 측정한다. `reader_callback_ms`는 입력 블록의 샘플 시각부터 실제 수신 앱 콜백까지의 시간이다. `provider_match`, 검출/전체 개수, 상관, 입력 누락, 오래된 출력 폐기, 재생 부족, 장치 언더런을 지연과 함께 확인한다.
@@ -220,3 +223,14 @@ CPU를 4스레드로만 바꾼 WDM-KS에서는 18/18 검출, p50 126.0ms, p95 13
 `--microphone 장치번호`를 추가하면 실제 마이크의 콜백 크기와 시계를 쓰고, 녹음 버퍼 대신 지정한 WAV를 엔진에 전달한다. 측정 기준은 콜백 도착 시각에서 블록 길이를 뺀 뒤 표식의 샘플 위치를 더한 값이다. 마이크 캡슐과 ADC 사이의 지연, 수신 앱의 후속 처리는 따로 측정해야 한다.
 
 표준 DeepFilterNet3와 같은 VoxLock 가중치로 출력 창의 겹침을 288샘플(16 kHz에서 18 ms) 줄였다. 로컬 두 화자 혼합물에서 등록 화자가 12 dB 작을 때 출력의 신호 투영으로 추정한 화자 분리비는 표준 1.27 dB, Fast 1.31 dB였다. 같은 크기의 혼합에서는 24.72 dB와 24.60 dB였다. 이 값은 해당 음원과 등록 프로필에 대한 결과다.
+
+## 선택 설치한 DeepFilterNet3 저지연 모델
+
+Windows 11에서 FIFINE WASAPI 마이크 콜백에 합성 단어 3개를 8회씩 주입하고, VAC Lite Line Out WDM-KS 240프레임에서 일반 WASAPI Line 1 수신 콜백까지 상관으로 측정했다. VoxLock Fast 8 ms, 추가 버퍼 0, 선명도 끔 조건이다.
+
+| DeepFilterNet3 | CPU INT8 2스레드 p50 / p95 | RTX 5070 Ti DirectML FP16 p50 / p95 |
+|---|---:|---:|
+| 표준 (1.0.9) | 76.3 / 80.1 ms | 77.3 / 80.6 ms |
+| 저지연 (1.0.10) | 56.0 / 61.4 ms | 58.8 / 62.0 ms |
+
+각 조건에서 24/24개를 검출했다. 저지연 모델의 입력 드롭, 오래된 출력, 장치 언더런은 모두 0이었다. 엔진 내부 재생 부족은 CPU 596샘플, GPU 691샘플이었다. 로컬 박수 음원 5개에서 입력 대비 출력 RMS 감쇠 중앙값은 표준 53.3 dB, 저지연 48.7 dB였다. 같은 레벨의 두 합성 화자를 섞은 한 샘플에서 출력의 화자별 투영비는 표준 0.20 dB, 저지연 −6.15 dB였다. 샘플마다 결과가 달라 앱은 표준을 기본으로 제시한다.

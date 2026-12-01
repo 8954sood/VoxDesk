@@ -17,7 +17,7 @@ import onnxruntime as ort
 
 from .dsp import (RATE, MODEL_RATE, MicTest, Resample3,
                   SampleBlocks, meter_db)
-from .deepfilter import DeepFilterNet3, DELAY, HOP as DF_HOP
+from .deepfilter import DeepFilterNet3, DELAYS, HOP as DF_HOP
 from .voxlock_core import VoxLock, PRECISIONS, SAMPLE, HOP, NFFT, FAST_SYNTHESIS_ADVANCE
 
 
@@ -45,12 +45,15 @@ class EngineConfig:
     clarity: bool = True
     short_output_period: bool = False
     low_latency_denoise: bool = False
+    noise_model: str = "standard"
 
     @property
     def use_low_latency_denoise(self):
         return self.low_latency_denoise and self.denoise and self.chunk_ms == 8 and self.buffer_ms == 0
 
     def checked(self):
+        if self.noise_model not in DELAYS:
+            raise ValueError("지원하지 않는 DeepFilterNet3 모델입니다.")
         if type(self.short_output_period) is not bool or type(self.low_latency_denoise) is not bool:
             raise ValueError("출력 주기 설정이 올바르지 않습니다.")
         if self.precision not in PRECISIONS or self.device not in ("auto", "cpu", "gpu"):
@@ -322,7 +325,7 @@ def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None
     gained = _gain(raw, config.input_gain_db)
     if config.denoise:
         filtered = []
-        with DeepFilterNet3() as reducer:
+        with DeepFilterNet3(config.noise_model) as reducer:
             for start in range(0, len(gained), RATE):
                 if cancel is not None and cancel():
                     raise InterruptedError("파일 테스트를 취소했습니다.")
@@ -413,7 +416,7 @@ class _Pipeline:
         base_age = max(.085, .060 + cfg.chunk_ms / 1000 + cfg.buffer_ms / 1000)
         self.inference_debt_limit = base_age + (.020 if cfg.denoise else 0.)
         # Source timestamps include model lookahead and the unfinished 10 ms hop.
-        self.max_age = base_age + ((DELAY + DF_HOP - 1) / RATE if cfg.denoise else 0.)
+        self.max_age = base_age + ((DELAYS[cfg.noise_model] + DF_HOP - 1) / RATE if cfg.denoise else 0.)
         # Fixed ONNX batches retain up to (batch - one hop) more source audio
         # than the dynamic CPU graph. This is algorithmic age, not queued audio.
         # Keep the output capacity and user buffer unchanged; still reject a
@@ -588,7 +591,7 @@ class _Pipeline:
         epoch = None
         try:
             if reducer is None and self.cfg.denoise:
-                reducer = DeepFilterNet3()
+                reducer = DeepFilterNet3(self.cfg.noise_model)
             while not self.stop_event.is_set() and not self.fault.is_set():
                 try:
                     chunk_epoch, pos, x = self.pending.get(timeout=.1)
@@ -759,7 +762,7 @@ class _Pipeline:
         extra = sd.WasapiSettings(exclusive=False, auto_convert=True) if sys.platform == "win32" else None
         # Input and output use separate WASAPI clocks. Use the host's callback period.
         args = dict(samplerate=RATE, blocksize=0, dtype="float32", latency="low", extra_settings=extra)
-        reducer = DeepFilterNet3() if self.cfg.denoise else None
+        reducer = DeepFilterNet3(self.cfg.noise_model) if self.cfg.denoise else None
         try:
             self.audio_out = self.open_output(outlet,backend=output_backend)
             self.audio_in = sd.InputStream(device=inlet.index, channels=1, callback=self.capture, **args)
@@ -847,6 +850,7 @@ class _Pipeline:
                           source_age_limit_ms=1000*self.max_age,
                           output_queue_samples=self.output.size, input_queue_blocks=self.pending.qsize(),
                           inference_ms=summary(self.inference_ms), latency_ms=summary(self.latencies),
+                          noise_model=self.cfg.noise_model if self.cfg.denoise else None,
                           noise_filter="deepfilternet3" if self.cfg.denoise else "off",
                           synthesis_advance_ms=1000 * getattr(self.stream.inner, "synthesis_advance", 0) / MODEL_RATE,
                           speaker_on_gpu=getattr(self.stream.inner, "binding", None) is not None,

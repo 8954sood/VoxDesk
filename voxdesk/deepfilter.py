@@ -6,8 +6,12 @@ from pathlib import Path
 
 import numpy as np
 
+from .model_store import DeepFilterStore
+from .settings import data_dir
+
 HOP = 480
 DELAY = 1440
+DELAYS = {"standard": DELAY, "low_latency": 480}
 FLOAT = ct.POINTER(ct.c_float)
 
 
@@ -15,8 +19,8 @@ FLOAT = ct.POINTER(ct.c_float)
 def library():
     suffix = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
     lib = ct.CDLL(str(Path(__file__).with_name("vox_df3" + suffix)))
-    lib.vox_df3_create.argtypes = []
-    lib.vox_df3_create.restype = ct.c_void_p
+    lib.vox_df3_create_from_bytes.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_size_t]
+    lib.vox_df3_create_from_bytes.restype = ct.c_void_p
     for name, args, result in (
         ("vox_df3_frame", [ct.c_void_p, FLOAT, FLOAT], ct.c_bool),
         ("vox_df3_reset", [ct.c_void_p], ct.c_bool),
@@ -28,16 +32,18 @@ def library():
 
 
 class DeepFilterNet3:
-    def __init__(self):
+    def __init__(self, variant="standard"):
+        self.delay = DELAYS[variant]
+        blob = DeepFilterStore(data_dir()).weights(variant)
         self.lib = library()
-        self.state = self.lib.vox_df3_create()
+        self.state = self.lib.vox_df3_create_from_bytes(blob, len(blob), self.delay)
         if not self.state:
             raise RuntimeError("DeepFilterNet3 모델을 초기화하지 못했습니다.")
         self._clear()
 
     def _clear(self):
         self.tail = np.empty(0, np.float32)
-        self.skip = DELAY
+        self.skip = self.delay
         self.pending_samples = 0
         self.finished = False
 
@@ -81,7 +87,7 @@ class DeepFilterNet3:
         if self.finished:
             return np.empty(0, np.float32)
         remaining = self.pending_samples
-        padding = DELAY + (-len(self.tail) % HOP)
+        padding = self.delay + (-len(self.tail) % HOP)
         final = self.process(np.zeros(padding, np.float32))[:remaining]
         self.finished = True
         self.pending_samples = 0
