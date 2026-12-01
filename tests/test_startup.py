@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def launch(source, flags):
-    ui = ast.parse((ROOT / "voxdesk/ui.py").read_text())
+    ui = ast.parse((ROOT / "voxdesk/ui.py").read_text(encoding="utf-8"))
     run = next(n for n in ui.body if isinstance(n, ast.FunctionDef) and n.name == "run")
     parse = next(i for i, n in enumerate(run.body) if ast.unparse(n).startswith("opts = parser.parse_args"))
     run.body = run.body[:parse + 1] + [ast.Return(value=ast.Name(id="opts", ctx=ast.Load()))]

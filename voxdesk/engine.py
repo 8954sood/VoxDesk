@@ -243,6 +243,7 @@ class LiveEngine:
         self.session = None
         self.state = {"state": "stopped"}
         self.serial = 0
+        self.debug_enabled = False
         self.record_event = threading.Event()
 
     def start(self, input_index, output_index, reference_paths, config, *, expected=None):
@@ -264,7 +265,7 @@ class LiveEngine:
             with self.lock:
                 if serial != self.serial:
                     return
-                session = _Session(tmp, cfg)
+                session = _Session(tmp, cfg, self.debug_enabled)
                 self.session = session
                 worker = threading.Thread(target=self._monitor, args=(session, serial), daemon=True)
                 worker.start()
@@ -312,7 +313,8 @@ class LiveEngine:
                             self.record_event.set()
                         else:
                             session.deadline = time.monotonic() + 4
-                            self.state = dict(msg, notice=session.notice, capture=session.capture)
+                            self.state = dict(msg, notice=session.notice, capture=session.capture,
+                                              stream_id=proc.pid, heartbeat_at=time.monotonic())
                             session.ready.set()
                 proc.wait()
                 with self.lock:
@@ -352,6 +354,17 @@ class LiveEngine:
         if session and not session.closed.wait(5):
             raise RuntimeError("Rust 엔진 종료 시간 초과")
 
+    def set_debug(self, enabled):
+        with self.lock:
+            self.debug_enabled = enabled
+            if self.session:
+                self.session.debug_enabled = enabled
+                if self.session.proc.poll() is None:
+                    try:
+                        self.session.send("debug on" if enabled else "debug off")
+                    except OSError:
+                        pass  # A restarting process receives the current setting in restart().
+
     def status(self):
         with self.lock:
             return dict(self.state)
@@ -386,7 +399,8 @@ class LiveEngine:
 
 
 class _Session:
-    def __init__(self, temp, cfg):
+    def __init__(self, temp, cfg, debug_enabled=False):
+        self.debug_enabled = debug_enabled
         self.temp = temp
         self.directory = Path(temp.name)
         self.cfg = cfg
@@ -408,6 +422,12 @@ class _Session:
         with (self.directory / "error.log").open("w", encoding="utf8") as error:
             self.proc = native_vac.spawn(self.directory, self.cfg, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=error)
+
+        if self.debug_enabled:
+            try:
+                self.send("debug on")
+            except OSError:
+                pass  # Preserve the original startup failure from stderr.
 
     def error(self):
         return self.failure or (self.directory/"error.log").read_text(encoding="utf8",errors="replace").strip() or "Rust 음성 엔진이 종료됐습니다."

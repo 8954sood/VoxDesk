@@ -23,6 +23,7 @@ pub struct Denoiser {
     handle: *mut c_void,
     frame: Frame,
     free: Free,
+    reset: unsafe extern "C" fn(*mut c_void) -> bool,
     _library: Library,
 }
 impl Denoiser {
@@ -41,18 +42,27 @@ impl Denoiser {
                     )?;
             let frame = *library.get(b"vox_df3_frame")?;
             let free = *library.get(b"vox_df3_free")?;
+            let reset = *library.get(b"vox_df3_reset")?;
             let handle = create(weights.as_ptr(), weights.len(), c.df_delay, c.df_advance);
             ensure!(!handle.is_null(), "DeepFilterNet3 initialization failed");
             Ok(Self {
                 handle,
                 frame,
                 free,
+                reset,
                 _library: library,
             })
         }
     }
 }
 impl Denoiser {
+    pub fn reset(&mut self) -> Result<()> {
+        ensure!(
+            unsafe { (self.reset)(self.handle) },
+            "DeepFilterNet3 reset failed"
+        );
+        Ok(())
+    }
     pub fn process(&mut self, block: &[f32; 480], gain: f32) -> Result<[f32; 480]> {
         let input = block.map(|x| x * gain);
         let mut result = [0.; 480];
@@ -79,6 +89,7 @@ struct Separator {
     session: Session,
     bindings: [IoBinding; 2],
     current: usize,
+    zeros: Tensor<f32>,
     waveform: Tensor<f32>,
 }
 impl Separator {
@@ -105,6 +116,25 @@ impl Separator {
         let sample = Tensor::from_array(([1, 48000], voice))?;
         let features = encoder.run(ort::inputs!["enroll"=>sample])?;
         let mut options = builder()?.with_dimension_override("S", 512).map_err(err)?;
+        if !c.gpu && c.live.is_some() {
+            options = options
+                .with_thread_manager(crate::scheduling::AudioWorkers)
+                .map_err(err)?;
+            if c.threads == 3
+                && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8")
+                && c.live
+                    .as_ref()
+                    .is_some_and(|s| s.chunk_ms == 8 && s.buffer_ms == 0)
+                && c.denoise
+                && c.df_advance != 0
+            {
+                options = options
+                    .with_config_entry("session.intra_op.allow_spinning", "1")
+                    .map_err(err)?
+                    .with_config_entry("session.force_spinning_stop", "1")
+                    .map_err(err)?;
+            }
+        }
         if c.gpu {
             options = options
                 .with_memory_pattern(false)
@@ -147,6 +177,7 @@ impl Separator {
             session,
             bindings,
             current: 0,
+            zeros,
             waveform,
         };
         // First-run kernel setup must finish before either endpoint starts.
@@ -154,7 +185,7 @@ impl Separator {
             separator.run(&[0.; 512], &mut [0.; 512])?;
         }
         for key in ["h", "c"] {
-            separator.bindings[separator.current].bind_input(key, &zeros)?;
+            separator.bindings[separator.current].bind_input(key, &separator.zeros)?;
         }
         Ok(separator)
     }
@@ -290,6 +321,26 @@ impl Processor {
             proc.window[..proc.filled].copy_from_slice(&padded[used..]);
         }
         Ok(proc)
+    }
+    pub fn restart_after_gap(&mut self, c: &Config, filtered_since_reset: usize) -> Result<()> {
+        for key in ["h", "c"] {
+            self.sep.bindings[self.sep.current].bind_input(key, &self.sep.zeros)?;
+        }
+        self.down.data.fill(0.);
+        self.up.data.fill(0.);
+        self.phase = 0;
+        self.first = true;
+        self.filled = 0;
+        self.window.fill(0.);
+        self.head_trim = FFT / 2;
+        self.overlap.fill(0.);
+        self.envelope.fill(0.);
+        self.skip = if c.denoise {
+            (c.df_delay - c.df_advance).saturating_sub(filtered_since_reset)
+        } else {
+            0
+        };
+        Ok(())
     }
     fn lead(c: &Config) -> Result<Vec<f32>> {
         let reference = floats(&c.reference)?;

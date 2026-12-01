@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 import soxr
 
+from .audio_debug import AudioDebugLog
 from . import engine as api
 from . import vac, visual
 from .model_store import Cancelled, DeepFilterStore, ModelStore
@@ -352,6 +353,14 @@ class Preferences(QObject):
         appearance_form.addRow("테마", self.dark)
         av.addLayout(appearance_form)
         av.addWidget(self.startup)
+        debug = QCheckBox("오디오 디버그 로그 기록")
+        debug.setChecked(window.debug_action.isChecked())
+        debug.toggled.connect(window.debug_action.setChecked)
+        window.debug_action.toggled.connect(debug.setChecked)
+        av.addWidget(debug)
+        logs = QPushButton("로그 폴더 열기")
+        logs.clicked.connect(window.open_audio_logs)
+        av.addWidget(logs, 0, Qt.AlignmentFlag.AlignLeft)
         general.addWidget(appearance)
         shortcuts, sv = visual.card()
         sv.addWidget(visual.label("단축키", "section"))
@@ -2084,13 +2093,20 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip("VoxDesk · 중지")
         self.tray_menu = QMenu(self)
+        self.audio_debug = AudioDebugLog(self.root)
+        self.debug_action = QAction("오디오 디버그 로그 기록", self)
+        self.debug_action.setCheckable(True)
+        self.debug_action.setChecked(self.audio_debug.enabled)
+        self.debug_action.toggled.connect(self.toggle_audio_debug)
+        if hasattr(self.engine, "set_debug"):
+            self.engine.set_debug(self.audio_debug.enabled)
         open_ = QAction("VoxDesk 열기", self)
         open_.triggered.connect(self.show_window)
         self.tray_toggle = QAction("음성 분리 켜기", self)
         self.tray_toggle.triggered.connect(self.toggle_run)
         quit_ = QAction("종료", self)
         quit_.triggered.connect(self.request_shutdown)
-        for action in (open_, self.tray_toggle, quit_):
+        for action in (open_, self.tray_toggle, self.debug_action, quit_):
             self.tray_menu.addAction(action)
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(
@@ -2714,8 +2730,34 @@ class MainWindow(QMainWindow):
                 self.refresh_devices()
         self.status_update()
 
+    def open_audio_logs(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        try:
+            self.audio_debug.directory.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.audio_debug.directory)))
+        except OSError as exc:
+            say_error(self, exc)
+
+    def toggle_audio_debug(self, enabled):
+        try:
+            self.audio_debug.enable(enabled)
+        except OSError as exc:
+            with QSignalBlocker(self.debug_action):
+                self.debug_action.setChecked(self.audio_debug.enabled)
+            say_error(self, exc)
+            return
+        if hasattr(self.engine, "set_debug"):
+            self.engine.set_debug(enabled)
+
     def status_update(self):
         s = self.engine.status()
+        if self.audio_debug.enabled:
+            try:
+                self.audio_debug.sample(s, self.engine, self.config)
+            except (OSError, ValueError) as exc:
+                self.debug_action.setChecked(False)
+                self.last_ui_error = f"진단 로그 쓰기 실패: {exc}"
         status = s.get("state", "stopped")
         if self.busy_mode == "starting":
             status = "starting"
@@ -2777,7 +2819,7 @@ class MainWindow(QMainWindow):
                  "stopped": "분리가 꺼져 있어요. 가상 장치로 송출하지 않아요."}
         notice = (s.get("notice") or "") if status == "running" else ""
         if notice:
-            hints["running"] = "DirectML에서 CPU 분리로 전환했어요."
+            hints["running"] = "DirectML에서 CPU 분리로 전환했어요." if notice.startswith("DirectML → CPU") else notice
         losses = (
             ("capture_overflows", "마이크 오버플로", "회"),
             ("input_discarded", "입력 큐 폐기", "샘플"),

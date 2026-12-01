@@ -2,6 +2,7 @@ mod control;
 mod live;
 mod model;
 mod portaudio;
+mod scheduling;
 
 use anyhow::{Result, ensure};
 use serde::Deserialize;

@@ -20,11 +20,11 @@ git push -u origin main
 
 일반 브랜치 푸시는 빌드를 시작하지 않는다. 수동 빌드는 GitHub의 **Actions → Windows portable release → Run workflow**에서 브랜치를 선택해 실행한다. 실행이 성공하면 해당 실행의 `windows-portable` 아티팩트에서 ZIP과 체크섬을 받을 수 있다. GitHub Release 게시는 릴리스 태그를 푸시할 때만 진행한다.
 
-`voxdesk/__init__.py`와 한국어 README의 버전을 맞추고 변경을 main에 푸시한 다음 같은 버전의 태그를 푸시한다. 릴리스 태그는 `vMAJOR.MINOR.PATCH` 형식이며 Fast가 기본인 Windows 포터블 한 개를 게시한다.
+`voxdesk/__init__.py`와 한국어 README의 버전을 맞추고 해당 버전의 사용자 변경 사항, 호환성 및 설치 안내를 `docs/releases/vMAJOR.MINOR.PATCH.md`에 작성한다. 변경을 main에 푸시한 다음 같은 버전의 태그를 푸시한다. 릴리스 태그는 `vMAJOR.MINOR.PATCH` 형식이며 Fast가 기본인 Windows 포터블 한 개를 게시한다.
 
 ```sh
-git tag v1.0.9
-git push origin v1.0.9
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 GitHub Actions가 Windows x64 포터블 ZIP을 빌드하고 Windows 러너에서 ZIP 체크섬과 동봉된 EXE의 자체 진단을 검사한다. 검사를 통과하면 해당 태그의 GitHub Release에 ZIP과 SHA256SUMS.txt를 게시한다. 사용자는 ZIP 전체를 풀고 VoxDesk.exe를 실행한다. Python 런타임과 제거 도구는 ZIP에 포함되며 모델은 앱에서 설치한다.

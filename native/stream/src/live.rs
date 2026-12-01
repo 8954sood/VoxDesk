@@ -1,6 +1,7 @@
 use crate::{Config, model::Processor, portaudio::Stream};
 use anyhow::{Context, Result, bail, ensure};
-use rtrb::{Consumer, Producer, RingBuffer};
+use crossbeam_queue::ArrayQueue;
+use rtrb::{Consumer, RingBuffer};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -95,7 +96,15 @@ impl Settings {
 }
 const RAW_CAPACITY: usize = 4;
 const DENOISED_CAPACITY: usize = 20;
+// Capture positions survive overload so each stateful stage can reset exactly
+// once at the discontinuity, while the VAC renderer keeps its completed audio.
+#[derive(Default)]
+struct InputMetadata {
+    at: usize,
+    df_start_frame: usize,
+}
 struct Input {
+    meta: InputMetadata,
     df_start: f64,
     df_end: f64,
     first: f64,
@@ -141,6 +150,8 @@ pub struct Render {
     meters: Option<Arc<crate::control::Meters>>,
     prefill: usize,
     age_limit: f64,
+    cpu: bool,
+    last_callback: Option<f64>,
     rx: Consumer<Output>,
     partial: Option<Output>,
     pos: usize,
@@ -169,7 +180,15 @@ impl Render {
         self.report.peak_queued = self.report.peak_queued.max(self.rx.slots());
         dst.fill(0.);
         let mut n = 0;
-        let mut repair_budget = frames / 4;
+        let delayed = self
+            .last_callback
+            .replace(now)
+            .is_some_and(|last| now - last >= 2. * frames as f64 / 48000.);
+        let mut repair_budget = if self.cpu && self.rx.slots() >= 10 {
+            (frames / 4).max(frames.min(240))
+        } else {
+            frames / 4
+        };
         if self.prefill > 0 && self.rx.slots() >= self.prefill {
             self.prefill = 0;
         }
@@ -215,14 +234,27 @@ impl Render {
             }
             // Allow late speech to use only the time already lost to an actual underrun.
             // A separate hard limit still bounds stale output after prolonged loss of service.
-            if age > self.age_limit + self.missing.min(9600) as f64 / 48000. {
+            let deadline = self.age_limit + self.missing.min(9600) as f64 / 48000.;
+            let late = age - deadline;
+            let grace =
+                self.cpu && self.ready && delayed && late <= frames.min(240) as f64 / 48000.;
+            if late > 0. && !grace {
                 if let Some(credit) = &mut self.silence_credit {
                     *credit = 0;
                 }
-                self.missing = self.missing.saturating_sub(block.len - self.pos);
-                self.report.stale += block.len - self.pos;
-                self.partial = None;
-                continue;
+                let dropped = if self.cpu {
+                    ((late * 48000.).ceil() as usize).min(block.len - self.pos)
+                } else {
+                    block.len - self.pos
+                };
+                self.missing = self.missing.saturating_sub(dropped);
+                self.report.stale += dropped;
+                self.pos += dropped;
+                if self.pos == block.len {
+                    self.partial = None;
+                    continue;
+                }
+                age -= dropped as f64 / 48000.;
             }
             if let Some(credit) = &mut self.silence_credit
                 && *credit > 0
@@ -306,6 +338,13 @@ impl Render {
         if let Some(m) = &self.meters {
             m.output_power
                 .store(crate::control::power(dst).to_bits(), Ordering::Relaxed);
+            if m.debug.load(Ordering::Relaxed) {
+                m.played.store(self.report.played as u64, Ordering::Relaxed);
+                m.requested
+                    .store(self.report.requested as u64, Ordering::Relaxed);
+                m.starved_samples
+                    .store(self.report.starved as u64, Ordering::Relaxed);
+            }
             m.stale.store(self.report.stale as u64, Ordering::Relaxed);
             m.underflows
                 .store(self.report.underflows, Ordering::Relaxed);
@@ -364,11 +403,12 @@ impl CaptureSample {
 fn capture(
     s: &Settings,
     stimulus: Option<&[f32]>,
-    mut tx: Producer<Input>,
+    tx: &ArrayQueue<Input>,
+    recover: bool,
     worker: thread::Thread,
     stop: &AtomicBool,
 ) -> Result<Capture> {
-    let _audio_task = AudioTask::register();
+    let _audio_task = crate::scheduling::AudioTask::register(None);
     wasapi::initialize_mta().ok()?;
     let device = endpoint(&s.microphone, Direction::Capture)?;
     let mut ac = device.get_iaudioclient()?;
@@ -409,6 +449,7 @@ fn capture(
         ..Default::default()
     };
     let mut packet = Input {
+        meta: InputMetadata::default(),
         df_start: 0.,
         df_end: 0.,
         first: 0.,
@@ -442,6 +483,7 @@ fn capture(
             for i in 0..count.min(s.limit() - rec.frames) {
                 let position = rec.frames + i;
                 if offset == 0 {
+                    packet.meta.at = position;
                     packet.first = first + i as f64 / 48000.;
                 }
                 let b = i * bytes_per_frame;
@@ -454,12 +496,12 @@ fn capture(
                 packet.samples[offset] = v;
                 offset += 1;
                 if offset == 480 {
-                    tx.push(packet)
-                        .map_err(|_| anyhow::anyhow!("Capture ring full; stream stopped"))?;
-                    rec.peak_raw_blocks = rec.peak_raw_blocks.max(RAW_CAPACITY - tx.slots());
+                    publish_input(tx, packet, recover)?;
+                    rec.peak_raw_blocks = rec.peak_raw_blocks.max(tx.len());
                     worker.unpark();
                     offset = 0;
                     packet = Input {
+                        meta: InputMetadata::default(),
                         df_start: 0.,
                         df_end: 0.,
                         first: 0.,
@@ -474,26 +516,29 @@ fn capture(
     ac.stop_stream()?;
     Ok(rec)
 }
-// Only the current thread joins MMCSS. Windows restores its priority when the guard drops.
-struct AudioTask(*mut std::ffi::c_void);
-#[link(name = "avrt")]
-unsafe extern "system" {
-    fn AvSetMmThreadCharacteristicsW(name: *const u16, index: *mut u32) -> *mut std::ffi::c_void;
-    fn AvRevertMmThreadCharacteristics(handle: *mut std::ffi::c_void) -> i32;
-}
-impl AudioTask {
-    fn register() -> Self {
-        const AUDIO: [u16; 6] = [65, 117, 100, 105, 111, 0];
-        let mut index = 0;
-        Self(unsafe { AvSetMmThreadCharacteristicsW(AUDIO.as_ptr(), &mut index) })
+fn publish_input(queue: &ArrayQueue<Input>, block: Input, recover: bool) -> Result<()> {
+    if recover {
+        queue.force_push(block);
+    } else {
+        queue
+            .push(block)
+            .map_err(|_| anyhow::anyhow!("Audio input ring full"))?;
     }
+    Ok(())
 }
-impl Drop for AudioTask {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { AvRevertMmThreadCharacteristics(self.0) };
+
+fn next_input(queue: &ArrayQueue<Input>, expected: usize, recover: bool) -> Option<Input> {
+    let mut block = queue.pop()?;
+    if recover && block.meta.at != expected {
+        // Keep this and two newer 10 ms blocks at most. Do not wait for input.
+        let skip = queue.len().saturating_sub(2);
+        for _ in 0..skip {
+            if let Some(newer) = queue.pop() {
+                block = newer;
+            }
         }
     }
+    Some(block)
 }
 
 // Run the 10 ms denoiser independently of delayed GPU submissions. Neither the microphone
@@ -502,21 +547,32 @@ fn denoise(
     cfg: &Config,
     s: &Settings,
     stimulus: Option<&[f32]>,
-    mut tx: Producer<Input>,
+    tx: &ArrayQueue<Input>,
     separator: thread::Thread,
     stop: &AtomicBool,
 ) -> Result<Capture> {
     let mut df = crate::model::Denoiser::optional(cfg)?;
-    let _audio_task = AudioTask::register();
-    let (send, mut rx) = RingBuffer::new(RAW_CAPACITY);
+    let _audio_task = crate::scheduling::AudioTask::register(None);
+    let rx = ArrayQueue::new(RAW_CAPACITY);
+    let recover = s.managed && !cfg.gpu;
     let worker = thread::current();
     thread::scope(|scope| {
-        let mic = scope.spawn(|| capture(s, stimulus, send, worker, stop));
+        let mic = scope.spawn(|| capture(s, stimulus, &rx, recover, worker, stop));
         let mut peak = 0;
         let result = (|| -> Result<()> {
             let mut frames = 0;
+            let mut expected = 0;
+            let mut df_start_frame = 0;
             while frames < s.limit() && !stop.load(Ordering::Acquire) {
-                if let Ok(mut block) = rx.pop() {
+                if let Some(mut block) = next_input(&rx, expected, recover) {
+                    if block.meta.at != expected {
+                        if let Some(filter) = &mut df {
+                            filter.reset()?;
+                        }
+                        df_start_frame = block.meta.at;
+                    }
+                    block.meta.df_start_frame = df_start_frame;
+                    expected = block.meta.at + 480;
                     if s.managed {
                         block.raw = block.samples;
                     }
@@ -527,10 +583,8 @@ fn denoise(
                     if s.stage_timing {
                         block.df_end = clock();
                     }
-                    tx.push(block).map_err(|_| {
-                        anyhow::anyhow!("VoxLock input ring full at {frames} frames")
-                    })?;
-                    peak = peak.max(DENOISED_CAPACITY - tx.slots());
+                    publish_input(tx, block, recover)?;
+                    peak = peak.max(tx.len());
                     separator.unpark();
                     frames += 480;
                 } else if mic.is_finished() {
@@ -563,14 +617,20 @@ pub fn run(
         stimulus.is_none_or(|s| s.len() == settings.samples),
         "Incorrect stimulus duration"
     );
-    let (send_input, mut input) = RingBuffer::<Input>::new(DENOISED_CAPACITY);
+    let input = ArrayQueue::new(DENOISED_CAPACITY);
+    let recover = settings.managed && !cfg.gpu;
     let (mut send_output, output) = RingBuffer::<Output>::new(20);
     let limit = settings.samples + 48000 * 2;
     let finished = Arc::new(AtomicBool::new(false));
     let mut control = settings.managed.then(crate::control::Control::new);
+    if let Some(c) = &mut control {
+        c.threads = cfg.threads;
+    }
     let render = Render {
         meters: control.as_ref().map(|c| c.meters.clone()),
         prefill: settings.buffer_ms.div_ceil(8),
+        cpu: !cfg.gpu,
+        last_callback: None,
         age_limit: 0.0995
             + (settings.buffer_ms + settings.chunk_ms.saturating_sub(8)) as f64 / 1000.,
         finished: finished.clone(),
@@ -607,16 +667,19 @@ pub fn run(
         0
     });
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
-        let source = scope.spawn(|| denoise(cfg, settings, stimulus, send_input, worker, &stop));
-        let _audio_task = AudioTask::register();
+        let source = scope.spawn(|| denoise(cfg, settings, stimulus, &input, worker, &stop));
+        let _audio_task = crate::scheduling::AudioTask::register((!cfg.gpu).then_some("caller"));
         let mut captured = 0usize;
+        let mut expected = 0usize;
+        let mut segment_captured = 0usize;
+        let mut segment_generated = 0usize;
         let mut generated = 0usize;
         let mut last = Instant::now();
         let processing = (|| -> Result<()> {
             while captured < settings.limit() {
                 if settings.chunk_ms > 10
                     && captured % (settings.chunk_ms * 48) < 480
-                    && input.slots() < settings.chunk_ms.div_ceil(10)
+                    && input.len() < settings.chunk_ms.div_ceil(10)
                     && !source.is_finished()
                 {
                     ensure!(
@@ -626,13 +689,27 @@ pub fn run(
                     thread::park_timeout(Duration::from_millis(2));
                     continue;
                 }
-                if let Ok(block) = input.pop() {
+                if let Some(block) = next_input(&input, expected, recover) {
+                    if block.meta.at != expected {
+                        processor
+                            .restart_after_gap(cfg, block.meta.at - block.meta.df_start_frame)?;
+                        segment_captured = captured;
+                        segment_generated = generated;
+                        if let Some(c) = &mut control {
+                            c.input_discarded += block.meta.at - expected;
+                            c.input_overflows += 1;
+                        }
+                    }
+                    expected = block.meta.at + 480;
                     if let Some(c) = &mut control {
                         c.input(
                             &block.raw,
                             captured,
                             cfg.result.parent().unwrap_or(std::path::Path::new(".")),
                             cfg.gpu,
+                            generated,
+                            input.len(),
+                            block.first,
                         )?;
                     }
                     let taken = if settings.stage_timing { clock() } else { 0. };
@@ -641,8 +718,8 @@ pub fn run(
                     processor.process(&block.samples, |pcm| {
                         let mut packet = Output {
                             first: block.first
-                                + (generated as f64
-                                    - (captured - 480) as f64
+                                + ((generated - segment_generated) as f64
+                                    - (captured - segment_captured - 480) as f64
                                     - (cfg.fir.len() - 1) as f64)
                                     / 48000.,
                             len: pcm.len(),
@@ -650,9 +727,17 @@ pub fn run(
                         };
                         packet.pcm[..pcm.len()].copy_from_slice(pcm);
                         let published = if settings.stage_timing { clock() } else { 0. };
+                        if recover && send_output.is_full() {
+                            // Preserve the completed hop and leave the device callback free.
+                            let until = Instant::now() + Duration::from_secs(1);
+                            while send_output.is_full() {
+                                ensure!(Instant::now() < until, "VAC output clock stopped");
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
                         send_output
                             .push(packet)
-                            .map_err(|_| anyhow::anyhow!("Render ring full; stream stopped"))?;
+                            .map_err(|_| anyhow::anyhow!("Render ring full"))?;
                         if let Some(c) = &mut control {
                             c.output(pcm, generated);
                         }
@@ -669,6 +754,13 @@ pub fn run(
                         }
                         Ok(())
                     })?;
+                    if let Some(c) = &mut control
+                        && c.meters.debug.load(Ordering::Relaxed)
+                    {
+                        let micros = last.elapsed().as_micros() as u64;
+                        c.max_processor_us = c.max_processor_us.max(micros);
+                        c.slow_blocks += u64::from(micros > 10_000);
+                    }
                 } else if source.is_finished() {
                     break;
                 } else {
@@ -747,6 +839,8 @@ mod tests {
         let mut state = Render {
             meters: None,
             prefill: 0,
+            cpu: true,
+            last_callback: None,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -808,6 +902,8 @@ mod tests {
         let mut state = Render {
             meters: None,
             prefill: 0,
+            cpu: true,
+            last_callback: None,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -852,6 +948,8 @@ mod tests {
         Render {
             meters: None,
             prefill: 0,
+            cpu: true,
+            last_callback: None,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -867,6 +965,69 @@ mod tests {
             trace: None,
             max_trace: 0,
         }
+    }
+
+    #[test]
+    fn cpu_discards_only_the_expired_prefix_and_grants_one_late_callback() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut state = running_fast_render(rx);
+        let pcm = std::array::from_fn(|i| (i + 1) as f32);
+        let now = 1.0;
+        // 9.5 samples over deadline -> exactly ten expired samples.
+        let first = now + 0.005 - state.age_limit - 9.5 / 48000.;
+        tx.push(Output {
+            first,
+            len: 384,
+            pcm,
+        })
+        .ok()
+        .unwrap();
+        let mut out = [0.; 240];
+        state.fill_at(&mut out, 1, false, now);
+        assert_eq!(state.report.stale, 10);
+        assert_eq!(out[..], pcm[10..250]);
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut state = running_fast_render(rx);
+        state.last_callback = Some(now - 0.055);
+        tx.push(Output {
+            first: now + 0.005 - state.age_limit - 0.003,
+            len: 384,
+            pcm,
+        })
+        .ok()
+        .unwrap();
+        state.fill_at(&mut out, 1, false, now);
+        assert_eq!(state.report.stale, 0);
+        assert_eq!(out[..], pcm[..240]);
+        state.fill_at(&mut out, 1, false, now + 0.005);
+        assert!(state.report.stale > 0);
+    }
+
+    #[test]
+    fn overloaded_input_retains_recent_contiguous_packets() {
+        let q = ArrayQueue::new(4);
+        for i in 0..7 {
+            publish_input(
+                &q,
+                Input {
+                    meta: InputMetadata {
+                        at: i * 480,
+                        df_start_frame: 0,
+                    },
+                    df_start: 0.,
+                    df_end: 0.,
+                    first: 0.,
+                    samples: [0.; 480],
+                    raw: [0.; 480],
+                },
+                true,
+            )
+            .unwrap();
+        }
+        for (i, expected) in [(4, 0), (5, 5 * 480), (6, 6 * 480)] {
+            assert_eq!(next_input(&q, expected, true).unwrap().meta.at, i * 480);
+        }
+        assert!(q.is_empty());
     }
 
     #[test]
@@ -946,6 +1107,8 @@ mod tests {
         let mut state = Render {
             meters: None,
             prefill: 0,
+            cpu: true,
+            last_callback: None,
             age_limit: 0.0995,
             rx,
             partial: None,

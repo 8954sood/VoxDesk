@@ -1231,3 +1231,21 @@ def test_retired_capture_option_preserves_custom_profile(tmp_path):
     assert restored.preset == "custom"
     restored.save(path)
     assert "exclusive_input" not in path.read_text(encoding="utf-8")
+
+
+def test_tray_debug_log_can_toggle_while_audio_is_running(desk):
+    import json
+    w, engine, _ = desk
+    engine.state = "running"
+    w.status_update()
+    path = w.root / "logs" / "audio-debug.jsonl"
+    assert not path.exists()
+    w.debug_action.trigger()
+    w.status_update()
+    row = json.loads(path.read_text(encoding="utf8").splitlines()[0])
+    assert row["state"] == "running" and "config" in row
+    w.debug_action.trigger()
+    before = path.read_bytes()
+    engine.state = "stopped"
+    w.status_update()
+    assert path.read_bytes() == before
