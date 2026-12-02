@@ -59,13 +59,14 @@ unsafe extern "C" fn callback(
 pub struct Stream {
     _lib: Library,
     terminate: unsafe extern "C" fn() -> c_int,
+    start: StreamOp,
     abort: StreamOp,
     close: StreamOp,
     stream: *mut c_void,
     state: Option<Box<Render>>,
 }
 impl Stream {
-    pub fn start(path: &std::path::Path, name: &str, period: u32, state: Render) -> Result<Self> {
+    pub fn open(path: &std::path::Path, name: &str, period: u32, state: Render) -> Result<Self> {
         unsafe {
             let lib = Library::new(path)?;
             let init = *lib.get::<unsafe extern "C" fn() -> c_int>(b"Pa_Initialize")?;
@@ -92,6 +93,7 @@ impl Stream {
             let mut this = Self {
                 _lib: lib,
                 terminate,
+                start,
                 abort,
                 close,
                 stream: std::ptr::null_mut(),
@@ -129,10 +131,13 @@ impl Stream {
                 ctx.cast(),
             );
             ensure!(rc == 0, "PortAudio VAC open failed ({rc})");
-            let rc = start(this.stream);
-            ensure!(rc == 0, "PortAudio VAC start failed ({rc})");
             Ok(this)
         }
+    }
+    pub fn start(&self) -> Result<()> {
+        let rc = unsafe { (self.start)(self.stream) };
+        ensure!(rc == 0, "PortAudio VAC start failed ({rc})");
+        Ok(())
     }
     pub fn finish(mut self) -> Box<Render> {
         self.stop();

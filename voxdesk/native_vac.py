@@ -63,7 +63,7 @@ def live_settings(rows, mic, out, period, samples):
         if len(pins) != 1:
             raise ValueError("VAC Line 1 WDM-KS 출력을 선택해 주세요.")
         out = pins[0]
-    return dict(microphone=mic.name, output=out.name, portaudio=str(sounddevice._libname),
+    return dict(microphone=mic.name, microphone_id=mic.endpoint_id, output=out.name, portaudio=str(sounddevice._libname),
                 period=period, samples=samples)
 
 

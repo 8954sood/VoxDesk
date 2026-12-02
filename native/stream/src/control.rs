@@ -13,6 +13,16 @@ use std::{
 
 #[derive(Default)]
 pub struct Meters {
+    pub captured: AtomicU64,
+    pub filtered: AtomicU64,
+    pub generated: AtomicU64,
+    pub consumed: AtomicU64,
+    pub published: AtomicU64,
+    pub capture_gaps: AtomicU64,
+    pub observed_ppm: std::sync::atomic::AtomicI64,
+    pub drift_ppm: std::sync::atomic::AtomicI64,
+    pub model_us: AtomicU64,
+    pub df_us: AtomicU64,
     pub debug: AtomicBool,
     pub requested: AtomicU64,
     pub played: AtomicU64,
@@ -23,6 +33,41 @@ pub struct Meters {
     pub stale: AtomicU64,
     pub output_power: AtomicU64,
 }
+impl Meters {
+    pub fn monitor(meters: &Arc<Self>) {
+        let weak = Arc::downgrade(meters);
+        thread::spawn(move || {
+            let mut drift = crate::timing::Drift::default();
+            let mut last_gaps = 0;
+            loop {
+                thread::sleep(std::time::Duration::from_millis(500));
+                let Some(m) = weak.upgrade() else { return };
+                let get = |v: &AtomicU64| v.load(Ordering::Relaxed);
+                let captured = get(&m.captured);
+                let requested = get(&m.requested);
+                let gaps = get(&m.capture_gaps);
+                if gaps != last_gaps {
+                    drift = crate::timing::Drift::default();
+                    last_gaps = gaps;
+                }
+                drift.observe(crate::live::clock(), captured, requested);
+                m.observed_ppm.store(
+                    drift.observed_ppm.map_or(i64::MIN, |p| p.round() as i64),
+                    Ordering::Relaxed,
+                );
+                m.drift_ppm
+                    .store(drift.ppm.round() as i64, Ordering::Relaxed);
+                println!(
+                    "{}",
+                    serde_json::json!({"progress":{
+                        "capture":captured, "denoise":get(&m.filtered),
+                        "model":get(&m.generated), "output":requested
+                    }})
+                );
+            }
+        });
+    }
+}
 pub fn power(x: &[f32]) -> f64 {
     x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64
 }
@@ -31,6 +76,7 @@ fn db(p: f64) -> f64 {
 }
 
 struct Recording {
+    id: u64,
     start: usize,
     limit: usize,
     raw: Vec<f32>,
@@ -54,6 +100,7 @@ pub struct Control {
     pub threads: usize,
     pub input_discarded: usize,
     pub input_overflows: usize,
+    pub overloaded: bool,
     pub slow_blocks: u64,
     pub max_processor_us: u64,
 }
@@ -77,6 +124,7 @@ impl Control {
             threads: 1,
             input_discarded: 0,
             input_overflows: 0,
+            overloaded: false,
             slow_blocks: 0,
             max_processor_us: 0,
         }
@@ -92,13 +140,19 @@ impl Control {
         source_time: f64,
     ) -> Result<()> {
         while let Ok(line) = self.commands.try_recv() {
-            if let Some(secs) = line
-                .strip_prefix("record ")
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|v| (1..=20).contains(v))
+            let mut fields = line.split_whitespace();
+            let command = fields.next();
+            let id = fields.next().and_then(|v| v.parse::<u64>().ok());
+            if command == Some("record")
+                && let Some(id) = id
+                && let Some(secs) = fields
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|v| (1..=20).contains(v))
             {
                 let limit = secs * 48000;
                 self.recording = Some(Recording {
+                    id,
                     start: at,
                     limit,
                     raw: Vec::with_capacity(limit),
@@ -110,16 +164,31 @@ impl Control {
                     .store(line == "debug on", Ordering::Relaxed);
                 self.slow_blocks = 0;
                 self.max_processor_us = 0;
-            } else if line == "finish" {
+            } else if command == Some("cancel")
+                && self.recording.as_ref().is_some_and(|r| Some(r.id) == id)
+            {
+                self.recording = None;
+            } else if command == Some("finish")
+                && self.recording.as_ref().is_some_and(|r| Some(r.id) == id)
+            {
                 if let Some(rec) = self.recording.take() {
                     let len = rec.raw.len().min(rec.voice.len());
                     let dir = dir.to_owned();
                     thread::spawn(move || {
-                        let result = crate::write_floats(&dir.join("mic.f32"), &rec.raw[..len])
-                            .and_then(|_| {
-                                crate::write_floats(&dir.join("voice.f32"), &rec.voice[..len])
-                            });
-                        println!("{}", serde_json::json!({"recorded":result.is_ok()}));
+                        let result = crate::write_floats(
+                            &dir.join(format!("mic-{}.f32", rec.id)),
+                            &rec.raw[..len],
+                        )
+                        .and_then(|_| {
+                            crate::write_floats(
+                                &dir.join(format!("voice-{}.f32", rec.id)),
+                                &rec.voice[..len],
+                            )
+                        });
+                        println!(
+                            "{}",
+                            serde_json::json!({"recorded":result.is_ok(),"id":rec.id})
+                        );
                     });
                 } else {
                     println!("{{\"recorded\":false}}");
@@ -134,16 +203,21 @@ impl Control {
             let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
             let m = &self.meters;
             let mut status = serde_json::json!({"state":"running","provider":if gpu {"DmlExecutionProvider"} else {"CPUExecutionProvider"},
-                "input_db":db(power(samples)), "output_db":db(f64::from_bits(get(&m.output_power))),
+                "overloaded":self.overloaded,"capture_overflows":get(&m.capture_gaps), "input_db":db(power(samples)), "output_db":db(f64::from_bits(get(&m.output_power))),
                 "latency_ms": get(&m.latency_us) as f64 / 1000., "underruns":get(&m.starves),
                 "output_underflows":get(&m.underflows),"output_discarded":get(&m.stale),"input_discarded":self.input_discarded});
             if m.debug.load(Ordering::Relaxed) {
+                let observed = m.observed_ppm.load(Ordering::Relaxed);
                 status["audio_health"] = serde_json::json!({
                     "inference_mmcss":(!gpu).then(||crate::scheduling::snapshot(self.threads)),
                     "input_queue_overflows": self.input_overflows, "stale_output_samples":get(&m.stale),
                     "backend":"rust", "worker_input_samples":at, "generated_samples":generated,
+                    "captured_samples":get(&m.captured), "denoised_samples":get(&m.filtered),
+                    "output_queue_samples":get(&m.published).saturating_sub(get(&m.consumed)), "clock_drift_ppm":(observed != i64::MIN).then_some(observed), "clock_correction_ppm":m.drift_ppm.load(Ordering::Relaxed),
                     "requested_samples":get(&m.requested), "played_samples":get(&m.played),
                     "starved_samples":get(&m.starved_samples), "input_queue_blocks":queued,
+                    "peak_df_ms": get(&m.df_us) as f64 / 1000.,
+                    "peak_inference_ms":get(&m.model_us) as f64 / 1000.,
                     "worker_input_age_ms":(crate::live::clock()-source_time)*1000.,
                     "slow_blocks":self.slow_blocks, "peak_worker_block_ms":self.max_processor_us as f64/1000.
                 });
@@ -174,6 +248,7 @@ mod tests {
             threads: 1,
             input_discarded: 0,
             input_overflows: 0,
+            overloaded: false,
             slow_blocks: 0,
             max_processor_us: 0,
         };

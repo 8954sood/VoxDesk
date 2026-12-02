@@ -41,6 +41,17 @@ jobs:
           cargo test --locked --manifest-path native/stream/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/build_native_stream.py --out voxdesk
+      - name: Run controller, GUI and native model regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: '1'
+        run: |
+          python -m pip install -r requirements-dev.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:VOXDESK_DATA_DIR = Join-Path $env:RUNNER_TEMP 'voxdesk-pytest'
+          $env:VOXDESK_TEST_MODELS = python -c "from voxdesk.settings import data_dir; from voxdesk.model_store import ModelStore, DeepFilterStore; s=ModelStore(data_dir()); assert s.prepare('int8',online=True) and DeepFilterStore(data_dir()).prepare('standard',online=True); print(s.root)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pytest -q
       - uses: actions/upload-artifact@v4
         with:
           name: deepfilter-native

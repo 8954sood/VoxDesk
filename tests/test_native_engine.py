@@ -31,7 +31,7 @@ def test_native_fast_config_retains_profile_choices(monkeypatch,tmp_path,variant
     assert c["gpu"] and c["advance"] == advance and c["df_advance"] == df_advance
     assert c["chunk"].endswith("chunk_fp16.onnx")
     assert c["output_gain"] == pytest.approx(10**(-6/20))
-    assert replace(config, buffer_ms=8).synthesis_advance == 0
+    assert all(replace(config, buffer_ms=ms).synthesis_advance == advance for ms in (5, 8, 10))
     assert replace(config, denoise=False).synthesis_advance == 0
 
 
@@ -67,7 +67,7 @@ def test_native_driver_failure_retries_only_in_rust_and_closes_private_session(t
         calls.append(cfg["gpu"])
         folders.append(directory)
         if cfg["gpu"]:
-            script = 'import sys; sys.exit("VoxLock initialization: test device removed")'
+            script = 'import sys; print("provider removed", file=sys.stderr); sys.exit(22)'
         else:
             script = """import sys;print('{"state":"running","provider":"CPUExecutionProvider"}');sys.stdin.read()"""
         return subprocess.Popen([sys.executable, "-u", "-c", script], text=True, **pipes)
@@ -78,7 +78,7 @@ def test_native_driver_failure_retries_only_in_rust_and_closes_private_session(t
         live.start(1, 2, [], engine.EngineConfig(device="gpu"))
         assert calls == [True, False]
         status = live.status()
-        assert status["provider"] == "CPUExecutionProvider" and "device removed" in status["notice"]
+        assert status["provider"] == "CPUExecutionProvider" and "provider removed" in status["notice"]
     finally:
         live.stop()
     assert live.status()["state"] == "stopped"
@@ -100,3 +100,38 @@ def test_short_file_reflection_and_enrollment_alignment(size, config, expected, 
     _, voice = engine._separate_samples(signal, ref, Path(os.environ["VOXDESK_TEST_MODELS"]),
                                         config, output_rate=48000)
     np.testing.assert_allclose(voice[np.linspace(0,size-1,12,dtype=int)], expected, atol=tolerance, rtol=0)
+
+
+@pytest.mark.parametrize("stage,code", [("capture",20), ("denoise",23), ("model",22), ("output",21)])
+def test_watchdog_identifies_one_stalled_stage(monkeypatch, stage, code):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    live = engine.LiveEngine(None)
+    cancel = Mock()
+    cancel.wait.side_effect = [False, True]
+    process = Mock()
+    process.poll.return_value = None
+    session = SimpleNamespace(cancel=cancel, proc=process, deadline=110, running_since=80,
+                              progress={k:(480, 90 if k == stage else 100)
+                                        for k in ("capture","denoise","model","output")})
+    monkeypatch.setattr(engine.time, "monotonic", lambda:100)
+    live._watchdog(session, live.serial)
+    process.kill.assert_called_once()
+    assert session.fault == code and stage in session.failure
+
+
+def test_cancelled_recording_cannot_finish_next_recording():
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    live = engine.LiveEngine(None)
+    session = SimpleNamespace(test_event=threading.Event(), send=Mock())
+    live.session = session
+    live.state = {"state":"running"}
+    first = live.begin_test(1)
+    live.cancel_test(first)
+    second = live.begin_test(1)
+    with pytest.raises(RuntimeError):
+        live.end_test(first)
+    assert first != second
+    assert session.send.call_args.args == (f"record {second} 1",)

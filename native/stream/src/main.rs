@@ -1,4 +1,19 @@
 mod control;
+mod timing;
+
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    Denoise,
+    Input,
+    Output,
+    Model,
+}
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Fault {}
 mod live;
 mod model;
 mod portaudio;
@@ -66,7 +81,22 @@ pub fn write_floats(path: &Path, samples: &[f32]) -> Result<()> {
     w.flush()?;
     Ok(())
 }
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err:#}");
+            std::process::ExitCode::from(match err.downcast_ref::<Fault>() {
+                Some(Fault::Denoise) => 23,
+                Some(Fault::Input) => 20,
+                Some(Fault::Output) => 21,
+                Some(Fault::Model) => 22,
+                None => 1,
+            })
+        }
+    }
+}
+fn run() -> Result<()> {
     let c: Config = serde_json::from_reader(std::fs::File::open(
         std::env::args_os()
             .nth(1)
@@ -110,11 +140,11 @@ fn main() -> Result<()> {
         println!("{}", serde_json::json!({"directml":gpu}));
         return Ok(());
     }
-    let mut proc = model::Processor::new(&c)?;
     if let Some(s) = &c.live {
         let samples = c.stimulus.as_ref().map(|p| floats(p)).transpose()?;
-        return live::run(&c, s, samples.as_deref(), proc);
+        return live::run(&c, s, samples.as_deref());
     }
+    let mut proc = model::Processor::new(&c)?;
     let audio = floats(
         c.stimulus
             .as_ref()

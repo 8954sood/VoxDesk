@@ -204,6 +204,9 @@ class ProfileStore:
         target = self.path(key, take.key)
         write_wav(target, x)
         try:
+            # Validate the quantized WAV that the live engine will actually open.
+            from .engine import prepare_reference
+            prepare_reference([target])
             backups = (*p.archived, *(t.key for t in p.takes))
             self._replace(Profile(key, p.name, (take,), take.key, backups))
         except Exception:

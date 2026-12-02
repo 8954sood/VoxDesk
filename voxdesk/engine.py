@@ -33,6 +33,7 @@ class Device:
     outputs: int
     api: str
     rate: float
+    endpoint_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class EngineConfig:
 
     @property
     def use_low_latency_denoise(self):
-        return self.low_latency_denoise and self.denoise and self.chunk_ms == 8 and self.buffer_ms == 0
+        return self.low_latency_denoise and self.denoise and self.chunk_ms == 8
 
     @property
     def synthesis_advance(self):
@@ -119,8 +120,35 @@ def _ks_render_period(name):
     return None
 
 
+def _wasapi_endpoint_id(library, index):
+    import ctypes as ct
+    pointer = ct.c_void_p
+    device = pointer()
+    # PortAudio owns this IMMDevice until its device list is refreshed.
+    if library.PaWasapi_GetIMMDevice(index, ct.byref(device)) or not device:
+        return ""
+    methods = ct.cast(device, ct.POINTER(ct.POINTER(pointer))).contents
+    get_id = ct.WINFUNCTYPE(ct.c_long, pointer, ct.POINTER(pointer))(methods[5])
+    result = pointer()
+    if get_id(device, ct.byref(result)) < 0:
+        return ""
+    try:
+        return ct.wstring_at(result)
+    finally:
+        ct.windll.ole32.CoTaskMemFree(result)
+
+
 def _device_rows(sd):
     hosts = sd.query_hostapis()
+    library = None
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            dll = ctypes.CDLL(sd._libname)
+            if hasattr(dll, "PaWasapi_GetIMMDevice"):
+                library = dll
+        except (OSError, AttributeError):
+            pass
     out = []
     for index, d in enumerate(sd.query_devices()):
         api = hosts[d["hostapi"]]["name"]
@@ -130,7 +158,9 @@ def _device_rows(sd):
                 continue
         if d["max_input_channels"] or d["max_output_channels"]:
             out.append(Device(index, d["name"], d["max_input_channels"],
-                              d["max_output_channels"], api, d["default_samplerate"]))
+                              d["max_output_channels"], api, d["default_samplerate"],
+                              _wasapi_endpoint_id(library, index) if library and
+                              "WASAPI" in api.upper() and d["max_input_channels"] else ""))
     return out
 
 
@@ -244,7 +274,7 @@ class LiveEngine:
         self.state = {"state": "stopped"}
         self.serial = 0
         self.debug_enabled = False
-        self.record_event = threading.Event()
+        self.test_id = 0
 
     def start(self, input_index, output_index, reference_paths, config, *, expected=None):
         self.stop()
@@ -256,7 +286,7 @@ class LiveEngine:
         try:
             rows = {d.index: d for d in devices()}
             mic, out = rows[input_index], rows[output_index]
-            if expected and tuple(expected) != (mic.name, mic.api, out.name, out.api):
+            if expected and tuple(expected) != (mic.endpoint_id or mic.name, mic.api, out.name, out.api):
                 raise ValueError("장치가 변경됐습니다. 다시 선택해 주세요.")
             directory = Path(tmp.name)
             cfg = native_vac.model_config(directory, self.models, prepare_reference(reference_paths), config)
@@ -281,7 +311,8 @@ class LiveEngine:
                     return
                 if session:
                     session.stop()
-                self.state = {"state": "error", "error": str(exc)}
+                self.state = {"state": "error", "error": str(exc),
+                              "fault_code": self.state.get("fault_code")}
             raise
         finally:
             if session is None:
@@ -294,7 +325,15 @@ class LiveEngine:
                     return
                 if session.proc.poll() is not None:
                     continue
-                if time.monotonic() > session.deadline:
+                now = time.monotonic()
+                stalled = next((name for name, (_, at) in session.progress.items() if now - at > 2.5), None)
+                if stalled and session.running_since is not None:
+                    session.failure = f"Rust 오디오 단계 정지: {stalled}"
+                    session.fault = {"capture":20, "output":21, "model":22, "denoise":23}.get(stalled, 1)
+                    session.proc.kill()
+                elif now > session.deadline:
+                    if session.initializing == "model":
+                        session.fault = 22
                     session.failure = "Rust 엔진 응답 시간 초과"
                     session.proc.kill()
 
@@ -306,12 +345,24 @@ class LiveEngine:
                     msg = json.loads(line)
                     with self.lock:
                         if serial != self.serial: return
-                        if msg.get("capture_opened"):
+                        if "initializing" in msg:
+                            session.initializing = msg["initializing"]
+                            session.deadline = time.monotonic() + 25
+                        elif "progress" in msg:
+                            now = time.monotonic()
+                            for name, count in msg["progress"].items():
+                                previous = session.progress.get(name)
+                                if previous is None or count != previous[0] or session.running_since is None:
+                                    session.progress[name] = count, now
+                        elif msg.get("capture_opened"):
                             session.capture = {"period_frames": msg["period_frames"]}
                         elif "recorded" in msg:
-                            session.recorded = msg["recorded"]
-                            self.record_event.set()
+                            if msg.get("id") == session.test_id:
+                                session.recorded = msg["recorded"]
+                                session.test_event.set()
                         else:
+                            session.initializing = None
+                            session.running_since = session.running_since or time.monotonic()
                             session.deadline = time.monotonic() + 4
                             self.state = dict(msg, notice=session.notice, capture=session.capture,
                                               stream_id=proc.pid, heartbeat_at=time.monotonic())
@@ -320,20 +371,30 @@ class LiveEngine:
                 with self.lock:
                     if serial != self.serial: return
                     error = session.error()
-                    self.record_event.set()
+                    session.test_event.set()
                     if session.cancel.is_set():
                         return
-                    if session.cfg["gpu"] and ("VoxLock" in error and "ring" not in error or session.failure):
+                    fault = session.fault or proc.returncode
+                    if session.running_since and time.monotonic() - session.running_since > 15:
+                        session.retries = 0
+                    if session.cfg["gpu"] and fault == 22:
                         session.cfg["gpu"] = False
                         session.notice = "DirectML → CPU 분리 · " + error[:180]
-                    elif not session.ready.is_set():
-                        # A driver/provider failure must be visible at startup.
-                        self.state = {"state":"error", "error":error}
+                    elif not session.ready.is_set() or (fault not in (20, 21) and session.retries >= 4):
+                        self.state = {"state":"error", "error":error, "fault_code":fault}
                         return
-                    self.state = {"state":"recovering", "error":error}
-                if session.cancel.wait(1): return
+                    delay = min(30, 2 ** min(session.retries, 5))
+                    session.retries += 1
+                    self.state = {"state":"recovering", "error":error, "fault_code":fault,
+                                  "retry":session.retries, "retry_after_s":delay}
+                if session.cancel.wait(min(1, delay)): return
+                if fault in (20, 21):
+                    session.device_change.wait(max(0, delay - 1))
+                    session.device_change.clear()
+                elif session.cancel.wait(max(0, delay - 1)):
+                    return
                 with self.lock:
-                    if serial != self.serial: return
+                    if serial != self.serial or session.cancel.is_set(): return
                     session.restart()
         except Exception as exc:
             with self.lock:
@@ -348,11 +409,16 @@ class LiveEngine:
             self.serial += 1
             session, self.session = self.session, None
             self.state = {"state":"stopped"}
-            self.record_event.set()
             if session:
+                session.test_event.set()
                 session.stop()
         if session and not session.closed.wait(5):
             raise RuntimeError("Rust 엔진 종료 시간 초과")
+
+    def devices_changed(self):
+        with self.lock:
+            if self.session and self.state["state"] == "recovering":
+                self.session.device_change.set()
 
     def set_debug(self, enabled):
         with self.lock:
@@ -375,24 +441,37 @@ class LiveEngine:
         with self.lock:
             if not self.session or self.state["state"] != "running":
                 raise RuntimeError("음성 분리를 먼저 시작하세요.")
+            self.test_id += 1
+            self.session.test_id = self.test_id
             self.session.recorded = False
-            self.record_event.clear()
-            self.session.send(f"record {int(seconds)}")
+            self.session.test_event = threading.Event()
+            self.session.send(f"record {self.test_id} {int(seconds)}")
+            return self.test_id
 
-    def end_test(self):
+    def cancel_test(self, test_id):
+        with self.lock:
+            if self.session and self.session.test_id == test_id:
+                self.session.send(f"cancel {test_id}")
+                self.session.test_id = None
+                self.session.test_event.set()
+
+    def end_test(self, test_id=None):
         with self.lock:
             session = self.session
-            if not session or self.state["state"] != "running":
-                return np.empty(0,np.float32), np.empty(0,np.float32)
-            session.send("finish")
-        if not self.record_event.wait(3):
+            if session and test_id is None:
+                test_id = session.test_id
+            if test_id is None or not session or self.state["state"] != "running" or session.test_id != test_id:
+                raise RuntimeError("마이크 테스트가 중단됐습니다.")
+            event = session.test_event
+            session.send(f"finish {test_id}")
+        if not event.wait(3):
             raise RuntimeError("마이크 테스트 응답 시간 초과")
         with self.lock:
-            if self.session is not session or not session.recorded:
+            if self.session is not session or session.test_id != test_id or not session.recorded:
                 raise RuntimeError("마이크 테스트가 중단됐습니다.")
             result = []
-            for name in ("mic.f32", "voice.f32"):
-                path = session.directory / name
+            for name in ("mic", "voice"):
+                path = session.directory / f"{name}-{test_id}.f32"
                 result.append(np.fromfile(path, dtype="<f4"))
                 path.unlink()
             return tuple(result)
@@ -409,6 +488,9 @@ class _Session:
         self.closed = threading.Event()
         self.recorded = False
         self.notice = ""
+        self.device_change = threading.Event()
+        self.retries = 0
+        self.test_event = threading.Event()
         self.proc = None
         self.restart()
 
@@ -416,6 +498,11 @@ class _Session:
         if self.proc:
             self.proc.stdin.close()
             self.proc.stdout.close()
+        self.initializing = None
+        self.progress = {}
+        self.running_since = None
+        self.fault = None
+        self.test_id = None
         self.capture = {}
         self.failure = ""
         self.deadline = time.monotonic() + 25
@@ -438,6 +525,7 @@ class _Session:
 
     def stop(self):
         self.cancel.set()
+        self.device_change.set()
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
 

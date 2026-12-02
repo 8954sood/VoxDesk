@@ -258,6 +258,8 @@ pub struct Processor {
     watch_gpu: bool,
     timed_hops: usize,
     late_hops: usize,
+    pub monitor_inference: bool,
+    pub peak_inference_us: u64,
     pub inference: Vec<f64>,
     stage_timing: bool,
     pub model_times: Vec<(usize, f64, f64, f64)>,
@@ -298,6 +300,8 @@ impl Processor {
             timed_hops: 0,
             late_hops: 0,
             record_times: c.live.as_ref().is_some_and(|s| s.trace),
+            monitor_inference: false,
+            peak_inference_us: 0,
             inference: Vec::with_capacity(
                 c.live
                     .as_ref()
@@ -500,8 +504,12 @@ impl Processor {
                     self.sep
                         .run(&self.window, &mut fr)
                         .context("VoxLock inference")?;
-                    if self.record_times || self.watch_gpu {
+                    if self.record_times || self.watch_gpu || self.monitor_inference {
                         let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                        if self.monitor_inference {
+                            self.peak_inference_us =
+                                self.peak_inference_us.max((elapsed * 1000.) as u64);
+                        }
                         if self.record_times {
                             self.inference.push(elapsed);
                         }

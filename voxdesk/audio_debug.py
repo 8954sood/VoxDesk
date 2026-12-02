@@ -40,18 +40,18 @@ class AudioDebugLog:
         if not self.enabled:
             return
         now = time.monotonic()
-        key = tuple(status.get(k) for k in ("state", "provider", "notice", "error", "stream_id"))
+        key = tuple(status.get(k) for k in ("state", "provider", "notice", "error", "stream_id", "retry"))
         transition = self.key != key
         if not transition and (key[0] != "running" or now - self.last < 1):
             return
-        fields = {k: status[k] for k in ("state", "provider", "notice", "error", "input_db", "output_db",
+        fields = {k: status[k] for k in ("state", "provider", "notice", "error", "retry", "retry_after_s", "fault_code", "overloaded", "input_db", "output_db",
                   "latency_ms", "stream_id", *COUNTERS) if k in status}
         health = dict(status.get("audio_health", {}))
         if hasattr(engine, "debug_snapshot"):
             health.update(engine.debug_snapshot())
         # Keep the on-disk schema explicit, including for older engine adapters.
         for name in (*COUNTERS, "backend", "stream_id", "epoch", "effective_threads", "effective_precision",
-                     "input_queue_blocks", "output_queue_samples", "worker_input_age_ms", "peak_worker_block_ms",
+                     "peak_df_ms", "peak_inference_ms", "denoised_samples", "clock_drift_ppm", "clock_correction_ppm", "input_queue_blocks", "output_queue_samples", "worker_input_age_ms", "peak_worker_block_ms",
                      "source_age_limit_ms", "input_callback_age_ms", "output_callback_age_ms",
                      "recent_inference_peak_ms", "recent_capture_gap_peak_ms", "recent_render_gap_peak_ms",
                      "input_timing_age_ms", "output_timing_lead_ms", "input_backend", "output_backend", "inference_mmcss"):

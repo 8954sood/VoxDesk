@@ -72,7 +72,7 @@ class FakeEngine:
         assert self.state == "running" and seconds == 10
         self.capture = True
 
-    def end_test(self):
+    def end_test(self, token):
         self.capture = False
         return np.full(48_000, .03, np.float32), np.full(48_000, .02, np.float32)
 
@@ -232,6 +232,7 @@ def test_file_compare_and_live_mic_use_distinct_paths(desk, app, monkeypatch, tm
     mic.start()
     assert e.capture
     mic.finish_live()
+    wait(app, lambda: mic.raw is not None)
     assert not e.capture and mic.raw.shape == (48000,) and mic.sr == 48000
     assert mock.call_count == 1
     mic.reject()
@@ -1249,3 +1250,63 @@ def test_tray_debug_log_can_toggle_while_audio_is_running(desk):
     engine.state = "stopped"
     w.status_update()
     assert path.read_bytes() == before
+
+
+def test_delayed_usb_resume_keeps_intent_until_original_mic_returns(desk, app):
+    window, engine, rows = desk
+    register(desk)
+    window.toggle_run()
+    wait(app, lambda: engine.state == "running" and not window.busy_mode)
+    mic = rows.pop(0)
+    window.suspended()
+    wait(app, lambda: not window.busy_mode)
+    assert engine.state == "stopped"
+    window.resumed()
+    window.refresh_devices()
+    wait(app, lambda: not window.devices_checking)
+    assert window.resume_requested and window.selected_input() is None
+    rows.insert(0, mic)
+    window.refresh_devices()
+    wait(app, lambda: engine.state == "running" and not window.busy_mode)
+    assert len(engine.started) == 2 and not window.resume_requested
+
+
+def test_rejected_reference_preserves_previous_active_voice(desk):
+    window, _, _ = desk
+    key, original = register(desk)
+    clipped = audible()
+    clipped[::32] = 1
+    with pytest.raises(ValueError):
+        window.profiles.replace_voice(key, "clipped", clipped)
+    assert ProfileStore(window.profiles.root).selected_take(key) == original
+
+
+def test_endpoint_keys_survive_name_changes_and_disambiguate_twins():
+    from dataclasses import replace
+    mic = api.Device(1, "USB", 1, 0, "Windows WASAPI", 48000, "id-a")
+    other = replace(mic, index=2, endpoint_id="id-b")
+    keys = ui.endpoint_keys([mic, other])
+    renamed = replace(mic, name="new name", index=42)
+    assert keys["endpoint:id-a"] == mic
+    assert ui.endpoint_keys([other, renamed])["endpoint:id-a"] == renamed
+
+
+def test_finishing_live_record_does_not_block_qt_and_ignores_closed_result(desk, app, monkeypatch):
+    w, e, _ = desk
+    e.state = "running"
+    dialog = ui.TestDialog(w, "mic")
+    started, release = threading.Event(), threading.Event()
+    def delayed(token):
+        started.set()
+        release.wait(2)
+        return audible(), audible()
+    monkeypatch.setattr(e, "end_test", delayed)
+    dialog.start()
+    dialog.finish_live()
+    try:
+        wait(app, started.is_set)
+        assert not release.is_set() and dialog.busy
+        dialog.reject()
+    finally:
+        release.set()
+    assert dialog.raw is None

@@ -63,9 +63,15 @@ class Worker(QObject):
             try:
                 value = func()
             except Exception as exc:
-                self.done.emit(code, None, exc)
+                result = (code, None, exc)
             else:
-                self.done.emit(code, value, None)
+                result = (code, value, None)
+            try:
+                self.done.emit(*result)
+            except RuntimeError:
+                from shiboken6 import isValid
+                if isValid(self):
+                    raise
         thread = threading.Thread(target=execute, daemon=True, name=f"voxdesk-{code}")
         thread.start()
         return thread
@@ -176,7 +182,7 @@ def app_icon() -> QIcon:
     return QIcon(str(Path(__file__).with_name("assets") / "icons" / "voxdesk.ico"))
 
 
-def endpoint_keys(device_list):
+def endpoint_keys(device_list, *, legacy=False):
     """A saved key never silently turns into a different soundcard ID."""
     seen = {}
     result = {}
@@ -184,6 +190,9 @@ def endpoint_keys(device_list):
         start = f"{d.api}\x1f{d.name}\x1f{d.inputs}:{d.outputs}"
         serial = seen.get(start, 0)
         seen[start] = serial + 1
+        if d.endpoint_id and not legacy:
+            result["endpoint:" + d.endpoint_id] = d
+            continue
         result[f"{start}\x1f{serial}"] = d
     return result
 
@@ -193,6 +202,9 @@ def record_input(device, duration, cancelled, *, output_rate=api.MODEL_RATE):
     if not 3 <= duration <= 30:
         raise ValueError("녹음 시간은 3~30초여야 합니다.")
     info = sd.query_devices(device.index)
+    if device.endpoint_id and not any(d.index == device.index and d.endpoint_id == device.endpoint_id
+                                      for d in api.devices()):
+        raise RuntimeError("녹음 장치가 바뀌었어요. 장치를 새로고침해 주세요.")
     if info['name'] != device.name or VIRTUAL.search(info['name']):
         raise RuntimeError('녹음 장치가 바뀌었어요. 장치를 새로고침해 주세요.')
     rate = float(device.rate or _48K)
@@ -321,7 +333,8 @@ class Preferences(QObject):
         add_combo(self.chunk, [(f"{i} ms", i) for i in (8, 16, 24, 32, 40, 48)])
         self.buffer = QSpinBox()
         self.buffer.setRange(0, 60)
-        self.buffer.setSingleStep(4)
+        self.buffer.setSingleStep(1)
+        self.buffer.setToolTip("8 ms 청크에서는 최대 5 ms로 시작하고 짧은 출력 부족 시 설정값까지 늘려요.")
         self.buffer.setSuffix(" ms")
         self.input_gain = QDoubleSpinBox()
         self.output_gain = QDoubleSpinBox()
@@ -337,7 +350,7 @@ class Preferences(QObject):
         self.prewarm = QCheckBox("등록 화자로 모델 미리 준비 (짧은 첫 소리가 작아질 수 있음)")
         self.short_output_period = QCheckBox("짧은 VAC 출력 주기")
         self.low_latency_denoise = QCheckBox("저지연 음성 분리")
-        self.low_latency_denoise.setToolTip("마이크 소음 억제, 8 ms 청크, 추가 버퍼 0에서 적용해요. 선택한 DeepFilterNet3로 소음을 줄인 뒤, 계산이 끝난 음성을 일찍 합성해요.")
+        self.low_latency_denoise.setToolTip("마이크 소음 억제, 8 ms 청크에서 적용해요. 선택한 DeepFilterNet3로 소음을 줄인 뒤, 계산이 끝난 음성을 일찍 합성해요.")
         self.short_output_period.setToolTip("VAC WDM-KS에 5 ms 출력 지연을 요청합니다. 끄면 10 ms를 요청합니다.")
         self.short_output_period.setVisible(sys.platform == "win32")
         self.advanced_widgets = (self.dev, self.threads, self.chunk, self.buffer,
@@ -1208,7 +1221,7 @@ class TestDialog(QDialog):
                                 lambda: (*api.file_separate(mixture, refs, self.window.model_dir, cfg,
                                                             cancel=cancel_event.is_set, output_rate=api.RATE), api.RATE))
             elif self.live_mode:
-                self.window.engine.begin_test(seconds=10)
+                self.test_id = self.window.engine.begin_test(seconds=10)
                 self._live_test = True
                 self.status.setText("실시간 녹음 중 (10초)…")
                 self.capture_timer = QTimer(self)
@@ -1242,11 +1255,9 @@ class TestDialog(QDialog):
         if not self._live_test:
             return
         self._live_test = False
-        try:
-            a, b = self.window.engine.end_test()
-            self.result(("work", self.epochs), (a, b, 48_000), None)
-        except Exception as exc:
-            self.result(("work", self.epochs), None, exc)
+        engine = self.window.engine
+        token = self.test_id
+        self.worker.run(("work", self.epochs), lambda: (*engine.end_test(token), 48_000))
 
     def result(self, code, item, error):
         kind, epoch = code
@@ -1344,7 +1355,7 @@ class TestDialog(QDialog):
         if self._live_test:
             self._live_test = False
             try:
-                self.window.engine.end_test()
+                self.window.engine.cancel_test(self.test_id)
             except Exception:
                 pass
         super().done(code)
@@ -1821,6 +1832,7 @@ class MainWindow(QMainWindow):
         self.start_worker = None
         self.generation = 0
         self.device_generation = 0
+        self.suspend_active = False
         self.resume_requested = False
         self.exiting = False
         self.pending_refresh = False
@@ -2231,7 +2243,7 @@ class MainWindow(QMainWindow):
         return rows, state
 
     def refresh_devices(self):
-        if self.exiting:
+        if self.exiting or self.suspend_active:
             return
         if (self.requested or self.busy_mode or self.cable_event or self.modal_active
                 or (self.settings_dialog and self.settings_dialog.profiles.recording)):
@@ -2245,14 +2257,18 @@ class MainWindow(QMainWindow):
 
     def notify_change(self):
         if not self.exiting:
+            if hasattr(self.engine, "devices_changed"):
+                self.engine.devices_changed()
             self.refresh_timer.start(1200)
 
     def suspended(self):
-        self.resume_requested = self.requested
+        self.suspend_active = True
+        self.resume_requested |= self.requested
         if self.requested:
             self.stop()
 
     def resumed(self):
+        self.suspend_active = False
         self.refresh_timer.start(1800)
 
     def reference_path(self, profile_key=None):
@@ -2448,7 +2464,7 @@ class MainWindow(QMainWindow):
         state = self.engine.status().get("state") if state is None else state
         self.last_live_state = state
         locked = self.exiting or self.modal_active or self.settings_dialog is not None
-        live = "" if self.requested or self.busy_mode else self.live_blocker()
+        live = "" if self.requested or self.busy_mode or self.resume_requested else self.live_blocker()
         mic, file = self.mic_test_blocker(state), self.file_test_blocker()
         can_toggle = not locked and self.busy_mode != "stopping" and (self.requested or not live)
         self.toggle.setEnabled(can_toggle)
@@ -2533,6 +2549,11 @@ class MainWindow(QMainWindow):
     def toggle_run(self):
         if self.exiting or self.modal_active or self.settings_dialog is not None:
             return
+        if self.resume_requested and not self.requested:
+            self.resume_requested = False
+            self.guard_controls()
+            self.status_update()
+            return
         if self.requested:
             self.resume_requested = False
             self.stop()
@@ -2562,7 +2583,7 @@ class MainWindow(QMainWindow):
         self.guard_controls()
         self.status_update()
         self.start_worker = self.worker.run(("start", gen), lambda: self.engine.start(
-            inp.index, out.index, refs, cfg, expected=(inp.name, inp.api, out.name, out.api)))
+            inp.index, out.index, refs, cfg, expected=(inp.endpoint_id or inp.name, inp.api, out.name, out.api)))
 
     def stop(self):
         if self.busy_mode == "stopping":
@@ -2675,6 +2696,8 @@ class MainWindow(QMainWindow):
             self.devices_failed = error is not None
             if error:
                 self.cable_state = "error"
+                if self.resume_requested:
+                    self.refresh_timer.start(3000)
                 self.last_ui_error = f"장치를 찾지 못했어요: {error}"
                 self.guard_controls()
                 self.status_update()
@@ -2691,6 +2714,13 @@ class MainWindow(QMainWindow):
                     for k, d in self.device_map.items() if vac.is_render(d)]
             outs.sort(key=lambda row: (not vac.is_ks_render(self.device_map[row[1]]), row[0].casefold()))
             in_prev = self.settings.input_device
+            if in_prev and in_prev not in self.device_map:
+                legacy = endpoint_keys(rows, legacy=True).get(in_prev)
+                if legacy and legacy.endpoint_id and sum(
+                    d.name == legacy.name and d.api == legacy.api and d.inputs == legacy.inputs
+                    for d in rows
+                ) == 1:
+                    in_prev = "endpoint:" + legacy.endpoint_id
             out_prev = self.settings.output_device
             preferred_in = in_prev if in_prev else (ins[0][1] if ins else "")
             render, capture = vac.endpoints(self.device_map)
@@ -2710,12 +2740,17 @@ class MainWindow(QMainWindow):
                 self.last_ui_error = ""
             self.save()
             self.guard_controls()
-            if (self.resume_requested and not self.requested and not self.busy_mode
+            if (self.resume_requested and not self.suspend_active and not self.requested and not self.busy_mode
                     and self.settings_dialog is None and not self.modal_active):
-                self.resume_requested = False
-                if self.selected_input() and self.selected_output():
+                if not self.live_blocker():
                     self.start()
+                else:
+                    self.refresh_timer.start(3000)
         elif gen == self.generation and kind == "start":
+            if self.resume_requested and error and self.engine.status().get("fault_code") in (20, 21):
+                self.refresh_timer.start(3000)
+            else:
+                self.resume_requested = False
             self.busy_mode = ""
             if error:
                 self.requested = False
@@ -2820,6 +2855,8 @@ class MainWindow(QMainWindow):
         notice = (s.get("notice") or "") if status == "running" else ""
         if notice:
             hints["running"] = "DirectML에서 CPU 분리로 전환했어요." if notice.startswith("DirectML → CPU") else notice
+        if status == "running" and s.get("overloaded"):
+            hints["running"] += "  ·  지속적인 연산 부하로 입력 일부가 누락되고 있어요."
         losses = (
             ("capture_overflows", "마이크 오버플로", "회"),
             ("input_discarded", "입력 큐 폐기", "샘플"),
@@ -2835,6 +2872,8 @@ class MainWindow(QMainWindow):
             self.statusline.setToolTip(notice)
         self.statusline.setText(str(error) if error else hints.get(status, hints["stopped"]))
         name = "음성 분리 끄기" if self.requested else "음성 분리 켜기"
+        if self.resume_requested and not self.requested:
+            name = "자동 재개 취소"
         if self.busy_mode == "starting":
             name = "시작 취소"
         self.toggle.setText(name)
