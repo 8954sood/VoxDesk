@@ -132,11 +132,14 @@ impl Separator {
                 .map_err(err)?;
         }
         if bounded_spin.is_some() {
+            // Leave CPU time for the concurrent 10 ms DeepFilterNet worker.
+            let spin_us = if c.threads == 3 && !c.denoise {
+                "100"
+            } else {
+                "50"
+            };
             options = options
-                .with_config_entry(
-                    "session.intra_op.spin_duration_us",
-                    if c.threads == 3 { "100" } else { "50" },
-                )
+                .with_config_entry("session.intra_op.spin_duration_us", spin_us)
                 .map_err(err)?
                 .with_config_entry("session.intra_op.spin_backoff_max", "8")
                 .map_err(err)?;
