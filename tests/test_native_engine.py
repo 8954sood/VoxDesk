@@ -86,20 +86,53 @@ def test_native_driver_failure_retries_only_in_rust_and_closes_private_session(t
 
 
 @pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"), reason="local models required")
-@pytest.mark.parametrize("size,config,expected,tolerance", [
-    (191, engine.EngineConfig(), [-.008407,-.005508,-.051971,-.060992,-.048918,-.033304,
-                                 .007644,.054530,.080322,.079437,.074652,.072037], .0005),
-    (6981, engine.PRESETS["strong"], [.000088,.005991,.032863,-.036977,.026143,-.034232,
-                                     .040332,-.031877,.028989,-.031666,.041854,-.049761], .004),
-])
-def test_short_file_reflection_and_enrollment_alignment(size, config, expected, tolerance):
-    # Sampled from the pre-migration engine on the same analytic signal and pinned INT8 model.
+def test_short_file_reflection_on_this_cpu():
+    # This input fits in one centered analysis frame. Evaluate its reflected
+    # samples and single-hop synthesis independently of the Rust bindings.
+    import onnxruntime as ort
+    from voxdesk.dsp import fir_coefficients
+
+    models = Path(os.environ["VOXDESK_TEST_MODELS"])
     ref = (.12 * np.sin(np.arange(48000) * 2*np.pi*191/16000)).astype("f")
-    t = np.arange(size) / 48000
+    t = np.arange(191) / 48000
+    signal = (.13*np.sin(2*np.pi*191*t) + .02*np.sin(2*np.pi*621*t)).astype("f")
+    config = engine.EngineConfig()
+    fir = fir_coefficients(config.clarity)
+    down = np.convolve(signal, fir)[::3]
+    frame = np.pad(down, (256, 256), mode="reflect")[:512]
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = config.threads
+    opts.inter_op_num_threads = 1
+    args = dict(sess_options=opts, providers=["CPUExecutionProvider"])
+    enroll = ort.InferenceSession(str(models / "enroll.onnx"), **args)
+    features = enroll.run(None, {"enroll": ref[None, :]})
+    opts.add_free_dimension_override_by_name("S", 512)
+    chunk = ort.InferenceSession(str(models / "chunk_int8.onnx"), **args)
+    zeros = np.zeros((6, 32, 256), dtype="f")
+    feed = dict(zip(("enroll_n", "k", "v"), features), wav=frame[None, :], h=zeros, c=zeros)
+    result = chunk.run(["frames"], feed)[0].ravel()
+    # The first 128 samples are withheld at startup. Flush the single-window
+    # tail, normalize its envelope, then trim both resamplers' group delay.
+    window = (.5 - .5*np.cos(2*np.pi*np.arange(128, 512)/512))**2
+    up = np.zeros(3 * len(window), dtype="f")
+    up[::3] = -1.5 * result[128:] / np.where(window > 1e-11, window, 1.)
+    delay = len(fir) - 1
+    expected = np.convolve(up, fir)[delay:delay + len(signal)]
+    _, actual = engine._separate_samples(signal, ref, models, config, output_rate=48000)
+    np.testing.assert_allclose(actual, expected, atol=.0005, rtol=0)
+
+
+@pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"), reason="local models required")
+def test_prewarmed_file_enrollment_alignment():
+    # Sampled from the pre-migration engine on the pinned INT8 model.
+    ref = (.12 * np.sin(np.arange(48000) * 2*np.pi*191/16000)).astype("f")
+    t = np.arange(6981) / 48000
     signal = (.13*np.sin(2*np.pi*191*t) + .02*np.sin(2*np.pi*621*t)).astype("f")
     _, voice = engine._separate_samples(signal, ref, Path(os.environ["VOXDESK_TEST_MODELS"]),
-                                        config, output_rate=48000)
-    np.testing.assert_allclose(voice[np.linspace(0,size-1,12,dtype=int)], expected, atol=tolerance, rtol=0)
+                                        engine.PRESETS["strong"], output_rate=48000)
+    expected = [.000088,.005991,.032863,-.036977,.026143,-.034232,
+                .040332,-.031877,.028989,-.031666,.041854,-.049761]
+    np.testing.assert_allclose(voice[np.linspace(0,len(signal)-1,12,dtype=int)], expected, atol=.004, rtol=0)
 
 
 @pytest.mark.parametrize("stage,code", [("capture",20), ("denoise",23), ("model",22), ("output",21)])
