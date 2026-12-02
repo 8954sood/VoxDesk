@@ -18,6 +18,7 @@ Desktop.ini
 # Build output, runtime/model caches and packages
 build/
 /native/stream/target/
+/voxdesk/onnxruntime-cpu/
 dist/
 dist-*/
 release/

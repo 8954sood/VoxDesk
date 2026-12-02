@@ -8,7 +8,7 @@ pub struct Meters {
     pub generated: AtomicU64,
     pub consumed: AtomicU64,
     pub published: AtomicU64,
-    pub publish_gap_frames: AtomicU64,
+    pub ready_age_frames: AtomicU64,
     pub capture_gaps: AtomicU64,
     pub observed_ppm: std::sync::atomic::AtomicI64,
     pub drift_ppm: std::sync::atomic::AtomicI64,

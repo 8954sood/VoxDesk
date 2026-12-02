@@ -37,10 +37,10 @@ fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>, output_
                 crate::live::clock(),
                 captured,
                 requested,
-                get(&m.published).saturating_sub(get(&m.consumed)) as usize,
-                crate::timing::PublishCadence::queue_target(
+                (get(&m.latency_us) * 48 / 1000) as usize,
+                crate::timing::PublicationTiming::target_age(
                     get(&m.reserve_target) as usize,
-                    get(&m.publish_gap_frames) as usize,
+                    get(&m.ready_age_frames) as usize,
                     output_period,
                 ),
             );

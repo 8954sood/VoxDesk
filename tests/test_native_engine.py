@@ -86,7 +86,8 @@ def test_native_driver_failure_retries_only_in_rust_and_closes_private_session(t
 
 
 @pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"), reason="local models required")
-def test_short_file_reflection_on_this_cpu():
+@pytest.mark.parametrize("threads", [2, 3])
+def test_short_file_reflection_on_this_cpu(threads):
     # This input fits in one centered analysis frame. Evaluate its reflected
     # samples and single-hop synthesis independently of the Rust bindings.
     import onnxruntime as ort
@@ -96,7 +97,7 @@ def test_short_file_reflection_on_this_cpu():
     ref = (.12 * np.sin(np.arange(48000) * 2*np.pi*191/16000)).astype("f")
     t = np.arange(191) / 48000
     signal = (.13*np.sin(2*np.pi*191*t) + .02*np.sin(2*np.pi*621*t)).astype("f")
-    config = engine.EngineConfig()
+    config = engine.EngineConfig(threads=threads)
     fir = fir_coefficients(config.clarity)
     down = np.convolve(signal, fir)[::3]
     frame = np.pad(down, (256, 256), mode="reflect")[:512]

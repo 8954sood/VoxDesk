@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 #[derive(Deserialize)]
 struct Config {
     ort_library: PathBuf,
+    cpu_ort_library: Option<PathBuf>,
     df_library: PathBuf,
     weights: PathBuf,
     chunk: PathBuf,

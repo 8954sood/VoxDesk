@@ -39,6 +39,7 @@ def model_config(directory, model_dir, reference, config):
     enroll, chunk = PRECISIONS[config.precision]
     window = (0.5 - 0.5 * np.cos(2*np.pi*np.arange(512)/512)).astype(np.float32)**2
     return dict(ort_library=str(runtime_dir() / "onnxruntime.dll"),
+                cpu_ort_library=str(Path(__file__).with_name("onnxruntime-cpu") / "onnxruntime.dll"),
                 df_library=str(Path(__file__).with_name("vox_df3.dll")),
                 weights=str(df.root / DF_FILES[config.noise_model]),
                 enroll=str(Path(model_dir) / (enroll+".onnx")), chunk=str(Path(model_dir) / (chunk+".onnx")),

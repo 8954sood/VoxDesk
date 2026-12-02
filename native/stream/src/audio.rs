@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 pub const OUTPUT_CAPACITY: usize = 20;
+const MIN_RECOVERY_AGE: f64 = 0.045;
 pub struct PlaybackConfig {
     pub period: u32,
     pub buffer_ms: usize,
@@ -91,6 +92,8 @@ pub struct Playout {
     pub priming: usize,
     pub ending: usize,
     pub peak_queued: usize,
+    #[serde(skip)]
+    pub callback_age_us: u64,
     pub recovered_quiet: usize,
     pub matched_silence: usize,
     pub buffered_frames: usize,
@@ -120,6 +123,7 @@ pub struct Render {
     prefill: usize,
     reserve: Reserve,
     age_limit: f64,
+    recovery_age: f64,
     last_callback: Option<f64>,
     rx: Consumer<Output>,
     partial: Option<Output>,
@@ -159,6 +163,7 @@ impl Render {
                 ..Default::default()
             },
             last_callback: None,
+            recovery_age: MIN_RECOVERY_AGE,
             age_limit: 0.0995
                 + (settings.buffer_ms + settings.chunk_ms.saturating_sub(8)) as f64 / 1000.,
             finished,
@@ -298,10 +303,14 @@ impl Render {
             if self.missing > 0
                 && repair_budget > 0
                 && self.rx.slots() >= 2
-                && age > 0.045
+                && age > self.recovery_age
                 && self.quiet_frames >= 2880
             {
-                let trim = (block.len - self.pos).min(self.missing).min(repair_budget);
+                let excess = ((age - self.recovery_age) * 48000.) as usize;
+                let trim = (block.len - self.pos)
+                    .min(self.missing)
+                    .min(repair_budget)
+                    .min(excess);
                 age -= trim as f64 / 48000.;
                 self.missing -= trim;
                 self.pos += trim;
@@ -352,13 +361,13 @@ impl Render {
                     self.report.matched_silence += matched;
                 }
             }
-            if n == padding
-                && let Some(m) = &self.meters
-            {
-                m.latency_us.store(
-                    ((age + padding as f64 / 48000.).max(0.) * 1e6) as u64,
-                    Ordering::Relaxed,
-                );
+            if n == padding {
+                self.report.callback_age_us =
+                    ((age + padding as f64 / 48000.).max(0.) * 1e6) as u64;
+                if let Some(m) = &self.meters {
+                    m.latency_us
+                        .store(self.report.callback_age_us, Ordering::Relaxed);
+                }
             }
             self.ready = true;
             let take = (frames - n).min(block.len - self.pos);
@@ -410,6 +419,12 @@ impl Render {
             let previous = self.gap_frames;
             self.gap_frames += frames - n;
             if self.gap_frames >= 960 {
+                // The latency already present before the outage was serving
+                // normal publication jitter. Only the extra delay is repayable.
+                if previous < 960 && self.missing == 0 {
+                    self.recovery_age = (self.report.callback_age_us as f64 / 1e6)
+                        .clamp(MIN_RECOVERY_AGE, self.age_limit);
+                }
                 let lost = if previous < 960 {
                     self.gap_frames
                 } else {
@@ -478,6 +493,7 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
+            recovery_age: MIN_RECOVERY_AGE,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -541,6 +557,7 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
+            recovery_age: MIN_RECOVERY_AGE,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -587,6 +604,7 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
+            recovery_age: MIN_RECOVERY_AGE,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -602,6 +620,33 @@ mod tests {
             trace: None,
             max_trace: 0,
         }
+    }
+
+    #[test]
+    fn quiet_recovery_retains_the_playout_margin_from_before_a_long_gap() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut state = running_fast_render(rx);
+        state.report.callback_age_us = 75000;
+        let mut dst = [0.; 240];
+        for step in 0..4 {
+            state.fill_at(&mut dst, 1, false, 1. + step as f64 * 0.005);
+        }
+        assert_eq!(state.missing, 960);
+        state.quiet_frames = 2880;
+        let now = 1.020;
+        // The returning silence is just half a millisecond above the old delay.
+        for hop in 0..4 {
+            tx.push(Output {
+                first: now + 0.005 - 0.0755 + hop as f64 * 0.008,
+                len: 384,
+                pcm: [0.; MAX_OUTPUT + 1],
+            })
+            .ok()
+            .unwrap();
+        }
+        state.fill_at(&mut dst, 1, false, now);
+        assert!((23..=24).contains(&state.report.recovered_quiet));
+        assert_eq!(state.report.starved, 960);
     }
 
     #[test]
@@ -748,6 +793,7 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
+            recovery_age: MIN_RECOVERY_AGE,
             age_limit: 0.0995,
             rx,
             partial: None,

@@ -5,6 +5,11 @@ import argparse, hashlib, platform, shutil, subprocess, sys
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
+if __package__:
+    from . import cpu_runtime
+else:
+    import cpu_runtime
+
 ROOT=Path(__file__).resolve().parents[1]
 CPYTHON="3.14.10"
 WHEEL_PINS={
@@ -116,9 +121,12 @@ def main():
     for f in required:
         if not (site/f).is_file():raise RuntimeError(f"Missing bundled component: {f}")
     app=stage/"app"; app.mkdir()
-    shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll","*.exe"))
+    shutil.copytree(ROOT/"voxdesk",app/"voxdesk",ignore=shutil.ignore_patterns("__pycache__","*.pyc","*.so","*.dylib","*.dll","*.exe","onnxruntime-cpu"))
     shutil.copy2(ROOT/"scripts"/"run.py",app/"run.py")
     install_ort_dlls(site, app)
+    cpu_dir = app / "voxdesk" / "onnxruntime-cpu"
+    cpu_runtime.install(cpu_dir, build / "wheels")
+    verify_pe(cpu_dir / "onnxruntime.dll", subsystem=3)
     shutil.copy2(build/"vox_df3.dll",app/"voxdesk"/"vox_df3.dll")
     shutil.copytree(ROOT/"licenses",stage/"licenses",ignore=shutil.ignore_patterns("models.lock.zip"))
     add_native_stream(stage, build)
@@ -132,6 +140,7 @@ def main():
     shutil.copy2(helper, stage / helper.name)
     add_uninstaller(stage,args.uninstaller or build/"VoxDesk-Uninstall.exe")
     packages=["CPython "+CPYTHON+" "+digest(embed)]
+    packages.append(cpu_runtime.WHEEL + " " + cpu_runtime.SHA256)
     packages += [wh[k].name+" "+digest(wh[k]) for k in WHEEL_PINS]
     (stage/"licenses"/"dependencies.txt").write_text("\n".join(packages)+"\n",encoding="utf-8")
     version=next(line.split('"')[1] for line in (ROOT/"voxdesk"/"__init__.py").read_text().splitlines()

@@ -16,7 +16,7 @@ use std::{
 use voxdesk_stream::{
     audio::*,
     telemetry::Latest,
-    timing::{ClockConverter, Drift, GpuHopBudget, InputLoad, PublishCadence},
+    timing::{ClockConverter, Drift, GpuHopBudget, InputLoad, PublicationTiming},
 };
 
 struct Clock {
@@ -183,8 +183,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut mono = vec![0.; period];
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
-    let mut cadence = PublishCadence::default();
-    let mut publish_gap = 0;
+    let mut publication = PublicationTiming::default();
+    let mut ready_age = 0;
     let mut pipeline_load = InputLoad::default();
     let mut inference_load = InputLoad::default();
     let mut output_waits = 0;
@@ -346,8 +346,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 ensure!(start >= source_end, "overlapping source hops");
                 source_end = start + 384;
                 oracle.submit(&block, start);
+                let first = block.first;
                 tx.push(block).ok().context("unexpected full output ring")?;
-                publish_gap = cadence.observe(seconds);
+                ready_age = publication.observe(seconds, first);
                 generated += 384;
                 blocked_since = None;
             }
@@ -465,10 +466,10 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 seconds,
                 captured as u64,
                 render.report.requested as u64,
-                render.pending_frames(),
-                PublishCadence::queue_target(
+                (render.report.callback_age_us * 48 / 1000) as usize,
+                PublicationTiming::target_age(
                     render.report.reserve_target,
-                    publish_gap,
+                    ready_age,
                     cfg.output_period,
                 ),
             );

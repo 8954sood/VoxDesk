@@ -479,7 +479,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         c.start_monitor(settings.period);
     }
     let mut converter = crate::timing::ClockConverter::default();
-    let mut cadence = crate::timing::PublishCadence::default();
+    let mut publication = crate::timing::PublicationTiming::default();
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
         let source = scope.spawn(|| {
             denoise(
@@ -590,14 +590,17 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                                 }
                             }
                             let packet_len = packet.len;
+                            let first = packet.first;
                             send_output
                                 .push(packet)
                                 .map_err(|_| anyhow::anyhow!("Render ring full"))?;
                             generated += pcm.len();
                             if let Some(m) = &meters {
                                 m.published.fetch_add(packet_len as u64, Ordering::Relaxed);
-                                m.publish_gap_frames
-                                    .store(cadence.observe(clock()) as u64, Ordering::Relaxed);
+                                m.ready_age_frames.store(
+                                    publication.observe(clock(), first) as u64,
+                                    Ordering::Relaxed,
+                                );
                                 m.generated.store(generated as u64, Ordering::Relaxed);
                             }
                             if settings.stage_timing {

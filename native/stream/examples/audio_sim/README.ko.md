@@ -32,14 +32,18 @@ CPU INT8 실측 기록으로 24시간 시험을 재현하려면 저장소 루트
 
 ```sh
 scenarios=native/stream/examples/audio_sim/scenarios
-for trace in cpu-int8-2t cpu-int8-3t cpu-int8-2t-1497; do
+mkdir -p build/audio-sim
+for trace in "$scenarios"/cpu-int8-*.us.json; do
+  name=$(basename "$trace" .us.json)
   for buffer in 0 10; do
     cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
       --scenario "$scenarios/irregular-day.json" --seconds 86400 --seed 2026 --buffer-ms "$buffer" \
-      --inference-trace "$scenarios/$trace.us.json" > "$trace-${buffer}ms.json"
+      --inference-trace "$trace" > "build/audio-sim/$name-${buffer}ms.json"
   done
 done
 ```
+
+`cpu-int8-2t-bounded`와 `cpu-int8-3t-bounded`는 최신 CPU 설정에서 24초씩 3회 측정한 8,997홉 기록이다. `cpu-int8-2t-burst`는 연속 지연을 재현한 별도 4,497홉 기록이다. 기존 4,497홉 및 1,497홉 기록도 같은 품질 기준으로 실행한다. [전후 실측 및 지연 지표](../../../../TESTING.ko.md)
 
 ## 시나리오 편집하기
 

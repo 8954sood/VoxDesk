@@ -1,18 +1,23 @@
-//! Endpoint clocks and queue pressure sampled outside the device callbacks.
+//! Endpoint clock and playout-delay correction sampled outside the device callbacks.
 use crate::audio::Output;
 
-/// Recent spacing between completed output hops, measured on the producer.
+/// Age, in 48 kHz frames, of a hop's first sample at publication.
 #[derive(Default)]
-pub struct PublishCadence {
+pub struct PublicationTiming {
     last: Option<f64>,
     window_end: f64,
-    peak: usize,
     previous_peak: usize,
+    peak: usize,
+    typical_age: Option<f64>,
+    recovering: bool,
 }
 
-impl PublishCadence {
-    pub fn observe(&mut self, now: f64) -> usize {
-        const WINDOW: f64 = 60.;
+impl PublicationTiming {
+    pub fn observe(&mut self, now: f64, first_sample: f64) -> usize {
+        const WINDOW: f64 = 180.;
+        const HOP_FRAMES: f64 = (3 * crate::audio::HOP) as f64;
+        let age = ((now - first_sample).max(0.) * 48000.).ceil();
+        let typical = self.typical_age.get_or_insert(age);
         if now >= self.window_end {
             self.previous_peak = if now < self.window_end + WINDOW {
                 self.peak
@@ -22,21 +27,30 @@ impl PublishCadence {
             self.peak = 0;
             self.window_end = now + WINDOW;
         }
-        if let Some(last) = self.last.replace(now) {
-            let gap = now - last;
-            // Longer outages use the stream's existing gap recovery. Including
-            // their duration here would delay playback well after recovery.
-            if (0.0..=0.048).contains(&gap) {
-                self.peak = self.peak.max((gap * 48000.).ceil() as usize);
-            }
+        // Include consecutive slow hops. A service interruption and the old
+        // audio draining after it belong to gap recovery, not the steady delay.
+        if self
+            .last
+            .replace(now)
+            .is_some_and(|last| now - last > 0.064)
+        {
+            self.recovering = true;
         }
+        if age <= *typical + HOP_FRAMES {
+            self.recovering = false;
+        }
+        if !self.recovering {
+            self.peak = self.peak.max(age as usize);
+        }
+        *typical += (age - *typical).clamp(-HOP_FRAMES, HOP_FRAMES) / 128.;
         self.peak.max(self.previous_peak)
     }
 
-    pub fn queue_target(reserve: usize, gap_frames: usize, output_period: u32) -> usize {
-        // A hop arriving just after a callback cannot serve that request.
-        // Allow for one device period in addition to the observed spacing.
-        reserve + (gap_frames + output_period as usize).max(2 * 3 * crate::audio::HOP)
+    pub fn target_age(reserve: usize, ready_age: usize, period: u32) -> usize {
+        // Render's reported age includes one endpoint period. A hop may also
+        // miss the start of a callback by up to a period. The chosen reserve
+        // serves the same deadline and only adds delay if it exceeds both.
+        ready_age + (2 * period as usize).max(reserve)
     }
 }
 
@@ -45,10 +59,11 @@ pub struct Drift {
     last: Option<(f64, u64, u64)>,
     window: Option<(f64, f64)>,
     difference: f64,
-    queue: f64,
+    playout_age: f64,
     previous_ppm: Option<f64>,
     clock_ppm: f64,
     uncertain_windows: u8,
+    tracking: bool,
     pub ppm: f64,
     pub observed_ppm: Option<f64>,
 }
@@ -59,14 +74,14 @@ impl Drift {
         now: f64,
         input: u64,
         output: u64,
-        queued: usize,
-        target_queue: usize,
+        age_frames: usize,
+        target_age: usize,
     ) {
         let difference = output as f64 - input as f64;
         let Some((last, mic, vac)) = self.last.replace((now, input, output)) else {
             self.window = Some((now, difference));
             self.difference = difference;
-            self.queue = queued as f64;
+            self.playout_age = age_frames as f64;
             return;
         };
         let dt = now - last;
@@ -80,8 +95,9 @@ impl Drift {
         {
             self.window = Some((now, difference));
             self.difference = difference;
-            self.queue = queued as f64;
+            self.playout_age = age_frames as f64;
             self.previous_ppm = None;
+            self.tracking = false;
             self.observed_ppm = None;
             self.clock_ppm = 0.;
             self.uncertain_windows = 0;
@@ -89,7 +105,7 @@ impl Drift {
             // Smooth packet quantization before differentiating endpoint counts.
             let weight = 1. - (-dt / 3.).exp();
             self.difference += weight * (difference - self.difference);
-            self.queue += weight * (queued as f64 - self.queue);
+            self.playout_age += (1. - (-dt / 1.5).exp()) * (age_frames as f64 - self.playout_age);
             let (start, initial) = self.window.unwrap();
             if now - start >= 30. {
                 let estimate = (self.difference - initial) / ((now - start) * 48000.) * 1e6;
@@ -100,6 +116,7 @@ impl Drift {
                         self.uncertain_windows = 0;
                         let clock = (old + estimate) * 0.5;
                         self.clock_ppm = if clock.abs() >= 15. { clock } else { 0. };
+                        self.tracking |= self.clock_ppm != 0.;
                     } else {
                         // One inconsistent estimate can be scheduler jitter. Give
                         // the next observation a chance to confirm the change.
@@ -112,15 +129,15 @@ impl Drift {
                 self.previous_ppm = Some(estimate);
             }
         }
-        // Endpoint frequency needs a long observation window. Queue pressure
-        // changes sooner, especially after a rate reversal or an inference stall.
-        let target = if self.clock_ppm == 0. {
+        // Start correcting only after a confirmed clock mismatch. Once tracking,
+        // continue to regulate the measured age through clock reversals.
+        let target = if !self.tracking {
             0.
         } else {
-            let error = target_queue as f64 - self.queue;
-            // Ignore half a model hop of packet jitter. Recover a persistent
-            // deficit or surplus over 15 s, within the existing rate limit.
-            let feedback = error.signum() * (error.abs() - 192.).max(0.) * (1e6 / (48000. * 15.));
+            let error = target_age as f64 - self.playout_age;
+            // A millisecond of timestamp jitter is inside the deadband. Recover
+            // sustained delay error over four seconds subject to the slew limit.
+            let feedback = error.signum() * (error.abs() - 48.).max(0.) * (1e6 / (48000. * 4.));
             (self.clock_ppm + feedback).clamp(-550., 550.)
         };
         let step = 48. * dt.clamp(0., 1.);
@@ -232,23 +249,27 @@ impl ClockConverter {
 mod tests {
     use super::*;
     #[test]
-    fn publish_cadence_keeps_recent_jitter_and_forgets_an_isolated_stall() {
-        let mut cadence = PublishCadence::default();
-        cadence.observe(0.);
-        cadence.observe(0.008);
-        let peak = cadence.observe(0.040);
-        assert_eq!(peak, 1536);
-        // A long interruption must not become the clock controller's target.
-        assert_eq!(cadence.observe(60.25), peak);
-        assert_eq!(cadence.observe(60.26), peak);
-        let ordinary = cadence.observe(120.5);
-        assert!((480..=481).contains(&ordinary));
-        assert_eq!(PublishCadence::queue_target(0, ordinary, 240), 768);
-        assert_eq!(PublishCadence::queue_target(240, peak, 240), 2016);
+    fn publication_age_tracks_slow_hops_and_excludes_the_outage_backlog() {
+        let mut timing = PublicationTiming::default();
+        let sample = |t: &mut PublicationTiming, at: usize, age: usize| {
+            t.observe(at as f64 / 48000., (at - age) as f64 / 48000.)
+        };
+        sample(&mut timing, 4800, 960);
+        sample(&mut timing, 5500, 1276);
+        let peak = sample(&mut timing, 6200, 1592);
+        assert!((1592..=1593).contains(&peak));
+        assert_eq!(sample(&mut timing, 24000, 12000), peak);
+        assert_eq!(sample(&mut timing, 24384, 9600), peak);
+        sample(&mut timing, 25000, 960);
+        assert_eq!(sample(&mut timing, 181 * 48000, 960), peak);
+        assert!((960..=961).contains(&sample(&mut timing, 362 * 48000, 960)));
+        assert_eq!(PublicationTiming::target_age(0, 1600, 240), 2080);
+        assert_eq!(PublicationTiming::target_age(240, 1600, 240), 2080);
+        assert_eq!(PublicationTiming::target_age(960, 1600, 240), 2560);
     }
 
     #[test]
-    fn queue_pressure_changes_correction_between_clock_estimates() {
+    fn playout_age_changes_correction_between_clock_estimates() {
         let mut drift = Drift::default();
         let tick = |d: &mut Drift, step: u64, queue| {
             let mic = step * 24000;
@@ -267,6 +288,16 @@ mod tests {
             tick(&mut drift, step, 2048);
         }
         assert!(drift.ppm < clock);
+    }
+
+    #[test]
+    fn aligned_clocks_keep_the_original_rate_until_skew_is_confirmed() {
+        let mut drift = Drift::default();
+        for step in 0..=360 {
+            let frames = step * 24000;
+            drift.observe(step as f64 / 2., frames, frames, 1000, 1800);
+            assert_eq!(drift.ppm, 0.);
+        }
     }
 
     #[test]

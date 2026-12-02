@@ -90,7 +90,13 @@ struct Separator {
 }
 impl Separator {
     fn new(c: &Config) -> Result<Self> {
-        let env = ort::init_from(&c.ort_library)?
+        let spin_during_run = !c.gpu
+            && matches!(c.threads, 2 | 3)
+            && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8");
+        // The DirectML build uses ORT 1.24. The separate CPU build supports a
+        // bounded spin before helpers sleep between parallel operators.
+        let bounded_spin = c.cpu_ort_library.as_ref().filter(|_| spin_during_run);
+        let env = ort::init_from(bounded_spin.unwrap_or(&c.ort_library))?
             .with_telemetry(false)
             .build()?;
         let err =
@@ -113,9 +119,6 @@ impl Separator {
         let sample = Tensor::from_array(([1, 48000], voice))?;
         let features = encoder.run(ort::inputs!["enroll"=>sample])?;
         let mut options = builder()?.with_dimension_override("S", 512).map_err(err)?;
-        let spin_during_run = !c.gpu
-            && matches!(c.threads, 2 | 3)
-            && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8");
         // Keep the helper ready between operators, then park it between audio hops.
         options = options
             .with_config_entry(
@@ -126,6 +129,16 @@ impl Separator {
         if spin_during_run {
             options = options
                 .with_config_entry("session.force_spinning_stop", "1")
+                .map_err(err)?;
+        }
+        if bounded_spin.is_some() {
+            options = options
+                .with_config_entry(
+                    "session.intra_op.spin_duration_us",
+                    if c.threads == 3 { "100" } else { "50" },
+                )
+                .map_err(err)?
+                .with_config_entry("session.intra_op.spin_backoff_max", "8")
                 .map_err(err)?;
         }
         if !c.gpu && c.live.is_some() {

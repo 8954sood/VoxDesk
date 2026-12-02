@@ -38,6 +38,17 @@ jobs:
           for scenario in clock irregular-day; do
             cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- --scenario "native/stream/examples/audio_sim/scenarios/$scenario.json" --seconds 86400 > "$RUNNER_TEMP/$scenario.json"
           done
+      - name: Replay measured CPU INT8 hops for 24 hours at both buffer sizes
+        run: |
+          scenarios=native/stream/examples/audio_sim/scenarios
+          for trace in "$scenarios"/cpu-int8-*.us.json; do
+            name=$(basename "$trace" .us.json)
+            for buffer in 0 10; do
+              cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+                --scenario "$scenarios/irregular-day.json" --seconds 86400 --seed 2026 --buffer-ms "$buffer" \
+                --inference-trace "$trace" > "$RUNNER_TEMP/$name-${buffer}ms.json"
+            done
+          done
       - name: Test watchdog replay and replay injected interruptions
         run: |
           python3 -m unittest discover -s tests -p test_audio_watchdog_replay.py
