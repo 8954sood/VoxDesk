@@ -43,6 +43,23 @@ jobs:
           cargo test --locked --all-targets --manifest-path native/stream/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/build_native_stream.py --out voxdesk
+      - name: Check out the validated Fast CPU engine
+        uses: actions/checkout@v4
+        with:
+          ref: 7967dd52577ab5b2015738dfa1aa6549a82e16a0
+          path: build/fast-cpu-source
+          persist-credentials: false
+      - name: Build the Fast CPU engine and its matching libraries
+        working-directory: build/fast-cpu-source
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'voxdesk/fast-cpu'
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          python scripts/build_deepfilter.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/build_native_stream.py --out $bundle
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item voxdesk/vox_df3.dll $bundle
       - name: Run controller, GUI and native model regression tests
         env:
           QT_QPA_PLATFORM: offscreen
@@ -53,7 +70,7 @@ jobs:
           $env:VOXDESK_DATA_DIR = Join-Path $env:RUNNER_TEMP 'voxdesk-pytest'
           $env:VOXDESK_TEST_MODELS = python -c "from voxdesk.settings import data_dir; from voxdesk.model_store import ModelStore, DeepFilterStore; s=ModelStore(data_dir()); assert s.prepare('int8',online=True) and DeepFilterStore(data_dir()).prepare('standard',online=True); print(s.root)"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pytest -q
+          python -m pytest -q tests
       - uses: actions/upload-artifact@v4
         with:
           name: deepfilter-native
@@ -61,6 +78,7 @@ jobs:
             voxdesk/vox_df3.dll
             voxdesk/voxdesk-stream.exe
             voxdesk/native-stream-licenses.txt
+            voxdesk/fast-cpu/
           if-no-files-found: error
 
   build:

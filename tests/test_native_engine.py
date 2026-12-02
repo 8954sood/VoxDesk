@@ -188,3 +188,35 @@ def test_real_df3_and_voxlock_reset_after_gap(tmp_path):
                    env={**os.environ, "VOXDESK_RESET_CONFIG": str(path),
                         "PATH": os.pathsep.join((str(native_vac.runtime_dir()),
                                                 str(Path(sys.executable).parent), os.environ["PATH"]))})
+
+
+@pytest.mark.parametrize("config,live,selected", [
+    ({}, {}, True),
+    ({"threads": 2}, {}, False), ({}, {"buffer_ms": 0}, False),
+    ({}, {"buffer_ms": 5}, False), ({}, {"fixed_buffer": True}, False),
+    ({"gpu": True}, {}, False), ({"chunk": "chunk_fp16.onnx"}, {}, False),
+    ({"denoise": False}, {}, False), ({"df_advance": 0}, {}, False),
+    ({}, {"chunk_ms": 16}, False), ({}, {"period": 480}, False),
+    ({}, None, False),
+])
+def test_fast_cpu_runtime_selection(config, live, selected, tmp_path, monkeypatch):
+    import json
+    cfg = dict(threads=3, gpu=False, chunk="chunk_int8.onnx", denoise=True,
+               df_library="original.dll", df_delay=480, df_advance=264)
+    cfg.update(config)
+    if live is not None:
+        cfg["live"] = dict(chunk_ms=8, buffer_ms=10, period=240)
+        cfg["live"].update(live)
+
+    monkeypatch.setattr(native_vac.subprocess, "Popen", lambda argv, **kwargs: argv)
+    argv = native_vac.spawn(tmp_path, cfg)
+    stored = json.loads((tmp_path / "stream.json").read_text(encoding="utf-8"))
+    parent = Path(native_vac.__file__).parent
+    bundle = parent / "fast-cpu"
+    assert Path(argv[0]) == (bundle if selected else parent) / "voxdesk-stream.exe"
+    assert cfg["df_library"] == "original.dll"
+    if selected:
+        assert Path(stored["df_library"]) == bundle / "vox_df3.dll"
+        assert Path(stored["cpu_ort_library"]) == bundle / "onnxruntime-cpu/onnxruntime.dll"
+    else:
+        assert stored == cfg

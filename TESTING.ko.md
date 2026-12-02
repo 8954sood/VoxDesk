@@ -628,3 +628,47 @@ python scripts/measure_df_runtime.py --audio ref.wav --audio clap.wav --frames 1
 ```
 
 CPU 대조는 같은 명령에서 `--engine cpu --precision int8 --threads 2`를 사용한다. 파형 오차를 비교할 때는 같은 엔진·정밀도의 수정 전후 결과를 짝짓는다. DF 단독 도구는 설치된 두 모델과 명령줄에 전달한 순서대로 DLL을 사용하며, 첫 DLL이 파형 비교 기준이다.
+
+## CPU 3스레드 · 추가 버퍼 10 ms 경로
+
+CPU INT8, 저지연 DeepFilterNet3, Fast 8 ms 홉, 적응형 추가 버퍼 10 ms, VAC 240프레임에서 PR #7 최종 엔진 `7967dd52577ab5b2015738dfa1aa6549a82e16a0`을 사용한다. GUI 관리 세션과 VAC 측정 명령은 같은 실행 파일 선택 코드를 호출한다. 0 ms, 고정 버퍼, DirectML, 다른 스레드 수 및 파일 추론은 기본 RC 엔진을 사용한다.
+
+Windows 릴리스 빌드는 해당 커밋의 Rust 엔진, DeepFilterNet3 DLL과 CPU ONNX Runtime을 함께 빌드·수집한다. 포터블 안의 선택 경로는 `app/voxdesk/fast-cpu/voxdesk-stream.exe`다. 실제 실행 경로는 분리 중 PowerShell에서 확인할 수 있다.
+
+```powershell
+Get-Process voxdesk-stream | Select-Object Id, Path
+```
+
+같은 로컬 참조 음성과 단어를 사용하고 장치 번호는 `-m voxdesk.native_vac --list`로 확인한다. `--buffer-ms 0`과 `--buffer-ms 10` 조건을 교대해 측정한다.
+
+```powershell
+.\runtime\python.exe .\app\measure_native_vac.py --engine cpu --threads 3 --buffer-ms 10 --period 240 --microphone 32 --output 39 --reader 31 --reference ref.wav --speech word.wav --repeat 20 --stage-timing
+```
+
+개발 체크아웃에서 선택 경로를 다시 빌드할 때는 Windows x64에서 다음 명령을 실행한다. 포터블을 조립할 때는 생성된 `voxdesk/fast-cpu`를 기본 엔진 빌드 산출물과 함께 `--inputs` 디렉터리의 `fast-cpu`에 둔다.
+
+```powershell
+git fetch origin pull/7/head
+git worktree add --detach build/fast-cpu-source 7967dd52577ab5b2015738dfa1aa6549a82e16a0
+$bundle = Join-Path (Get-Location) 'voxdesk/fast-cpu'
+python build/fast-cpu-source/scripts/build_deepfilter.py
+python build/fast-cpu-source/scripts/build_native_stream.py --out $bundle
+Copy-Item build/fast-cpu-source/voxdesk/vox_df3.dll $bundle
+```
+
+### Windows VAC 실측 (2026-12-02)
+
+Ryzen 7 7800X3D, FIFINE USB와 VAC Lite 4.71에서 게임·그래픽 부하 없이 빌드 순서를 교대했다. 각 설정에서 스트림을 네 번 다시 열어 같은 단어를 회당 20회 주입했다. 아래 지연은 각 회차의 마이크 콜백 주입→VAC 수신 콜백 p95 중앙값이다. 장치 ADC와 통화 앱 지연은 포함하지 않는다.
+
+| 스레드 · 버퍼 | 비교 | 기준 → 대상 | 검출 기준 → 대상 |
+|---|---|---:|---:|
+| 3 · 10 ms | 공개 RC → 선택 적용판, 단어 위치 0~9 ms 분산 | 64.90 → 59.59 ms | 80/80 → 80/80 |
+| 3 · 0 ms | 53ea7bc → 7967dd5, 고정 간격 | 56.18 → 53.80 ms | 77/80 → 79/80 |
+| 3 · 0 ms | 같은 두 공개 빌드, 위치 분산 | 56.27 → 57.55 ms | 77/80 → 78/80 |
+| 3 · 0 ms | 같은 두 커밋의 관리 경로 진단 빌드, 위치 분산 | 57.10 → 56.11 ms | 79/80 → 79/80 |
+
+10 ms에서 선택 적용판의 VoxLock p95는 5.96 ms, 공개 RC는 7.20 ms였다. 단어 안의 앱 출력 공백은 각각 72샘플(1.5 ms)과 24샘플(0.5 ms)이었고 장치 언더런은 양쪽 모두 0이었다. 실제 자식 이미지 해시로 선택 경로를 확인했다.
+
+이전에 3스레드·0 ms에서 관측한 50.09 → 59.25 ms 차이는 재현되지 않았다. 이전 기록에서 같은 표식의 렌더→수신 콜백 평균은 11.66 → 15.94 ms, 수신 패킷 안의 위치를 보간한 시각부터 패킷 도착까지의 평균은 2.58 → 7.05 ms였다. 수신기 콜백은 480프레임 단위였다. 관리 경로 진단 빌드는 실험용으로 유한 합성 입력의 허용과 종료 길이만 바꿨고 배포 패키지에는 포함하지 않았다.
+
+발화 구간 72샘플 공백은 [이슈 #10](https://github.com/8954sood/VoxDesk/issues/10)에서 추적한다. PR 개발 중의 24시간 시뮬레이션과 단계별 비교는 [엔진 커밋의 실험 기록](https://github.com/8954sood/VoxDesk/blob/7967dd52577ab5b2015738dfa1aa6549a82e16a0/TESTING.ko.md)에 있다.

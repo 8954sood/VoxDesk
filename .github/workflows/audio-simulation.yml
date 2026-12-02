@@ -5,6 +5,7 @@ on:
     paths:
       - 'native/stream/**'
       - 'voxdesk/engine.py'
+      - 'voxdesk/native_vac.py'
       - 'voxdesk/watchdog.py'
       - 'scripts/replay_audio_watchdog.py'
       - 'tests/test_audio_watchdog_replay.py'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'native/stream/**'
       - 'voxdesk/engine.py'
+      - 'voxdesk/native_vac.py'
       - 'voxdesk/watchdog.py'
       - 'scripts/replay_audio_watchdog.py'
       - 'tests/test_audio_watchdog_replay.py'
@@ -22,6 +24,24 @@ permissions:
   contents: read
 
 jobs:
+  fast-cpu-outages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7967dd52577ab5b2015738dfa1aa6549a82e16a0
+          persist-credentials: false
+      - run: rustup override set 1.94.1
+      - name: Replay the bundled 3-thread CPU engine with its 10 ms buffer
+        run: |
+          scenarios=native/stream/examples/audio_sim/scenarios
+          for trace in 3t 3t-long-hop; do
+            for seed in 2026 7; do
+              cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+                --scenario "$scenarios/irregular-day.json" --seed "$seed" --buffer-ms 10 \
+                --pipeline-trace "$scenarios/df3-voxlock-$trace-recovery.json" > "$RUNNER_TEMP/$trace-$seed.json"
+            done
+          done
   simulate:
     runs-on: ubuntu-24.04
     steps:

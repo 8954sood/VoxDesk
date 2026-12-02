@@ -86,12 +86,28 @@ def configuration(directory, rows, microphone, output, reference, mode, clarity,
     return cfg
 
 
+def _use_fast_cpu_runtime(cfg):
+    live = cfg.get("live")
+    return bool(live and live.get("chunk_ms") == 8 and live.get("buffer_ms") == 10
+                and live.get("period") == 240 and not live.get("fixed_buffer", False)
+                and cfg["threads"] == 3 and not cfg["gpu"]
+                and Path(cfg["chunk"]).name == "chunk_int8.onnx" and cfg["denoise"]
+                and cfg["df_delay"] == 480 and cfg["df_advance"] == 264)
+
+
 def spawn(directory, cfg, executable=None, arguments=(), **pipes):
+    libraries = runtime_dir()
+    if executable is None and _use_fast_cpu_runtime(cfg):
+        bundle = Path(__file__).with_name("fast-cpu")
+        executable = bundle / "voxdesk-stream.exe"
+        libraries = bundle / "onnxruntime-cpu"
+        cfg = dict(cfg, df_library=str(bundle / "vox_df3.dll"),
+                   cpu_ort_library=str(libraries / "onnxruntime.dll"))
     config_file = directory / "stream.json"
     config_file.write_text(json.dumps(cfg), encoding="utf-8")
     exe = executable or Path(__file__).with_name("voxdesk-stream.exe")
     env = os.environ.copy()
-    env["PATH"] = os.pathsep.join((str(runtime_dir()), str(Path(sys.executable).parent), env.get("PATH", "")))
+    env["PATH"] = os.pathsep.join((str(libraries), str(Path(sys.executable).parent), env.get("PATH", "")))
     return subprocess.Popen([str(exe), str(config_file), *arguments], text=True, encoding="utf-8", errors="replace",
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, **pipes)
 

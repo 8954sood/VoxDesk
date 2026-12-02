@@ -73,3 +73,5 @@ diagnostics.json
 *.p12
 credentials.json
 secrets.json
+
+/voxdesk/fast-cpu/

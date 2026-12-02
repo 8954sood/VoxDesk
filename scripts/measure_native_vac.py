@@ -67,6 +67,8 @@ def measure(args, directory):
     raw, markers = probe_signal(args.speech, [engine.read_audio(p, RATE) for p in args.speech], args.repeat)
     cfg = native_vac.configuration(directory, rows, args.microphone, args.output, args.reference,
                                    args.engine, args.clarity, args.period, 1)
+    if args.threads is not None:
+        cfg["threads"] = args.threads
     cfg["live"].update(samples=len(raw), buffer_ms=args.buffer_ms, fixed_buffer=args.fixed_buffer,
                        chunk_ms=8, trace=True, stage_timing=args.stage_timing)
     cfg["live"]["capture_period"] = args.capture_period
@@ -139,6 +141,7 @@ def measure(args, directory):
             ("df3", packets[:,3]-packets[:,2]), ("worker_wait",packets[:,4]-packets[:,3]),
             ("voxlock",runs[:,2]-runs[:,1]), ("synthesis_and_fir",runs[:,3]-runs[:,2]),
             ("queue_publish",packets[:,5]-runs[:,3]))}
+    stats["threads"] = cfg["threads"]
     stats["buffer_ms"] = args.buffer_ms
     stats["fixed_buffer"] = args.fixed_buffer
     stats.update(wave_error_db=percentiles(errors), worst_wave_error_db=max(errors, default=None),
@@ -158,6 +161,7 @@ if __name__ == "__main__":
     for endpoint in ("microphone", "output", "reader"):
         p.add_argument("--"+endpoint, type=int, required=True)
     p.add_argument("--fixed-buffer", action="store_true", help="Start with the full reserve for fixed vs adaptive comparisons.")
+    p.add_argument("--threads", type=int, choices=range(1, 9), help="ORT inference threads (defaults to the selected engine setting).")
     p.add_argument("--buffer-ms", type=int, choices=range(61), default=0)
     p.add_argument("--capture-period", type=int, default=0, help="Microphone period in frames (0 uses the driver minimum).")
     p.add_argument("--period", type=int, choices=(192, 240), default=240)
