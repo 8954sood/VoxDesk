@@ -1,7 +1,7 @@
 """Windows device discovery, reference preparation and Rust engine control."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 import math
@@ -473,26 +473,42 @@ class LiveEngine:
                 test_id = session.test_id
             if test_id is None or not session or self.state["state"] != "running" or session.test_id != test_id:
                 raise RuntimeError("마이크 테스트가 중단됐습니다.")
+            if session.finishing_id == test_id:
+                raise RuntimeError("마이크 테스트 종료를 기다리는 중입니다.")
             event = session.test_event
             session.send(f"finish {test_id} {time.monotonic():.9f}")
-        if not event.wait(3):
-            raise RuntimeError("마이크 테스트 응답 시간 초과")
-        with self.lock:
-            if self.session is not session or session.test_id != test_id or not session.recorded:
-                raise RuntimeError("마이크 테스트가 중단됐습니다.")
-            result = []
-            for name in ("mic", "voice"):
-                path = session.directory / f"{name}-{test_id}.f32"
-                result.append(np.fromfile(path, dtype="<f4"))
-                path.unlink()
-            session.test_id = None
-            return tuple(result)
+            session.finishing_id = test_id
+        try:
+            if not event.wait(3):
+                raise RuntimeError("마이크 테스트 응답 시간 초과")
+            with self.lock:
+                if self.session is not session or session.test_id != test_id or not session.recorded:
+                    raise RuntimeError("마이크 테스트가 중단됐습니다.")
+                session.retain_files()
+            try:
+                result = session.read_recording(test_id)
+            finally:
+                session.release_files()
+            with self.lock:
+                if (self.session is not session or session.test_id != test_id
+                        or self.state["state"] != "running"):
+                    raise RuntimeError("마이크 테스트가 중단됐습니다.")
+                return result
+        finally:
+            with self.lock:
+                if session.finishing_id == test_id:
+                    session.finishing_id = None
+                if session.test_id == test_id:
+                    session.test_id = None
 
 
 class _Session:
     def __init__(self, temp, cfg, debug_enabled=False):
         self.debug_enabled = debug_enabled
         self.temp = temp
+        self._file_lock = threading.Lock()
+        self._file_users = 1  # Session owner plus any acknowledged result readers.
+        self.finishing_id = None
         self.directory = Path(temp.name)
         self.cfg = cfg
         self.ready = threading.Event()
@@ -559,6 +575,26 @@ class _Session:
                 except OSError:
                     pass  # A killed child can have unread buffered commands.
 
+    def read_recording(self, test_id):
+        paths = [self.directory / f"{name}-{test_id}.f32" for name in ("mic", "voice")]
+        with ExitStack() as cleanup:
+            for path in paths:
+                cleanup.callback(path.unlink, missing_ok=True)
+            return tuple(np.fromfile(path, dtype="<f4") for path in paths)
+
+    def retain_files(self):
+        with self._file_lock:
+            if not self._file_users:
+                raise RuntimeError("마이크 테스트가 중단됐습니다.")
+            self._file_users += 1
+
+    def release_files(self):
+        with self._file_lock:
+            self._file_users -= 1
+            last = self._file_users == 0
+        if last:
+            self.temp.cleanup()
+
     def close(self):
         try:
             self.stop()
@@ -567,6 +603,6 @@ class _Session:
         finally:
             self._close_pipes()
             try:
-                self.temp.cleanup()
+                self.release_files()
             finally:
                 self.closed.set()

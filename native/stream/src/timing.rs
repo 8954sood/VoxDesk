@@ -286,6 +286,11 @@ mod tests {
 pub struct CaptureClock {
     next: Option<(u64, f64)>,
     trusted: bool,
+    // Last off-anchor (device position, QPC, consecutive confirmations).
+    candidate: Option<(u64, f64, u8)>,
+    // Difference between the reported sample time and the accepted QPC.
+    slew: f64,
+    previous_duration: f64,
 }
 impl CaptureClock {
     pub fn first(
@@ -301,6 +306,7 @@ impl CaptureClock {
         let previous = self.next.filter(|_| !discontinuity);
         // A timestamp-error packet has neither a reliable QPC nor a device
         // index. Step forward by the previous packet length when contiguous.
+        let device_position = position;
         let position = position.or_else(|| previous.map(|(next, _)| next));
         let predicted = previous
             .and_then(|(next, end)| {
@@ -308,19 +314,47 @@ impl CaptureClock {
                 (gap <= 48000).then_some(end + gap as f64 / 48000.)
             })
             .filter(|t| *t <= arrived && arrived - *t <= 1.);
-        // Reject impossible ages and jumps from an otherwise contiguous device
-        // clock. A fresh stream/discontinuity is free to establish a new anchor.
-        let valid = qpc.filter(|&t| {
-            t > 0.
-                && t <= arrived
-                && arrived - t <= 1.
-                && (!self.trusted || predicted.is_none_or(|p| (t - p).abs() <= 0.002))
-        });
-        let first = valid.or(predicted).unwrap_or(arrival_estimate);
+        let plausible = qpc.filter(|&t| t > 0. && t <= arrived && arrived - t <= 1.);
+        let mut valid = plausible;
+        if let (true, Some(p), Some(t)) = (self.trusted, predicted, plausible)
+            && (t - p).abs() > 0.002
+        {
+            valid = None;
+            self.candidate = device_position.map(|at| {
+                let confirmations = match self.candidate {
+                    Some((prev, stamp, count))
+                        if at > prev
+                            && t > stamp
+                            && ((at - prev) as f64 / 48000. - (t - stamp)).abs() <= 0.002 =>
+                    {
+                        count + 1
+                    }
+                    _ => 1,
+                };
+                (at, t, confirmations)
+            });
+            if self.candidate.is_some_and(|(_, _, count)| count >= 3) {
+                valid = Some(t);
+                self.candidate = None;
+                self.slew += p - t;
+            }
+        } else {
+            self.candidate = None;
+        }
+        let anchor = valid.or(predicted).unwrap_or(arrival_estimate);
+        if predicted.is_none() {
+            self.slew = 0.;
+        }
+        // Re-anchor the raw clock immediately. Move packet timestamps by at
+        // most a quarter of a packet per step while paying back the offset.
+        let step = self.previous_duration * 0.25;
+        self.slew -= self.slew.clamp(-step, step);
+        let first = (anchor + self.slew).min(arrived);
+        self.previous_duration = duration;
         self.trusted = valid.is_some() || (self.trusted && predicted.is_some());
         self.next = position
             .and_then(|p| p.checked_add(frames as u64))
-            .map(|p| (p, first + duration));
+            .map(|p| (p, anchor + duration));
         (first, valid)
     }
 }
@@ -347,6 +381,43 @@ mod policy_tests {
             Some(10.91)
         );
     }
+    #[test]
+    fn consistent_device_clock_recovers_from_a_bad_anchor() {
+        for bias in [-0.050, 0.006, 0.050] {
+            let mut clock = CaptureClock::default();
+            let mut last = clock.first(Some(0), 480, Some(10. + bias), 10.1, false).0;
+            let mut position = 480;
+            for packet in 1..=1000 {
+                let qpc = 10. + position as f64 / 48000.;
+                let frames = if packet % 2 == 0 { 240 } else { 480 };
+                let (first, accepted) =
+                    clock.first(Some(position), frames, Some(qpc), qpc + 0.1, false);
+                assert!(first > last, "timestamps reversed at {packet}");
+                if packet <= 2 {
+                    assert!(accepted.is_none());
+                }
+                if packet >= 50 {
+                    assert_eq!(accepted, Some(qpc));
+                    assert!((first - qpc).abs() < 1e-8);
+                }
+                position += frames as u64;
+                last = first;
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_or_inconsistent_device_times_cannot_move_the_anchor() {
+        let mut c = CaptureClock::default();
+        c.first(Some(0), 480, Some(10.), 10.1, false);
+        for i in 1..40 {
+            let t = 10. + i as f64 * 0.01;
+            let offset = if i % 2 == 0 { 0.008 } else { -0.008 };
+            let (first, accepted) = c.first(Some(i * 480), 480, Some(t + offset), t + 0.1, false);
+            assert!((first - t).abs() < 1e-8 && accepted.is_none());
+        }
+    }
+
     #[test]
     fn transient_or_fast_average_hops_do_not_trigger_fallback() {
         let mut b = GpuHopBudget::default();

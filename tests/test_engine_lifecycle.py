@@ -202,3 +202,75 @@ def test_error_log_failure_still_starts_and_closes_child(monkeypatch):
         finally:
             session.close()
         assert not session.directory.exists() and session.closed.is_set()
+
+
+@pytest.fixture
+def recording_backend(backend, monkeypatch):
+    script = """
+import json, struct, sys
+from pathlib import Path
+print('{"state":"running"}', flush=True)
+for line in sys.stdin:
+    cmd, ident, *_ = line.split()
+    if cmd == "finish":
+        for track in ("mic", "voice"):
+            Path(f"{track}-{ident}.f32").write_bytes(struct.pack("<f", 0.25))
+        print(json.dumps({"recorded": True, "id": int(ident)}), flush=True)
+"""
+    def spawn(directory, cfg, **pipes):
+        return subprocess.Popen([sys.executable, "-u", "-c", script], cwd=directory, text=True, **pipes)
+
+    monkeypatch.setattr(engine.native_vac, "spawn", spawn)
+    backend.start(1, 2, [], engine.EngineConfig())
+    try:
+        yield backend
+    finally:
+        backend.stop()
+
+
+def test_slow_recording_read_allows_status_and_stop(recording_backend, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    backend = recording_backend
+    session = backend.session
+    token = backend.begin_test()
+    entered, release = threading.Event(), threading.Event()
+    read = engine.np.fromfile
+
+    def slow_read(path, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine.np, "fromfile", slow_read)
+    with ThreadPoolExecutor(2) as pool:
+        result = pool.submit(backend.end_test, token)
+        try:
+            assert entered.wait(3)
+            assert pool.submit(backend.status).result(timeout=1)["state"] == "running"
+            pool.submit(backend.stop).result(timeout=2)
+            assert session.proc.poll() is not None
+            assert session.directory.is_dir()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError):
+            result.result(timeout=2)
+    assert not session.directory.exists()
+
+
+def test_failed_recording_read_cleans_files_and_allows_next_test(recording_backend, monkeypatch):
+    live = recording_backend
+    token = live.begin_test()
+    read = engine.np.fromfile
+
+    def fail_voice(path, *args, **kwargs):
+        if path.name.startswith("voice-"):
+            raise OSError("voice read failed")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.np, "fromfile", fail_voice)
+        with pytest.raises(OSError, match="voice read failed"):
+            live.end_test(token)
+    assert not list(live.session.directory.glob(f"*-{token}.f32"))
+    raw, voice = live.end_test(live.begin_test())
+    assert raw.tolist() == voice.tolist() == [0.25]

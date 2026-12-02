@@ -52,7 +52,7 @@ cargo run --release --locked --manifest-path native/stream/Cargo.toml --example 
 - `first_post_fault_audio_ms`는 각 장애 종료 후 그 시점 이후에 수집한 PCM이 VAC 콜백에 처음 도달하기까지 걸린 가상 시간이다. 순서는 `faults`와 같고, IPC 장애 또는 종료까지 복구를 관측하지 못한 경우 값은 `null`이다.
 - `minute_windows`의 큐 점유량은 매 분 시점의 프레임 수다. 재생 부족·만료량은 누적값, 최대 지연은 해당 분에 재생한 샘플의 입력 시각부터 VAC 콜백까지의 추정값이다. `terminal`이 설정되면 해당 정책이 실행을 끝낸 시각과 이유를 확인한다. `quality`가 있으면 조기 종료 또는 한도 초과 시 JSON을 쓴 뒤 실패 코드로 종료한다. 장애 관찰용 시나리오에서는 이 필드를 생략할 수 있다.
 - `render.reserve_target`은 현재 목표 프레임 수, `reserve_held`는 초기 여유분을 초과해 삽입한 뒤 아직 회수하지 않은 패딩, `buffered_frames`는 누적 삽입량, `reserve_released`는 안정된 구간에서 추가 지연을 줄이기 위해 제거한 무음 프레임 수다.
-- `lost_frames`는 첫 게시 홉 앞과 게시 홉 사이의 원본 누락, 만료 폐기, 부족 복구를 위해 줄인 무음을 합산한다. 종료 시 아직 처리 중인 꼬리는 제외한다. `played_fraction`은 장치 정지로 생략된 요청을 포함한 전체 출력 프레임 중 실제 PCM을 재생한 비율이다.
+- `unpublished_lost_frames`는 마이크 시간축 전체에서 이미 게시한 원본 프레임과 처리 중인 원본 프레임(`pending_source_frames`)을 뺀 값이다. 마지막 패킷의 누락도 포함한다. `lost_frames`는 여기에 만료 폐기와 부족 복구를 위해 줄인 무음을 더한다. `played_fraction`은 장치 정지로 생략된 요청을 포함한 전체 출력 프레임 중 실제 PCM을 재생한 비율이다.
 - IPC 전송이 지연된 동안 상태와 진행 정보는 종류별로 최신 한 건씩 보관한다. `ipc_coalesced`는 새 값으로 교체한 건수다. IPC 기록에는 전송 시각과 전달 예정 시각을 나노초 단위로 저장한다. Python 재생 결과는 현행 watchdog이 처음 내린 판정이다. 입력한 장애의 원인과 비교해 오판을 재현할 수 있다.
 
 Rust 시험은 1,464개 청크·버퍼·엔진 설정과 무작위 스케줄 96개를 검사한다. 별도의 자식 프로세스 시험은 OS stdout 파이프를 채운 동안 렌더링과 녹음 응답 순서를 검사한다. Python 생명주기 시험은 가짜 엔진 프로세스를 실제로 종료하고 교체한다. Windows 릴리스 시험에서는 실제 DF3·INT8 모델의 초기화 전후 파형을 대조한다. 드라이버 시각, 실제 DirectML 추론 시간, VAC 수신 지연과 음질은 Windows 실기기에서 측정한다.

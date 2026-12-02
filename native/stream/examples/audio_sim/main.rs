@@ -212,7 +212,6 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut carry = VecDeque::<f32>::with_capacity(864);
     let mut hop_source = 0;
     let mut source_end = 0;
-    let mut unpublished = 0;
     let mut pending = VecDeque::<(usize, Output)>::new();
     let mut blocked_since = None;
     let mut overload_seen = false;
@@ -331,7 +330,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
             }
             while !tx.is_full() && !pending.is_empty() {
                 let (start, block) = pending.pop_front().unwrap();
-                unpublished += start - source_end;
+                ensure!(start >= source_end, "overlapping source hops");
                 source_end = start + 384;
                 oracle.submit(&block, start);
                 tx.push(block).ok().context("unexpected full output ring")?;
@@ -503,11 +502,20 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     );
     // Conservative loss bound includes silent input too. Starvation is
     // budgeted separately because a late voiced frame may still be played.
+    // Count source-rate frames still owned by the pipeline at the cutoff.
+    // A converted hop waiting for publication still owns exactly 384 source frames.
+    let in_flight = offset
+        + 480 * (raw.len() + usize::from(df_job.is_some()) + denoised.len())
+        + carry.len()
+        + pending.len() * 384;
+    let unpublished = source
+        .checked_sub(generated as usize + in_flight)
+        .context("published and pending frames exceed source timeline")?;
     let lost_frames = unpublished + r.stale + r.recovered_quiet;
     let played_fraction = r.played as f64 / (r.requested + skipped_output).max(1) as f64;
     Ok(
         json!({"lost_frames":lost_frames,"played_fraction":played_fraction,"scenario":cfg,"elapsed_ms":stopped_at as f64/MS as f64,"terminal":terminal,
-        "mic_frames":captured,"missing_mic_frames":source-captured,"missed_output_frames":skipped_output,
+        "mic_frames":captured,"missing_mic_frames":source-captured,"pending_source_frames":in_flight,"unpublished_lost_frames":unpublished,"missed_output_frames":skipped_output,
         "minute_windows":windows,"max_callback_interval_ms":max_callback_interval as f64/MS as f64,"input_gap_frames":discarded,"input_resets":resets,
         "sustained_load":overload_seen,"model_frames":generated,"published_frames":oracle.submitted,
         "retained_frames":retained,"peak_queued_frames":max_queued,"render":r,"verified_frames":oracle.checked,
@@ -655,6 +663,34 @@ mod tests {
         let report = simulate(&cfg, None).unwrap();
         assert!(check_quality(&cfg, &report).is_err());
     }
+    #[test]
+    fn missing_microphone_frames_fail_quality_even_without_a_later_hop() {
+        let mut cfg = Scenario {
+            seconds: 2,
+            quality: Some(QualityLimits {
+                max_lost_frames: 0,
+                max_starved_frames: usize::MAX,
+                max_age_ms: 1000.,
+                min_played_fraction: 0.,
+            }),
+            ..Default::default()
+        };
+        let clean = simulate(&cfg, None).unwrap();
+        check_quality(&cfg, &clean).unwrap();
+        for start in [210, 1970] {
+            cfg.faults = vec![Fault {
+                stage: Stage::Microphone,
+                at_ms: start,
+                duration_ms: 30,
+            }];
+            let r = simulate(&cfg, None).unwrap();
+            assert_eq!(r["missing_mic_frames"], 1440);
+            assert_eq!(r["unpublished_lost_frames"], 1440);
+            assert_eq!(r["lost_frames"], 1440);
+            assert!(check_quality(&cfg, &r).is_err());
+        }
+    }
+
     #[test]
     fn output_pause_at_end_preserves_pending_tail() {
         let cfg = Scenario {
