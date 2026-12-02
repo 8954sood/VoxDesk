@@ -1,6 +1,7 @@
 """Windows device discovery, reference preparation and Rust engine control."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 import math
@@ -510,7 +511,11 @@ class _Session:
         self.capture = {}
         self.failure = ""
         self.deadline = time.monotonic() + watchdog.STARTUP_TIMEOUT
-        with (self.directory / "error.log").open("w", encoding="utf8") as error:
+        try:
+            log = (self.directory / "error.log").open("w", encoding="utf8")
+        except OSError:
+            log = nullcontext(subprocess.DEVNULL)
+        with log as error:
             self.proc = native_vac.spawn(self.directory, self.cfg, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=error)
 
@@ -521,7 +526,13 @@ class _Session:
                 pass  # Preserve the original startup failure from stderr.
 
     def error(self):
-        return self.failure or (self.directory/"error.log").read_text(encoding="utf8",errors="replace").strip() or "Rust 음성 엔진이 종료됐습니다."
+        if self.failure:
+            return self.failure
+        try:
+            detail = (self.directory / "error.log").read_text(encoding="utf8", errors="replace").strip()
+        except OSError:
+            detail = ""
+        return detail or "Rust 음성 엔진이 종료됐습니다."
 
     def send(self, command):
         self.proc.stdin.write(command + "\n")

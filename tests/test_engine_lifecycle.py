@@ -175,3 +175,30 @@ def test_replacement_settings_win_while_old_session_releases_device(backend, mon
     finally:
         released.set()
         backend.stop()
+
+
+def test_error_log_failure_still_starts_and_closes_child(monkeypatch):
+    import tempfile
+    from pathlib import Path
+
+    original = Path.open
+
+    def deny_log(path, *args, **kwargs):
+        if path.name == "error.log":
+            raise OSError("unavailable log")
+        return original(path, *args, **kwargs)
+
+    def spawn(directory, cfg, **pipes):
+        assert pipes["stderr"] == subprocess.DEVNULL
+        return subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                text=True, **pipes)
+
+    monkeypatch.setattr(Path, "open", deny_log)
+    monkeypatch.setattr(engine.native_vac, "spawn", spawn)
+    with tempfile.TemporaryDirectory() as outer:
+        session = engine._Session(tempfile.TemporaryDirectory(dir=outer), {})
+        try:
+            assert session.proc.poll() is None and session.error()
+        finally:
+            session.close()
+        assert not session.directory.exists() and session.closed.is_set()
