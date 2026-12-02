@@ -16,7 +16,7 @@ use std::{
 use voxdesk_stream::{
     audio::*,
     telemetry::Latest,
-    timing::{ClockConverter, Drift, GpuHopBudget, InputLoad},
+    timing::{ClockConverter, Drift, GpuHopBudget, InputLoad, PublishCadence},
 };
 
 struct Clock {
@@ -183,6 +183,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut mono = vec![0.; period];
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
+    let mut cadence = PublishCadence::default();
+    let mut publish_gap = 0;
     let mut pipeline_load = InputLoad::default();
     let mut inference_load = InputLoad::default();
     let mut output_waits = 0;
@@ -199,9 +201,20 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut job: Option<(usize, f64)> = None;
     let mut hop_start = 0;
     let mut hop_budget = GpuHopBudget::default();
+    let mut hop_costs = cfg
+        .inference_trace_us
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .cycle();
     let mut next_hop = |now| {
-        let cost =
-            u64::from(cfg.inference_us[0]) + rng.below(cfg.inference_us[1] - cfg.inference_us[0]);
+        let cost = hop_costs
+            .next()
+            .map(|&us| u64::from(us))
+            .unwrap_or_else(|| {
+                u64::from(cfg.inference_us[0])
+                    + rng.below(cfg.inference_us[1] - cfg.inference_us[0])
+            });
         cfg.completion(Stage::Inference, now, cost * 1000)
     };
     let mut inference_due = NEVER;
@@ -334,6 +347,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 source_end = start + 384;
                 oracle.submit(&block, start);
                 tx.push(block).ok().context("unexpected full output ring")?;
+                publish_gap = cadence.observe(seconds);
                 generated += 384;
                 blocked_since = None;
             }
@@ -452,7 +466,11 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 captured as u64,
                 render.report.requested as u64,
                 render.pending_frames(),
-                render.report.reserve_target + 768,
+                PublishCadence::queue_target(
+                    render.report.reserve_target,
+                    publish_gap,
+                    cfg.output_period,
+                ),
             );
             wire.send(cfg,now,true,||json!({"progress":{"capture":captured,"denoise":filtered,"model":generated,"output":render.report.requested}}))?;
             if now % (60 * SECOND) == 0 {
@@ -544,11 +562,13 @@ fn main() -> Result<()> {
     let mut scenario = None;
     let mut seconds = None;
     let mut seed = None;
+    let mut buffer_ms = None;
     let mut trace = None;
+    let mut inference_trace = None;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!(
-                "audio_sim [--scenario FILE.json] [--seconds 1..86400] [--seed N] [--ipc-trace FILE.jsonl]"
+                "audio_sim [--scenario FILE.json] [--seconds 1..86400] [--seed N] [--buffer-ms 0..60] [--ipc-trace FILE.jsonl] [--inference-trace FILE.json]"
             );
             return Ok(());
         }
@@ -557,7 +577,9 @@ fn main() -> Result<()> {
             "--scenario" => scenario = Some(value),
             "--seconds" => seconds = Some(value.parse()?),
             "--seed" => seed = Some(value.parse()?),
+            "--buffer-ms" => buffer_ms = Some(value.parse()?),
             "--ipc-trace" => trace = Some(value),
+            "--inference-trace" => inference_trace = Some(value),
             _ => bail!("unknown option {arg}"),
         }
     }
@@ -570,6 +592,12 @@ fn main() -> Result<()> {
     }
     if let Some(s) = seed {
         cfg.seed = s
+    }
+    if let Some(ms) = buffer_ms {
+        cfg.buffer_ms = ms;
+    }
+    if let Some(path) = inference_trace {
+        cfg.inference_trace_us = Some(serde_json::from_reader(File::open(path)?)?);
     }
     cfg.validate()?;
     let output = trace

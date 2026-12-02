@@ -1,6 +1,45 @@
 //! Endpoint clocks and queue pressure sampled outside the device callbacks.
 use crate::audio::Output;
 
+/// Recent spacing between completed output hops, measured on the producer.
+#[derive(Default)]
+pub struct PublishCadence {
+    last: Option<f64>,
+    window_end: f64,
+    peak: usize,
+    previous_peak: usize,
+}
+
+impl PublishCadence {
+    pub fn observe(&mut self, now: f64) -> usize {
+        const WINDOW: f64 = 60.;
+        if now >= self.window_end {
+            self.previous_peak = if now < self.window_end + WINDOW {
+                self.peak
+            } else {
+                0
+            };
+            self.peak = 0;
+            self.window_end = now + WINDOW;
+        }
+        if let Some(last) = self.last.replace(now) {
+            let gap = now - last;
+            // Longer outages use the stream's existing gap recovery. Including
+            // their duration here would delay playback well after recovery.
+            if (0.0..=0.048).contains(&gap) {
+                self.peak = self.peak.max((gap * 48000.).ceil() as usize);
+            }
+        }
+        self.peak.max(self.previous_peak)
+    }
+
+    pub fn queue_target(reserve: usize, gap_frames: usize, output_period: u32) -> usize {
+        // A hop arriving just after a callback cannot serve that request.
+        // Allow for one device period in addition to the observed spacing.
+        reserve + (gap_frames + output_period as usize).max(2 * 3 * crate::audio::HOP)
+    }
+}
+
 #[derive(Default)]
 pub struct Drift {
     last: Option<(f64, u64, u64)>,
@@ -8,7 +47,7 @@ pub struct Drift {
     difference: f64,
     queue: f64,
     previous_ppm: Option<f64>,
-    target: f64,
+    clock_ppm: f64,
     uncertain_windows: u8,
     pub ppm: f64,
     pub observed_ppm: Option<f64>,
@@ -44,7 +83,8 @@ impl Drift {
             self.queue = queued as f64;
             self.previous_ppm = None;
             self.observed_ppm = None;
-            self.target = 0.;
+            self.clock_ppm = 0.;
+            self.uncertain_windows = 0;
         } else {
             // Smooth packet quantization before differentiating endpoint counts.
             let weight = 1. - (-dt / 3.).exp();
@@ -59,27 +99,32 @@ impl Drift {
                     if (old - estimate).abs() <= 120. {
                         self.uncertain_windows = 0;
                         let clock = (old + estimate) * 0.5;
-                        let error = target_queue as f64 - self.queue;
-                        let feedback = error.signum() * (error.abs() - 192.).max(0.) * 0.12;
-                        self.target = if clock.abs() >= 15. {
-                            (clock + feedback.clamp(-100., 100.)).clamp(-550., 550.)
-                        } else {
-                            0.
-                        };
+                        self.clock_ppm = if clock.abs() >= 15. { clock } else { 0. };
                     } else {
                         // One inconsistent estimate can be scheduler jitter. Give
                         // the next observation a chance to confirm the change.
                         self.uncertain_windows = self.uncertain_windows.saturating_add(1);
                         if self.uncertain_windows >= 2 {
-                            self.target = 0.;
+                            self.clock_ppm = 0.;
                         }
                     }
                 }
                 self.previous_ppm = Some(estimate);
             }
         }
-        let step = 12. * dt.clamp(0., 1.);
-        self.ppm += (self.target - self.ppm).clamp(-step, step);
+        // Endpoint frequency needs a long observation window. Queue pressure
+        // changes sooner, especially after a rate reversal or an inference stall.
+        let target = if self.clock_ppm == 0. {
+            0.
+        } else {
+            let error = target_queue as f64 - self.queue;
+            // Ignore half a model hop of packet jitter. Recover a persistent
+            // deficit or surplus over 15 s, within the existing rate limit.
+            let feedback = error.signum() * (error.abs() - 192.).max(0.) * (1e6 / (48000. * 15.));
+            (self.clock_ppm + feedback).clamp(-550., 550.)
+        };
+        let step = 48. * dt.clamp(0., 1.);
+        self.ppm += (target - self.ppm).clamp(-step, step);
     }
 }
 
@@ -186,6 +231,44 @@ impl ClockConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publish_cadence_keeps_recent_jitter_and_forgets_an_isolated_stall() {
+        let mut cadence = PublishCadence::default();
+        cadence.observe(0.);
+        cadence.observe(0.008);
+        let peak = cadence.observe(0.040);
+        assert_eq!(peak, 1536);
+        // A long interruption must not become the clock controller's target.
+        assert_eq!(cadence.observe(60.25), peak);
+        assert_eq!(cadence.observe(60.26), peak);
+        let ordinary = cadence.observe(120.5);
+        assert!((480..=481).contains(&ordinary));
+        assert_eq!(PublishCadence::queue_target(0, ordinary, 240), 768);
+        assert_eq!(PublishCadence::queue_target(240, peak, 240), 2016);
+    }
+
+    #[test]
+    fn queue_pressure_changes_correction_between_clock_estimates() {
+        let mut drift = Drift::default();
+        let tick = |d: &mut Drift, step: u64, queue| {
+            let mic = step * 24000;
+            d.observe(step as f64 * 0.5, mic, mic + mic / 10000, queue, 768);
+        };
+        for step in 0..=240 {
+            tick(&mut drift, step, 768);
+        }
+        let clock = drift.ppm;
+        assert!((clock - 100.).abs() < 2.);
+        for step in 241..=264 {
+            tick(&mut drift, step, 0);
+        }
+        assert!(drift.ppm > clock + 100.);
+        for step in 265..=298 {
+            tick(&mut drift, step, 2048);
+        }
+        assert!(drift.ppm < clock);
+    }
+
     #[test]
     fn sustained_clock_mismatch_is_corrected_in_both_directions() {
         for delta in [-288, 288] {

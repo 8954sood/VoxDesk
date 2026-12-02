@@ -101,35 +101,37 @@ impl Separator {
                 .map_err(err)?
                 .with_inter_threads(1)
                 .map_err(err)?
-                .with_config_entry("session.intra_op.allow_spinning", "0")
-                .map_err(err)?
                 .with_config_entry("session.inter_op.allow_spinning", "0")
                 .map_err(err)
         };
-        let mut encoder = builder()?.commit_from_file(&c.enroll)?;
+        let mut encoder = builder()?
+            .with_config_entry("session.intra_op.allow_spinning", "0")
+            .map_err(err)?
+            .commit_from_file(&c.enroll)?;
         let voice = floats(&c.reference)?;
         ensure!(voice.len() == 48000, "Expected a three-second enrollment");
         let sample = Tensor::from_array(([1, 48000], voice))?;
         let features = encoder.run(ort::inputs!["enroll"=>sample])?;
         let mut options = builder()?.with_dimension_override("S", 512).map_err(err)?;
+        let spin_during_run = !c.gpu
+            && matches!(c.threads, 2 | 3)
+            && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8");
+        // Keep the helper ready between operators, then park it between audio hops.
+        options = options
+            .with_config_entry(
+                "session.intra_op.allow_spinning",
+                if spin_during_run { "1" } else { "0" },
+            )
+            .map_err(err)?;
+        if spin_during_run {
+            options = options
+                .with_config_entry("session.force_spinning_stop", "1")
+                .map_err(err)?;
+        }
         if !c.gpu && c.live.is_some() {
             options = options
                 .with_thread_manager(crate::scheduling::AudioWorkers)
                 .map_err(err)?;
-            if c.threads == 3
-                && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8")
-                && c.live
-                    .as_ref()
-                    .is_some_and(|s| s.chunk_ms == 8 && s.buffer_ms == 0)
-                && c.denoise
-                && c.df_advance != 0
-            {
-                options = options
-                    .with_config_entry("session.intra_op.allow_spinning", "1")
-                    .map_err(err)?
-                    .with_config_entry("session.force_spinning_stop", "1")
-                    .map_err(err)?;
-            }
         }
         if c.gpu {
             options = options
@@ -176,12 +178,15 @@ impl Separator {
             zeros,
             waveform,
         };
-        // First-run kernel setup must finish before either endpoint starts.
-        for _ in 0..12 {
-            separator.run(&[0.; 512], &mut [0.; 512])?;
-        }
-        for key in ["h", "c"] {
-            separator.bindings[separator.current].bind_input(key, &separator.zeros)?;
+        // Enrollment prewarm already runs the kernels before the endpoints start.
+        // File processing can initialize them on its first real frame.
+        if c.live.is_some() && !c.prewarm {
+            for _ in 0..12 {
+                separator.run(&[0.; 512], &mut [0.; 512])?;
+            }
+            for key in ["h", "c"] {
+                separator.bindings[separator.current].bind_input(key, &separator.zeros)?;
+            }
         }
         Ok(separator)
     }

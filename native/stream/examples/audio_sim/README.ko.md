@@ -28,6 +28,19 @@ cargo run --release --locked --manifest-path native/stream/Cargo.toml --example 
   --seconds 86400 --seed 2026 > clock-24h.json
 ```
 
+CPU INT8 실측 기록으로 24시간 시험을 재현하려면 저장소 루트에서 실행한다. `--inference-trace`는 JSON 배열에 기록한 홉별 추론 시간(µs)을 순서대로 끝까지 읽은 뒤 반복한다. 장치 시계, 지터 시드와 장애 주입 시각은 시나리오를 따른다.
+
+```sh
+scenarios=native/stream/examples/audio_sim/scenarios
+for trace in cpu-int8-2t cpu-int8-3t cpu-int8-2t-1497; do
+  for buffer in 0 10; do
+    cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+      --scenario "$scenarios/irregular-day.json" --seconds 86400 --seed 2026 --buffer-ms "$buffer" \
+      --inference-trace "$scenarios/$trace.us.json" > "$trace-${buffer}ms.json"
+  done
+done
+```
+
 ## 시나리오 편집하기
 
 모든 필드는 선택 사항이다. [장치·추론 중단 예시](scenarios/interruptions.json)와 [클럭 변화 예시](scenarios/clock.json)를 복사해 조정한다.
@@ -41,6 +54,7 @@ cargo run --release --locked --manifest-path native/stream/Cargo.toml --example 
 | `packet_frames`, `output_period` | 입력에서 순환할 패킷 크기 목록(각 1~4,800프레임), VAC 요청 크기(48~480프레임). |
 | `capture_jitter_us`, `output_jitter_us` | 각 콜백에 더할 무작위 지연의 상한, 최대 30,000 µs. 같은 장치의 콜백 순서를 보존한다. |
 | `inference_us`, `denoise_us` | 8 ms 추론 홉별 균등 분포의 [최소, 최대] 시간과 480프레임 전처리 작업 시간(µs). |
+| `inference_trace_us` | 양의 정수로 된 홉별 추론 시간 배열(µs). 지정하면 `inference_us` 대신 사용한다. CLI의 `--inference-trace`와 `--buffer-ms`로 기록과 버퍼를 바꿀 수 있다. |
 | `output_ppm`, `clock_changes` | 마이크에 대한 VAC 속도 차이(±500 ppm). 목록에 변경 시각 `at_ms`와 새 `ppm`을 시간순으로 지정한다. |
 | `quiet_ms_per_second` | 매 초 시작 부분의 실제 입력 무음 길이(0~1,000 ms). |
 | `faults` | 각 항목에 `stage`, `at_ms`, `duration_ms`를 지정한다. 단계는 `microphone`, `denoise`, `inference`, `output`, `ipc_drop`, `ipc_delay` 중 하나다. 서로 다른 단계의 장애를 겹칠 수 있다. |

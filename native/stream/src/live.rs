@@ -476,9 +476,10 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
     });
     let meters = control.as_ref().map(|c| c.meters.clone());
     if let Some(c) = &mut control {
-        c.start_monitor();
+        c.start_monitor(settings.period);
     }
     let mut converter = crate::timing::ClockConverter::default();
+    let mut cadence = crate::timing::PublishCadence::default();
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
         let source = scope.spawn(|| {
             denoise(
@@ -595,6 +596,8 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                             generated += pcm.len();
                             if let Some(m) = &meters {
                                 m.published.fetch_add(packet_len as u64, Ordering::Relaxed);
+                                m.publish_gap_frames
+                                    .store(cadence.observe(clock()) as u64, Ordering::Relaxed);
                                 m.generated.store(generated as u64, Ordering::Relaxed);
                             }
                             if settings.stage_timing {

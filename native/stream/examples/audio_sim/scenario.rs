@@ -42,6 +42,8 @@ pub struct Scenario {
     pub capture_jitter_us: u32,
     pub output_jitter_us: u32,
     pub inference_us: [u32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference_trace_us: Option<Vec<u32>>,
     pub denoise_us: u32,
     pub output_ppm: i32,
     pub clock_changes: Vec<ClockChange>,
@@ -79,6 +81,7 @@ impl Default for Scenario {
             capture_jitter_us: 0,
             output_jitter_us: 0,
             inference_us: [3000, 3000],
+            inference_trace_us: None,
             denoise_us: 500,
             output_ppm: 0,
             clock_changes: vec![],
@@ -120,6 +123,12 @@ impl Scenario {
                 && self.inference_us[1] <= 500000
                 && self.denoise_us <= 500000,
             "invalid processing cost"
+        );
+        ensure!(
+            self.inference_trace_us
+                .as_ref()
+                .is_none_or(|trace| !trace.is_empty() && trace.iter().all(|&micros| micros > 0)),
+            "inference trace must contain positive hop durations in microseconds"
         );
         ensure!(
             self.quiet_ms_per_second <= 1000 && self.output_ppm.unsigned_abs() <= 500,
