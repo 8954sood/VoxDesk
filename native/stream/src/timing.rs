@@ -39,6 +39,25 @@ impl Drift {
     }
 }
 
+/// DirectML managed sessions evaluate non-overlapping windows of 64 measured hops.
+#[derive(Default)]
+pub struct GpuHopBudget {
+    timed: usize,
+    late: usize,
+}
+impl GpuHopBudget {
+    pub fn exceeded(&mut self, elapsed_ms: f64) -> bool {
+        self.timed += 1;
+        self.late += usize::from(elapsed_ms > 8.);
+        if self.timed < 64 {
+            return false;
+        }
+        let exceeded = self.late >= 48;
+        *self = Self::default();
+        exceeded
+    }
+}
+
 // Count losses over two consecutive five-second windows. A single burst can
 // span the boundary, so require a full second of lost input in each window.
 #[derive(Default)]

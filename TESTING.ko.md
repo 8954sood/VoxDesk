@@ -2,6 +2,10 @@
 
 Windows GUI의 실시간 분리, 파일 분리, Diagnostics.cmd 및 VAC 수신 측정은 동일한 `voxdesk-stream.exe`를 호출한다. Python은 GUI, 장치 선택, 모델 관리와 측정 파형 비교를 담당한다. 실시간 오디오, DeepFilterNet3, VoxLock 및 출력 큐는 Rust 프로세스에서 동작한다.
 
+## 가상 오디오 회귀 시험
+
+마이크나 모델 없이 같은 시드로 부하와 장치 정지를 재현하고 VAC 콜백의 PCM을 검사할 수 있다. 실행 명령, 장애 주입 형식, 지표의 단위는 [가상 오디오 시뮬레이터 안내](native/stream/examples/audio_sim/README.ko.md)에 있다.
+
 ## Windows 11 실측
 
 FIFINE USB, RTX 5070 Ti, 실제 VAC Lite Line 1. Fast 8 ms, 추가 버퍼 0, DF3 저지연, 선명도 끔, 출력 지연 요청 5 ms. 각 경로에 동일한 로컬 합성 단어 세 개를 네 번씩 주입하고 파일 분리 파형과 VAC 수신 파형을 대조했다. 기준 시각은 마이크 콜백의 도착 시각과 패킷 안 표식 위치로 추정했다. 마이크 ADC와 게임 내부 지연은 측정 범위 밖이다.

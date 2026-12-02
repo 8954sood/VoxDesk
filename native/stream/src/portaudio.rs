@@ -1,7 +1,7 @@
-use crate::live::Render;
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use voxdesk_stream::audio::Render;
 
 #[repr(C)]
 struct Params {
@@ -53,7 +53,7 @@ unsafe extern "C" fn callback(
     // PortAudio owns the callback until Pa_AbortStream/Pa_CloseStream return.
     let state = unsafe { &mut *(ctx as *mut Render) };
     let output = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, n as usize * 2) };
-    state.fill(output, 2, flags & 4 != 0);
+    state.fill_at(output, 2, flags & 4 != 0, crate::live::clock());
     0
 }
 pub struct Stream {

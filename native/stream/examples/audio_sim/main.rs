@@ -1,0 +1,578 @@
+//! Deterministic discrete-event harness for the 8 ms managed audio path.
+mod oracle;
+mod scenario;
+use anyhow::{Context, Result, bail, ensure};
+use crossbeam_queue::ArrayQueue;
+use oracle::Oracle;
+use rtrb::RingBuffer;
+use scenario::*;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{BufWriter, Write},
+    sync::{Arc, atomic::AtomicBool},
+};
+use voxdesk_stream::{
+    audio::*,
+    timing::{ClockConverter, Drift, GpuHopBudget, InputLoad},
+};
+
+struct Clock {
+    nominal: u64,
+    remainder: u64,
+    denominator: u64,
+    next: u64,
+    random: Rng,
+}
+impl Clock {
+    fn new(seed: u64) -> Self {
+        Self {
+            nominal: 0,
+            remainder: 0,
+            denominator: 0,
+            next: 0,
+            random: Rng::new(seed),
+        }
+    }
+    fn schedule(&mut self, frames: usize, ppm: i32, jitter: u32) {
+        let divisor = 48000 * (1_000_000 + ppm as i64) as u64;
+        if self.denominator != divisor {
+            self.remainder = 0;
+            self.denominator = divisor;
+        }
+        let step = frames as u64 * SECOND * 1_000_000 + self.remainder;
+        self.nominal += step / divisor;
+        self.remainder = step % divisor;
+        self.next = (self.nominal + self.random.below(jitter) * 1000).max(self.next + 1);
+    }
+}
+
+fn marker(at: usize, quiet: usize) -> f32 {
+    if at % 48000 < quiet * 48 {
+        0.
+    } else {
+        ((at % 65521) + 1) as f32 / 65536.
+    }
+}
+fn input(at: usize, epoch: u64, first: f64) -> Input {
+    Input {
+        meta: InputMetadata {
+            at,
+            df_start_frame: 0,
+            epoch,
+        },
+        first,
+        df_start: 0.,
+        df_end: 0.,
+        samples: [0.; 480],
+        raw: [0.; 480],
+    }
+}
+
+struct Wire {
+    writer: Option<BufWriter<File>>,
+    last_delivery: u64,
+    dropped: usize,
+    delayed: usize,
+}
+impl Wire {
+    fn send(&mut self, cfg: &Scenario, now: u64, make: impl FnOnce() -> Value) -> Result<()> {
+        if cfg.active(Stage::IpcDrop, now).is_some() {
+            self.dropped += 1;
+            return Ok(());
+        }
+        let due = cfg
+            .active(Stage::IpcDelay, now)
+            .map_or(now, Fault::end)
+            .max(self.last_delivery);
+        self.last_delivery = due;
+        self.delayed += usize::from(due > now);
+        if let Some(writer) = &mut self.writer {
+            writeln!(
+                writer,
+                "{}",
+                json!({"sent_ns":now,"ns":due,"message":make()})
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
+    cfg.validate()?;
+    let end = cfg.seconds * SECOND;
+    let raw = ArrayQueue::new(RAW_CAPACITY);
+    let denoised = ArrayQueue::new(DENOISED_CAPACITY);
+    let (mut tx, rx) = RingBuffer::new(OUTPUT_CAPACITY);
+    let mut render = Render::new(
+        PlaybackConfig {
+            period: cfg.output_period,
+            buffer_ms: cfg.buffer_ms,
+            chunk_ms: 8,
+            fixed_buffer: false,
+            cpu: !cfg.gpu,
+            trace: false,
+            stage_timing: true,
+        },
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0,
+    );
+    let mut mic = Clock::new(cfg.seed);
+    let mut vac = Clock::new(cfg.seed ^ 0x9e3779b9);
+    let mut rng = Rng::new(cfg.seed ^ 0x85ebca6b);
+    let mut packet = 0;
+    mic.schedule(cfg.packet_frames[0], 0, cfg.capture_jitter_us);
+    let mut ppm = cfg.output_ppm;
+    let mut rate_changes = cfg.clock_changes.iter().peekable();
+    vac.schedule(cfg.output_period as usize, ppm, cfg.output_jitter_us);
+    let period = cfg.output_period as usize;
+    let mut stereo = vec![0.; period * 2];
+    let mut mono = vec![0.; period];
+    let mut drift = Drift::default();
+    let mut converter = ClockConverter::default();
+    let mut converting = false;
+    let mut load = InputLoad::default();
+    let mut epoch = 0;
+    let mut source = 0;
+    let mut captured = 0;
+    let mut missing_packet = false;
+    let mut partial = input(0, 0, 0.);
+    let mut offset = 0;
+    let mut df_job: Option<Input> = None;
+    let mut df_due = NEVER;
+    let mut filtered = 0u64;
+    let mut df_expected = 0;
+    let mut job: Option<(usize, f64)> = None;
+    let mut hop_start = 0;
+    let mut hop_budget = GpuHopBudget::default();
+    let mut next_hop = |now| {
+        let cost =
+            u64::from(cfg.inference_us[0]) + rng.below(cfg.inference_us[1] - cfg.inference_us[0]);
+        cfg.completion(Stage::Inference, now, cost * 1000)
+    };
+    let mut inference_due = NEVER;
+    let mut expected = 0;
+    let mut last_epoch = 0;
+    let mut resets = 0;
+    let mut discarded = 0;
+    let mut carry = VecDeque::<f32>::with_capacity(864);
+    let mut hop_source = 0;
+    let mut pending = VecDeque::<(usize, Output)>::new();
+    let mut blocked_since = None;
+    let mut overload_seen = false;
+    let mut health = 500 * MS;
+    let mut last_status = None;
+    let mut generated = 0u64;
+    let mut oracle = Oracle::default();
+    let mut wire = Wire {
+        writer: trace.map(BufWriter::new),
+        last_delivery: 0,
+        dropped: 0,
+        delayed: 0,
+    };
+    let mut recovery = vec![None; cfg.faults.len()];
+    let mut output_gap = false;
+    let mut skipped_output = 0usize;
+    let mut previous_callback = 0;
+    let mut max_callback_interval = 0;
+    let mut windows = Vec::new();
+    let mut terminal = None;
+    let mut stopped_at = end;
+    let mut max_queued = 0;
+    let mut gap = 0;
+    let mut max_gap = 0;
+    loop {
+        // Tie order is part of the fixture: capture, denoise, publish, render, monitor.
+        let now = mic
+            .next
+            .min(vac.next)
+            .min(df_due)
+            .min(inference_due)
+            .min(health);
+        if now > end {
+            break;
+        }
+        let seconds = now as f64 / SECOND as f64;
+        if now == mic.next {
+            let frames = cfg.packet_frames[packet];
+            if cfg.active(Stage::Microphone, now).is_some() {
+                missing_packet = true;
+                offset = 0;
+            } else {
+                if missing_packet {
+                    epoch += 1;
+                    missing_packet = false;
+                    drift = Drift::default();
+                }
+                for i in 0..frames {
+                    if offset == 0 {
+                        partial.meta.at = source + i;
+                        partial.meta.epoch = epoch;
+                        partial.first = seconds - (frames - i) as f64 / 48000.;
+                    }
+                    partial.samples[offset] = marker(source + i, cfg.quiet_ms_per_second);
+                    offset += 1;
+                    if offset == 480 {
+                        publish_input(
+                            &raw,
+                            std::mem::replace(&mut partial, input(0, epoch, 0.)),
+                            true,
+                        )?;
+                        offset = 0;
+                    }
+                }
+                captured += frames;
+            }
+            source += frames;
+            packet = (packet + 1) % cfg.packet_frames.len();
+            mic.schedule(cfg.packet_frames[packet], 0, cfg.capture_jitter_us);
+        }
+        if now == df_due {
+            let block = df_job.take().unwrap();
+            df_expected = block.meta.at + 480;
+            filtered += 480;
+            publish_input(&denoised, block, true)?;
+            df_due = NEVER;
+        }
+        if df_job.is_none() {
+            if let Some(block) = next_input(&raw, df_expected, true) {
+                df_job = Some(block);
+                df_due = cfg.completion(Stage::Denoise, now, u64::from(cfg.denoise_us) * 1000);
+            }
+        }
+        if now == inference_due {
+            if pending.is_empty() {
+                let (block_at, block_first) = job.context("inference completion without input")?;
+                if cfg.gpu && hop_budget.exceeded((now - hop_start) as f64 / MS as f64) {
+                    terminal = Some("gpu_hop_budget");
+                    stopped_at = now;
+                    break;
+                }
+                let mut hop = [0.; 384];
+                for (i, v) in hop.iter_mut().enumerate() {
+                    *v = carry.pop_front().unwrap();
+                    ensure!(
+                        *v == marker(hop_source + i, cfg.quiet_ms_per_second),
+                        "input timeline mismatch at {}",
+                        hop_source + i
+                    );
+                }
+                let mut out = Output {
+                    first: block_first + (hop_source as f64 - block_at as f64) / 48000.,
+                    len: 384,
+                    pcm: [0.; MAX_OUTPUT + 1],
+                };
+                let correction = drift.ppm.round();
+                converting |= correction != 0.;
+                if converting {
+                    out.len = converter.convert(&hop, correction, &mut out.pcm);
+                } else {
+                    out.pcm[..384].copy_from_slice(&hop);
+                }
+                pending.push_back((hop_source, out));
+                hop_source += 384;
+            }
+            while !tx.is_full() && !pending.is_empty() {
+                let (start, block) = pending.pop_front().unwrap();
+                oracle.submit(&block, start);
+                tx.push(block).ok().context("unexpected full output ring")?;
+                generated += 384;
+                blocked_since = None;
+            }
+            if pending.is_empty() {
+                if carry.len() >= 384 {
+                    hop_start = now;
+                    inference_due = next_hop(now);
+                } else {
+                    job = None;
+                    inference_due = NEVER;
+                }
+            } else {
+                let blocked = *blocked_since.get_or_insert(now);
+                if now - blocked >= SECOND {
+                    terminal = Some("vac_output_timeout");
+                    stopped_at = now;
+                    break;
+                }
+                inference_due = now + MS;
+            }
+        }
+        if inference_due == NEVER {
+            if let Some(block) = next_input(&denoised, expected, true) {
+                if block.meta.discontinuous(expected, last_epoch) {
+                    ensure!(block.meta.at >= expected, "input sequence reversed");
+                    discarded += block.meta.at - expected;
+                    resets += 1;
+                    carry.clear();
+                    hop_source = block.meta.at;
+                    converter = ClockConverter::default();
+                }
+                last_epoch = block.meta.epoch;
+                expected = block.meta.at + 480;
+                let overloaded = load.sustained(block.first, discarded);
+                overload_seen |= overloaded;
+                if cfg.gpu && overloaded {
+                    terminal = Some("sustained_gpu_input_loss");
+                    stopped_at = now;
+                    break;
+                }
+                carry.extend(block.samples);
+                hop_start = now;
+                inference_due = next_hop(now);
+                job = Some((block.meta.at, block.first));
+                if last_status.is_none_or(|at| now - at >= 100 * MS) {
+                    wire.send(cfg, now, || json!({"state":"running"}))?;
+                    last_status = Some(now);
+                }
+            }
+        }
+        if now == vac.next {
+            if cfg.active(Stage::Output, now).is_some() {
+                skipped_output += period;
+                output_gap = true
+            } else {
+                max_callback_interval = max_callback_interval.max(now - previous_callback);
+                previous_callback = now;
+                let start = render.report.requested;
+                render.fill_at(&mut stereo, 2, output_gap, seconds);
+                for (sample, pair) in mono.iter_mut().zip(stereo.chunks_exact(2)) {
+                    ensure!(pair[0] == pair[1], "VAC channel mismatch at {now} ns");
+                    *sample = pair[0];
+                }
+                output_gap = false;
+                let spans = render.report.spans.as_mut().unwrap();
+                oracle.verify(&mono, start, spans, seconds, |source_frame| {
+                    for (i, f) in cfg.faults.iter().enumerate() {
+                        if !matches!(f.stage, Stage::IpcDelay | Stage::IpcDrop)
+                            && recovery[i].is_none()
+                            && now >= f.end()
+                            && sample_time(source_frame) >= f.end()
+                        {
+                            recovery[i] = Some((now - f.end()) as f64 / MS as f64);
+                        }
+                    }
+                })?;
+                // Measure gaps from provenance; real captured silence counts as valid audio.
+                let mut cursor = start;
+                for &(at, _, len) in spans.iter() {
+                    gap += at - cursor;
+                    max_gap = max_gap.max(gap);
+                    gap = 0;
+                    cursor = at + len;
+                }
+                gap += start + period - cursor;
+                max_gap = max_gap.max(gap);
+                spans.clear();
+                let r = &render.report;
+                oracle.retire(r.played + r.stale + r.recovered_quiet + r.matched_silence);
+            }
+            while rate_changes.peek().is_some_and(|c| c.at_ms * MS <= now) {
+                ppm = rate_changes.next().unwrap().ppm;
+            }
+            vac.schedule(cfg.output_period as usize, ppm, cfg.output_jitter_us);
+        }
+        if now == health {
+            drift.observe(seconds, captured as u64, render.report.requested as u64);
+            wire.send(cfg,now,||json!({"progress":{"capture":captured,"denoise":filtered,"model":generated,"output":render.report.requested}}))?;
+            if now % (60 * SECOND) == 0 {
+                windows.push(
+                    json!({"at_s":now/SECOND, "queue_frames":render.pending_frames(),
+                    "starved_frames":render.report.starved, "stale_frames":render.report.stale,
+                    "observed_ppm":drift.observed_ppm, "correction_ppm":drift.ppm.round(),
+                    "max_callback_age_ms":oracle.window_age_ms}),
+                );
+                oracle.window_age_ms = 0.;
+            }
+            health += 500 * MS;
+        }
+        max_queued = max_queued.max(
+            oracle.submitted
+                - render.report.played
+                - render.report.stale
+                - render.report.recovered_quiet
+                - render.report.matched_silence,
+        );
+    }
+    if let Some(mut w) = wire.writer {
+        writeln!(w, "{}", json!({"end_ns":stopped_at}))?;
+        w.flush()?;
+    }
+    ensure!(
+        generated <= filtered && filtered <= captured as u64,
+        "pipeline produced more source frames than it received"
+    );
+    let retained = render.pending_frames();
+    let r = &render.report;
+    ensure!(
+        oracle.checked == r.played && r.played + r.starved + r.priming + r.ending == r.requested,
+        "VAC output partition mismatch"
+    );
+    ensure!(
+        oracle.submitted == r.played + r.stale + r.recovered_quiet + r.matched_silence + retained,
+        "published PCM conservation failed"
+    );
+    Ok(
+        json!({"scenario":cfg,"elapsed_ms":stopped_at as f64/MS as f64,"terminal":terminal,
+        "mic_frames":captured,"missing_mic_frames":source-captured,"missed_output_frames":skipped_output,
+        "minute_windows":windows,"max_callback_interval_ms":max_callback_interval as f64/MS as f64,"input_gap_frames":discarded,"input_resets":resets,
+        "sustained_load":overload_seen,"model_frames":generated,"published_frames":oracle.submitted,
+        "retained_frames":retained,"peak_queued_frames":max_queued,"render":r,"verified_frames":oracle.checked,
+        "max_callback_age_ms":oracle.max_age_ms,"max_gap_frames_including_startup":max_gap,
+        "first_post_fault_audio_ms":recovery,"observed_ppm":drift.observed_ppm,"correction_ppm":drift.ppm,
+        "ipc_dropped":wire.dropped,"ipc_delayed":wire.delayed}),
+    )
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut scenario = None;
+    let mut seconds = None;
+    let mut seed = None;
+    let mut trace = None;
+    while let Some(arg) = args.next() {
+        if arg == "--help" {
+            println!(
+                "audio_sim [--scenario FILE.json] [--seconds 1..86400] [--seed N] [--ipc-trace FILE.jsonl]"
+            );
+            return Ok(());
+        }
+        let value = args.next().context("missing option value")?;
+        match arg.as_str() {
+            "--scenario" => scenario = Some(value),
+            "--seconds" => seconds = Some(value.parse()?),
+            "--seed" => seed = Some(value.parse()?),
+            "--ipc-trace" => trace = Some(value),
+            _ => bail!("unknown option {arg}"),
+        }
+    }
+    let mut cfg: Scenario = match scenario {
+        Some(p) => serde_json::from_reader(File::open(p)?)?,
+        None => Default::default(),
+    };
+    if let Some(s) = seconds {
+        cfg.seconds = s
+    }
+    if let Some(s) = seed {
+        cfg.seed = s
+    }
+    cfg.validate()?;
+    let output = trace
+        .map(|p| File::create_new(&p).with_context(|| format!("cannot create {p}")))
+        .transpose()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&simulate(&cfg, output)?)?
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn output_pause_at_end_preserves_pending_tail() {
+        let cfg = Scenario {
+            faults: vec![Fault {
+                stage: Stage::Output,
+                at_ms: 9980,
+                duration_ms: 20,
+            }],
+            ..Default::default()
+        };
+        let report = simulate(&cfg, None).unwrap();
+        assert_eq!(report["terminal"], Value::Null);
+        assert_eq!(report["verified_frames"], report["render"]["played"]);
+        assert_eq!(report["input_resets"], 0);
+        assert_eq!(report["render"]["stale"], 0);
+        assert!(report["retained_frames"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn seeded_faults_reproduce_and_audio_resumes() {
+        let mut cfg: Scenario =
+            serde_json::from_str(include_str!("scenarios/interruptions.json")).unwrap();
+        let first = simulate(&cfg, None).unwrap();
+        assert_eq!(first, simulate(&cfg, None).unwrap());
+        assert!(
+            first["first_post_fault_audio_ms"].as_array().unwrap()[..4]
+                .iter()
+                .all(Value::is_number)
+        );
+        assert!(first["input_resets"].as_u64().unwrap() > 0);
+        assert!(
+            first["ipc_dropped"].as_u64().unwrap() > 0
+                && first["ipc_delayed"].as_u64().unwrap() > 0
+        );
+        cfg.seed += 1;
+        assert_ne!(
+            first["first_post_fault_audio_ms"],
+            simulate(&cfg, None).unwrap()["first_post_fault_audio_ms"]
+        );
+    }
+
+    #[test]
+    fn gpu_budget_and_stopped_output_report_terminal_causes() {
+        let mut cfg = Scenario {
+            gpu: true,
+            inference_us: [9000, 9000],
+            ..Default::default()
+        };
+        assert_eq!(simulate(&cfg, None).unwrap()["terminal"], "gpu_hop_budget");
+        cfg.gpu = false;
+        cfg.faults.push(Fault {
+            stage: Stage::Output,
+            at_ms: 1000,
+            duration_ms: 3000,
+        });
+        assert_eq!(
+            simulate(&cfg, None).unwrap()["terminal"],
+            "vac_output_timeout"
+        );
+    }
+
+    #[test]
+    fn delayed_or_lost_status_is_independent_of_audio_in_this_transport() {
+        let mut cfg: Scenario =
+            serde_json::from_str(include_str!("scenarios/interruptions.json")).unwrap();
+        let dropped = simulate(&cfg, None).unwrap();
+        cfg.faults
+            .retain(|f| !matches!(f.stage, Stage::IpcDrop | Stage::IpcDelay));
+        let delivered = simulate(&cfg, None).unwrap();
+        assert_eq!(dropped["render"], delivered["render"]);
+        assert_eq!(dropped["verified_frames"], delivered["verified_frames"]);
+    }
+
+    #[test]
+    fn drifting_output_clock_changes_published_sample_count() {
+        let cfg = Scenario {
+            seconds: 190,
+            output_ppm: 500,
+            ..Default::default()
+        };
+        let report = simulate(&cfg, None).unwrap();
+        assert_eq!(report["terminal"], Value::Null);
+        assert!(report["correction_ppm"].as_f64().unwrap() > 0.);
+        assert!(
+            report["published_frames"].as_u64().unwrap() > report["model_frames"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn jitter_extremes_and_a_one_ms_stall_preserve_pcm_order() {
+        let cfg = Scenario {
+            capture_jitter_us: 30000,
+            output_jitter_us: 30000,
+            packet_frames: vec![1, 144, 960],
+            faults: vec![Fault {
+                stage: Stage::Inference,
+                at_ms: 10,
+                duration_ms: 1,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(simulate(&cfg, None).unwrap()["terminal"], Value::Null);
+    }
+}

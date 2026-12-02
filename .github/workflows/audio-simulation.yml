@@ -1,0 +1,38 @@
+name: Virtual audio regression
+
+on:
+  push:
+    paths:
+      - 'native/stream/**'
+      - 'voxdesk/engine.py'
+      - 'voxdesk/watchdog.py'
+      - 'scripts/replay_audio_watchdog.py'
+      - 'tests/test_audio_watchdog_replay.py'
+      - '.github/workflows/audio-simulation.yml'
+  pull_request:
+    paths:
+      - 'native/stream/**'
+      - 'voxdesk/engine.py'
+      - 'voxdesk/watchdog.py'
+      - 'scripts/replay_audio_watchdog.py'
+      - 'tests/test_audio_watchdog_replay.py'
+      - '.github/workflows/audio-simulation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup override set 1.94.1
+      - name: Test shared Rust policies and virtual devices
+        run: cargo test --locked --manifest-path native/stream/Cargo.toml --lib --example audio_sim
+      - name: Test watchdog replay and replay injected interruptions
+        run: |
+          python3 -m unittest discover -s tests -p test_audio_watchdog_replay.py
+          cargo run --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+            --scenario native/stream/examples/audio_sim/scenarios/interruptions.json \
+            --ipc-trace "$RUNNER_TEMP/audio-ipc.jsonl" > "$RUNNER_TEMP/audio-report.json"
+          python3 scripts/replay_audio_watchdog.py "$RUNNER_TEMP/audio-ipc.jsonl"

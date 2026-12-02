@@ -111,7 +111,7 @@ def test_watchdog_identifies_one_stalled_stage(monkeypatch, stage, code):
     cancel.wait.side_effect = [False, True]
     process = Mock()
     process.poll.return_value = None
-    session = SimpleNamespace(cancel=cancel, proc=process, deadline=110, running_since=80,
+    session = SimpleNamespace(cancel=cancel, proc=process, deadline=110, running_since=80, initializing=None,
                               progress={k:(480, 90 if k == stage else 100)
                                         for k in ("capture","denoise","model","output")})
     monkeypatch.setattr(engine.time, "monotonic", lambda:100)

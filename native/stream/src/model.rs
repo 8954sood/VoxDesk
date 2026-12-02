@@ -10,11 +10,7 @@ use ort::{
 use std::{ffi::c_void, time::Instant};
 
 // VoxLock was trained with a centered 512-sample window and 128-sample hops.
-const FFT: usize = 512;
-const HOP: usize = 128;
-const ADVANCE: usize = 312;
-const END: usize = ADVANCE + HOP;
-pub const MAX_OUTPUT: usize = 3 * (END - FFT / 2);
+use voxdesk_stream::audio::{FFT, HOP, MAX_OUTPUT};
 
 type Frame = unsafe extern "C" fn(*mut c_void, *const f32, *mut f32) -> bool;
 type Free = unsafe extern "C" fn(*mut c_void);
@@ -256,8 +252,7 @@ pub struct Processor {
     gain_out: f32,
     record_times: bool,
     watch_gpu: bool,
-    timed_hops: usize,
-    late_hops: usize,
+    hop_budget: crate::timing::GpuHopBudget,
     pub monitor_inference: bool,
     pub peak_inference_us: u64,
     pub inference: Vec<f64>,
@@ -297,8 +292,7 @@ impl Processor {
                     .map_or(0, |s| s.samples / 384 + 2),
             ),
             watch_gpu: c.gpu && c.live.as_ref().is_some_and(|s| s.managed),
-            timed_hops: 0,
-            late_hops: 0,
+            hop_budget: Default::default(),
             record_times: c.live.as_ref().is_some_and(|s| s.trace),
             monitor_inference: false,
             peak_inference_us: 0,
@@ -514,16 +508,10 @@ impl Processor {
                             self.inference.push(elapsed);
                         }
                         if self.watch_gpu {
-                            self.timed_hops += 1;
-                            self.late_hops += usize::from(elapsed > 8.);
-                            if self.timed_hops == 64 {
-                                ensure!(
-                                    self.late_hops < 48,
-                                    "VoxLock inference repeatedly exceeded the 8 ms hop budget"
-                                );
-                                self.timed_hops = 0;
-                                self.late_hops = 0;
-                            }
+                            ensure!(
+                                !self.hop_budget.exceeded(elapsed),
+                                "VoxLock inference repeatedly exceeded the 8 ms hop budget"
+                            );
                         }
                     }
                     if self.stage_timing {

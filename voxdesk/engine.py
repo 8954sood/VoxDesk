@@ -15,7 +15,7 @@ import json
 
 from .dsp import RATE, MODEL_RATE
 from .model_store import PRECISIONS
-from . import native_vac
+from . import native_vac, watchdog
 
 SAMPLE = 48000
 DELAYS = {"standard": 1440, "low_latency": 480}
@@ -319,22 +319,16 @@ class LiveEngine:
                 tmp.cleanup()
 
     def _watchdog(self, session, serial):
-        while not session.cancel.wait(.5):
+        while not session.cancel.wait(watchdog.POLL_SECONDS):
             with self.lock:
                 if serial != self.serial:
                     return
                 if session.proc.poll() is not None:
                     continue
-                now = time.monotonic()
-                stalled = next((name for name, (_, at) in session.progress.items() if now - at > 2.5), None)
-                if stalled and session.running_since is not None:
-                    session.failure = f"Rust 오디오 단계 정지: {stalled}"
-                    session.fault = {"capture":20, "output":21, "model":22, "denoise":23}.get(stalled, 1)
-                    session.proc.kill()
-                elif now > session.deadline:
-                    if session.initializing == "model":
-                        session.fault = 22
-                    session.failure = "Rust 엔진 응답 시간 초과"
+                failure = watchdog.failure(session.progress, session.running_since is not None,
+                                           session.initializing, session.deadline, time.monotonic())
+                if failure:
+                    session.failure, session.fault = failure
                     session.proc.kill()
 
     def _monitor(self, session, serial):
@@ -347,13 +341,10 @@ class LiveEngine:
                         if serial != self.serial: return
                         if "initializing" in msg:
                             session.initializing = msg["initializing"]
-                            session.deadline = time.monotonic() + 25
+                            session.deadline = time.monotonic() + watchdog.STARTUP_TIMEOUT
                         elif "progress" in msg:
-                            now = time.monotonic()
-                            for name, count in msg["progress"].items():
-                                previous = session.progress.get(name)
-                                if previous is None or count != previous[0] or session.running_since is None:
-                                    session.progress[name] = count, now
+                            watchdog.observe(session.progress, msg["progress"], time.monotonic(),
+                                             session.running_since is not None)
                         elif msg.get("capture_opened"):
                             session.capture = {"period_frames": msg["period_frames"]}
                         elif "recorded" in msg:
@@ -363,7 +354,7 @@ class LiveEngine:
                         else:
                             session.initializing = None
                             session.running_since = session.running_since or time.monotonic()
-                            session.deadline = time.monotonic() + 4
+                            session.deadline = time.monotonic() + watchdog.STATUS_TIMEOUT
                             self.state = dict(msg, notice=session.notice, capture=session.capture,
                                               stream_id=proc.pid, heartbeat_at=time.monotonic())
                             session.ready.set()
@@ -505,7 +496,7 @@ class _Session:
         self.test_id = None
         self.capture = {}
         self.failure = ""
-        self.deadline = time.monotonic() + 25
+        self.deadline = time.monotonic() + watchdog.STARTUP_TIMEOUT
         with (self.directory / "error.log").open("w", encoding="utf8") as error:
             self.proc = native_vac.spawn(self.directory, self.cfg, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=error)

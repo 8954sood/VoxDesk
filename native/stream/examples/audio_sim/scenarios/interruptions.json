@@ -1,0 +1,14 @@
+{
+  "seconds": 16, "seed": 42, "buffer_ms": 10,
+  "packet_frames": [144, 480, 256, 384], "output_period": 240,
+  "capture_jitter_us": 2000, "output_jitter_us": 3500,
+  "inference_us": [1500, 5500], "quiet_ms_per_second": 150,
+  "faults": [
+    {"stage": "inference", "at_ms": 1000, "duration_ms": 500},
+    {"stage": "microphone", "at_ms": 2600, "duration_ms": 120},
+    {"stage": "denoise", "at_ms": 4000, "duration_ms": 100},
+    {"stage": "output", "at_ms": 5000, "duration_ms": 200},
+    {"stage": "ipc_delay", "at_ms": 6500, "duration_ms": 500},
+    {"stage": "ipc_drop", "at_ms": 8500, "duration_ms": 4000}
+  ]
+}

@@ -5,71 +5,45 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     thread,
 };
 
-#[derive(Default)]
-pub struct Meters {
-    pub captured: AtomicU64,
-    pub filtered: AtomicU64,
-    pub generated: AtomicU64,
-    pub consumed: AtomicU64,
-    pub published: AtomicU64,
-    pub capture_gaps: AtomicU64,
-    pub observed_ppm: std::sync::atomic::AtomicI64,
-    pub drift_ppm: std::sync::atomic::AtomicI64,
-    pub model_us: AtomicU64,
-    pub df_us: AtomicU64,
-    pub debug: AtomicBool,
-    pub requested: AtomicU64,
-    pub played: AtomicU64,
-    pub starved_samples: AtomicU64,
-    pub latency_us: AtomicU64,
-    pub starves: AtomicU64,
-    pub underflows: AtomicU64,
-    pub stale: AtomicU64,
-    pub output_power: AtomicU64,
-}
-impl Meters {
-    pub fn monitor(meters: &Arc<Self>) {
-        let weak = Arc::downgrade(meters);
-        thread::spawn(move || {
-            let mut drift = crate::timing::Drift::default();
-            let mut last_gaps = 0;
-            loop {
-                thread::sleep(std::time::Duration::from_millis(500));
-                let Some(m) = weak.upgrade() else { return };
-                let get = |v: &AtomicU64| v.load(Ordering::Relaxed);
-                let captured = get(&m.captured);
-                let requested = get(&m.requested);
-                let gaps = get(&m.capture_gaps);
-                if gaps != last_gaps {
-                    drift = crate::timing::Drift::default();
-                    last_gaps = gaps;
-                }
-                drift.observe(crate::live::clock(), captured, requested);
-                m.observed_ppm.store(
-                    drift.observed_ppm.map_or(i64::MIN, |p| p.round() as i64),
-                    Ordering::Relaxed,
-                );
-                m.drift_ppm
-                    .store(drift.ppm.round() as i64, Ordering::Relaxed);
-                println!(
-                    "{}",
-                    serde_json::json!({"progress":{
-                        "capture":captured, "denoise":get(&m.filtered),
-                        "model":get(&m.generated), "output":requested
-                    }})
-                );
+pub use voxdesk_stream::meters::{Meters, power};
+pub fn monitor(meters: &Arc<Meters>) {
+    let weak = Arc::downgrade(meters);
+    thread::spawn(move || {
+        let mut drift = crate::timing::Drift::default();
+        let mut last_gaps = 0;
+        loop {
+            thread::sleep(std::time::Duration::from_millis(500));
+            let Some(m) = weak.upgrade() else { return };
+            let get = |v: &AtomicU64| v.load(Ordering::Relaxed);
+            let captured = get(&m.captured);
+            let requested = get(&m.requested);
+            let gaps = get(&m.capture_gaps);
+            if gaps != last_gaps {
+                drift = crate::timing::Drift::default();
+                last_gaps = gaps;
             }
-        });
-    }
-}
-pub fn power(x: &[f32]) -> f64 {
-    x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64
+            drift.observe(crate::live::clock(), captured, requested);
+            m.observed_ppm.store(
+                drift.observed_ppm.map_or(i64::MIN, |p| p.round() as i64),
+                Ordering::Relaxed,
+            );
+            m.drift_ppm
+                .store(drift.ppm.round() as i64, Ordering::Relaxed);
+            println!(
+                "{}",
+                serde_json::json!({"progress":{
+                    "capture":captured, "denoise":get(&m.filtered),
+                    "model":get(&m.generated), "output":requested
+                }})
+            );
+        }
+    });
 }
 fn db(p: f64) -> f64 {
     10. * p.max(1e-9).log10()

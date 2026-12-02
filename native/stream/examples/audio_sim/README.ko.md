@@ -1,0 +1,54 @@
+# 가상 오디오 시뮬레이터
+
+48 kHz 마이크와 VAC의 독립 시계를 다음 이벤트 시각으로 전진시킨다. 마이크는 원본 위치를 확인할 수 있는 PCM을 만들고, DF3와 VoxLock을 대신하는 작업은 설정된 시간이 지나면 PCM을 전달한다. Windows 엔진과 같은 입력 큐, 출력 링, 재생 및 버퍼링 코드, 과부하 판정, 드리프트 추정기와 샘플 변환기를 사용한다. 같은 버전, 시나리오, 시드로 실행하면 JSON 보고서가 재현된다.
+
+## 실행하기
+
+저장소 루트에서 실행한다. Rust 도구 체인과 Python 3이 필요하다. 기본 시나리오는 가상 시간 10초다.
+
+```sh
+cargo test --locked --manifest-path native/stream/Cargo.toml --lib --example audio_sim
+cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim
+```
+
+추론·장치·IPC 중단을 재현하고, 가상 수신 시각으로 GUI와 같은 watchdog 정책을 재생한다. stdout은 JSON 보고서다. IPC 기록 경로에는 새 파일 이름을 지정한다.
+
+```sh
+cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+  --scenario native/stream/examples/audio_sim/scenarios/interruptions.json \
+  --ipc-trace interruptions.jsonl > interruptions.json
+python3 scripts/replay_audio_watchdog.py interruptions.jsonl
+```
+
+장시간 시험은 분 단위 큐 점유량과 클럭 추정값을 남긴다. 아래 시나리오는 첫 40분 동안 출력 클럭을 −500, −120, +40, +500 ppm으로 바꾸고 이후 기준 속도를 유지한다.
+
+```sh
+cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+  --scenario native/stream/examples/audio_sim/scenarios/clock.json \
+  --seconds 86400 --seed 2026 > clock-24h.json
+```
+
+## 시나리오 편집하기
+
+모든 필드는 선택 사항이다. [장치·추론 중단 예시](scenarios/interruptions.json)와 [클럭 변화 예시](scenarios/clock.json)를 복사해 조정한다.
+
+| JSON 필드 | 의미 |
+|---|---|
+| `seconds`, `seed` | 가상 실행 시간 1~86,400초와 난수 시드. CLI 값이 우선한다. |
+| `gpu`, `buffer_ms` | DirectML 또는 CPU의 관리 모드 정책과 추가 버퍼 0~60 ms. 모델 작업은 두 경우 모두 Fast 8 ms 단위다. |
+| `packet_frames`, `output_period` | 입력에서 순환할 패킷 크기 목록(각 1~4,800프레임), VAC 요청 크기(48~480프레임). |
+| `capture_jitter_us`, `output_jitter_us` | 각 콜백에 더할 무작위 지연의 상한, 최대 30,000 µs. 같은 장치의 콜백 순서를 보존한다. |
+| `inference_us`, `denoise_us` | 8 ms 추론 홉별 균등 분포의 [최소, 최대] 시간과 480프레임 전처리 작업 시간(µs). |
+| `output_ppm`, `clock_changes` | 마이크에 대한 VAC 속도 차이(±500 ppm). 목록에 변경 시각 `at_ms`와 새 `ppm`을 시간순으로 지정한다. |
+| `quiet_ms_per_second` | 매 초 시작 부분의 실제 입력 무음 길이(0~1,000 ms). |
+| `faults` | 각 항목에 `stage`, `at_ms`, `duration_ms`를 지정한다. 단계는 `microphone`, `denoise`, `inference`, `output`, `ipc_drop`, `ipc_delay` 중 하나다. 서로 다른 단계의 장애를 겹칠 수 있다. |
+
+## 결과 읽기
+
+- 매 VAC 콜백에서 PCM을 독립적으로 보관한 게시 데이터와 대조한다. 테스트는 샘플 중복·순서 역전, 공백의 비영(非零) 샘플, 게시한 프레임과 재생·폐기·잔여 프레임 합계의 불일치가 발생하면 실패한다.
+- `verified_frames`는 게시 데이터와 일치한 재생 프레임 수다. `render.starved`는 재생 부족으로 채운 프레임, `render.stale`은 만료되어 폐기한 프레임, `retained_frames`는 종료 시 큐에 남은 프레임이다. 장치 정지로 콜백 요청 자체가 생략된 양은 `missed_output_frames`에 따로 기록한다.
+- `first_post_fault_audio_ms`는 각 장애 종료 후 그 시점 이후에 수집한 PCM이 VAC 콜백에 처음 도달하기까지 걸린 가상 시간이다. 순서는 `faults`와 같고, IPC 장애 또는 종료까지 복구를 관측하지 못한 경우 값은 `null`이다.
+- `minute_windows`의 큐 점유량은 매 분 시점의 프레임 수다. 재생 부족·만료량은 누적값, 최대 지연은 해당 분에 재생한 샘플의 입력 시각부터 VAC 콜백까지의 추정값이다. `terminal`이 설정되면 해당 정책이 실행을 끝낸 시각과 이유를 확인한다. 모델링된 과부하 종료와 재생 부족은 관찰 결과이므로 종료 코드 0과 함께 보고될 수 있다.
+- IPC 기록에는 전송 시각과 전달 예정 시각을 나노초 단위로 저장한다. Python 재생 결과는 현행 watchdog이 처음 내린 판정이다. 입력한 장애의 원인과 비교해 오판을 재현할 수 있다.
+
+이 환경의 범위는 Fast 8 ms 단일 세션의 큐·재생·복구 정책이다. 추론 음질, 모델 내부 지연, Windows 스케줄러와 드라이버, stdout 파이프의 실제 역압, GUI의 자식 프로세스 재시작·종료는 별도 통합 시험 대상이다.

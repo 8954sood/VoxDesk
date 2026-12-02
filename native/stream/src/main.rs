@@ -1,5 +1,5 @@
 mod control;
-mod timing;
+use voxdesk_stream::timing;
 
 #[derive(Debug, Clone, Copy)]
 enum Fault {
