@@ -148,7 +148,7 @@ impl Wire {
     }
 }
 
-fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
+fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
     cfg.validate()?;
     let end = cfg.seconds * SECOND;
     let raw = ArrayQueue::new(RAW_CAPACITY);
@@ -183,8 +183,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut mono = vec![0.; period];
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
+    let trace = cfg.pipeline_trace.as_ref();
     let mut publication = PublicationTiming::default();
-    let mut ready_age = 0;
+    let mut publication_budget = 0;
     let mut pipeline_load = InputLoad::default();
     let mut inference_load = InputLoad::default();
     let mut output_waits = 0;
@@ -198,9 +199,13 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut df_due = NEVER;
     let mut filtered = 0u64;
     let mut df_expected = 0;
+    let mut df_epoch = 0;
+    let mut df_start_frame = 0;
     let mut job: Option<(usize, f64)> = None;
     let mut hop_start = 0;
     let mut hop_budget = GpuHopBudget::default();
+    let mut df_costs = trace.into_iter().flat_map(|t| t.denoise.costs());
+    let mut measured_hops = trace.into_iter().flat_map(|t| t.inference.costs());
     let mut hop_costs = cfg
         .inference_trace_us
         .as_deref()
@@ -208,8 +213,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         .iter()
         .cycle();
     let mut next_hop = |now| {
-        let cost = hop_costs
+        let cost = measured_hops
             .next()
+            .or_else(|| hop_costs.next())
             .map(|&us| u64::from(us))
             .unwrap_or_else(|| {
                 u64::from(cfg.inference_us[0])
@@ -225,7 +231,13 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut carry = VecDeque::<f32>::with_capacity(864);
     let mut hop_source = 0;
     let mut source_end = 0;
-    let mut pending = VecDeque::<(usize, Output)>::new();
+    let mut pending = VecDeque::<(usize, usize, Output)>::new();
+    let initial_input = trace.map_or(384, |t| t.first_input_frames);
+    let initial_output = trace.map_or(384, |t| t.first_output_frames);
+    let mut filter_delay = trace.map_or(0, |t| t.filter_delay_frames);
+    let fir_delay = trace.map_or(0, |t| t.fir_delay_frames);
+    let mut required_input = initial_input + filter_delay;
+    let mut hop_frames = initial_output;
     let mut blocked_since = None;
     let mut overload_seen = false;
     let mut health = 500 * MS;
@@ -233,7 +245,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut generated = 0u64;
     let mut oracle = Oracle::default();
     let mut wire = Wire {
-        writer: trace.map(BufWriter::new),
+        writer: ipc_trace.map(BufWriter::new),
         ..Default::default()
     };
     let mut recovery = vec![None; cfg.faults.len()];
@@ -302,6 +314,11 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         }
         if now == df_due {
             let mut block = df_job.take().unwrap();
+            if block.meta.discontinuous(df_expected, df_epoch) {
+                df_epoch = block.meta.epoch;
+                df_start_frame = block.meta.at;
+            }
+            block.meta.df_start_frame = df_start_frame;
             block.meta.filtered_at = filtered as usize;
             df_expected = block.meta.at + 480;
             filtered += 480;
@@ -311,7 +328,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         if df_job.is_none() {
             if let Some(block) = next_input(&raw, df_expected, true) {
                 df_job = Some(block);
-                df_due = cfg.completion(Stage::Denoise, now, u64::from(cfg.denoise_us) * 1000);
+                let cost = df_costs.next().copied().unwrap_or(cfg.denoise_us);
+                df_due = cfg.completion(Stage::Denoise, now, u64::from(cost) * 1000);
             }
         }
         if now == inference_due {
@@ -322,7 +340,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     stopped_at = now;
                     break;
                 }
-                let mut hop = [0.; 384];
+                let mut samples = [0.; MAX_OUTPUT];
+                let hop = &mut samples[..hop_frames];
                 for (i, v) in hop.iter_mut().enumerate() {
                     *v = carry.pop_front().unwrap();
                     ensure!(
@@ -332,28 +351,32 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     );
                 }
                 let mut out = Output {
-                    first: block_first + (hop_source as f64 - block_at as f64) / 48000.,
-                    len: 384,
+                    first: block_first
+                        + (hop_source as f64 - block_at as f64 - fir_delay as f64) / 48000.,
+                    len: hop_frames,
                     pcm: [0.; MAX_OUTPUT + 1],
                 };
                 let correction = drift.ppm.round();
-                converter.convert(&hop, correction, &mut out);
-                pending.push_back((hop_source, out));
-                hop_source += 384;
+                converter.convert(hop, correction, &mut out);
+                pending.push_back((hop_source, hop_frames, out));
+                hop_source += hop_frames;
+                hop_frames = 384;
+                required_input =
+                    hop_frames + filter_delay + trace.map_or(0, |t| t.lookahead_frames);
             }
             while !tx.is_full() && !pending.is_empty() {
-                let (start, block) = pending.pop_front().unwrap();
+                let (start, source_frames, block) = pending.pop_front().unwrap();
                 ensure!(start >= source_end, "overlapping source hops");
-                source_end = start + 384;
-                oracle.submit(&block, start);
+                source_end = start + source_frames;
+                oracle.submit(&block, start, source_frames);
                 let first = block.first;
                 tx.push(block).ok().context("unexpected full output ring")?;
-                ready_age = publication.observe(seconds, first);
-                generated += 384;
+                publication_budget = publication.observe(seconds, first);
+                generated += source_frames as u64;
                 blocked_since = None;
             }
             if pending.is_empty() {
-                if carry.len() >= 384 {
+                if carry.len() >= required_input {
                     hop_start = now;
                     inference_due = next_hop(now);
                 } else {
@@ -383,6 +406,11 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     resets += 1;
                     carry.clear();
                     hop_source = block.meta.at;
+                    let since_df_reset = block.meta.at - block.meta.df_start_frame;
+                    filter_delay =
+                        trace.map_or(0, |t| t.filter_delay_frames.saturating_sub(since_df_reset));
+                    hop_frames = initial_output;
+                    required_input = initial_input + filter_delay;
                     converter = ClockConverter::default();
                 }
                 processed += 480;
@@ -405,9 +433,11 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     break;
                 }
                 carry.extend(block.samples);
-                hop_start = now;
-                inference_due = next_hop(now);
-                job = Some((block.meta.at, block.first));
+                if carry.len() >= required_input {
+                    hop_start = now;
+                    inference_due = next_hop(now);
+                    job = Some((block.meta.at, block.first));
+                }
                 if last_status.is_none_or(|at| now - at >= 100 * MS) {
                     wire.send(cfg, now, false, || json!({"state":"running"}))?;
                     last_status = Some(now);
@@ -469,7 +499,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 (render.report.callback_age_us * 48 / 1000) as usize,
                 PublicationTiming::target_age(
                     render.report.reserve_target,
-                    ready_age,
+                    publication_budget,
                     cfg.output_period,
                 ),
             );
@@ -522,11 +552,11 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     // Conservative loss bound includes silent input too. Starvation is
     // budgeted separately because a late voiced frame may still be played.
     // Count source-rate frames still owned by the pipeline at the cutoff.
-    // A converted hop waiting for publication still owns exactly 384 source frames.
+    // A converted hop keeps ownership of its original source frames until publication.
     let in_flight = offset
         + 480 * (raw.len() + usize::from(df_job.is_some()) + denoised.len())
         + carry.len()
-        + pending.len() * 384;
+        + pending.iter().map(|(_, frames, _)| frames).sum::<usize>();
     let unpublished = source
         .checked_sub(generated as usize + in_flight)
         .context("published and pending frames exceed source timeline")?;
@@ -566,10 +596,11 @@ fn main() -> Result<()> {
     let mut buffer_ms = None;
     let mut trace = None;
     let mut inference_trace = None;
+    let mut pipeline_trace = None;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!(
-                "audio_sim [--scenario FILE.json] [--seconds 1..86400] [--seed N] [--buffer-ms 0..60] [--ipc-trace FILE.jsonl] [--inference-trace FILE.json]"
+                "audio_sim [--scenario FILE.json] [--seconds 1..86400] [--seed N] [--buffer-ms 0..60] [--ipc-trace FILE.jsonl] [--inference-trace FILE.json | --pipeline-trace FILE.json]"
             );
             return Ok(());
         }
@@ -581,6 +612,7 @@ fn main() -> Result<()> {
             "--buffer-ms" => buffer_ms = Some(value.parse()?),
             "--ipc-trace" => trace = Some(value),
             "--inference-trace" => inference_trace = Some(value),
+            "--pipeline-trace" => pipeline_trace = Some(value),
             _ => bail!("unknown option {arg}"),
         }
     }
@@ -599,6 +631,9 @@ fn main() -> Result<()> {
     }
     if let Some(path) = inference_trace {
         cfg.inference_trace_us = Some(serde_json::from_reader(File::open(path)?)?);
+    }
+    if let Some(path) = pipeline_trace {
+        cfg.pipeline_trace = Some(serde_json::from_reader(File::open(path)?)?);
     }
     cfg.validate()?;
     let output = trace
@@ -675,6 +710,50 @@ mod tests {
                     && r["verified_frames"].as_u64().unwrap() > 48000
             );
         }
+    }
+
+    #[test]
+    fn dual_stage_replay_accounts_for_startup_and_filter_work() {
+        let mut cfg = Scenario {
+            seconds: 1,
+            pipeline_trace: Some(PipelineTrace {
+                denoise: StageTrace {
+                    startup_us: vec![],
+                    steady_us: vec![1000],
+                },
+                inference: StageTrace {
+                    startup_us: vec![],
+                    steady_us: vec![3500],
+                },
+                first_input_frames: 769,
+                first_output_frames: 552,
+                lookahead_frames: 214,
+                filter_delay_frames: 216,
+                fir_delay_frames: 62,
+            }),
+            ..Default::default()
+        };
+        let clean = simulate(&cfg, None).unwrap();
+        // By the last completed (990 ms) input, the native processor has
+        // emitted a 552-frame first block and 121 regular 384-frame hops.
+        assert_eq!(clean["model_frames"], 552 + 121 * 384);
+        cfg.pipeline_trace.as_mut().unwrap().denoise.steady_us = vec![500, 25000];
+        let slow = simulate(&cfg, None).unwrap();
+        assert!(slow["model_frames"].as_u64() < clean["model_frames"].as_u64());
+        cfg.pipeline_trace
+            .as_mut()
+            .unwrap()
+            .denoise
+            .steady_us
+            .clear();
+        assert!(cfg.validate().is_err());
+        cfg.pipeline_trace
+            .as_mut()
+            .unwrap()
+            .denoise
+            .steady_us
+            .push(0);
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

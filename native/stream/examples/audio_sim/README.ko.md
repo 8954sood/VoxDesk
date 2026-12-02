@@ -45,6 +45,26 @@ done
 
 `cpu-int8-2t-bounded`와 `cpu-int8-3t-bounded`는 최신 CPU 설정에서 24초씩 3회 측정한 8,997홉 기록이다. `cpu-int8-2t-burst`는 연속 지연을 재현한 별도 4,497홉 기록이다. 기존 4,497홉 및 1,497홉 기록도 같은 품질 기준으로 실행한다. [전후 실측 및 지연 지표](../../../../TESTING.ko.md)
 
+### DeepFilterNet3와 VoxLock을 함께 켠 실측 재생
+
+저지연 DeepFilterNet3의 10 ms 블록 처리 시간과 CPU INT8 VoxLock의 8 ms 홉 처리 시간을 같은 실행에서 기록했다. 다음 명령은 두 작업자를 독립적으로 진행하면서 제품의 입력 큐와 출력 버퍼를 거쳐 가상 VAC 콜백까지 검증한다.
+
+```sh
+scenarios=native/stream/examples/audio_sim/scenarios
+mkdir -p build/audio-sim
+for threads in 2 3; do
+  for buffer in 0 10; do
+    cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+      --scenario "$scenarios/irregular-day.json" --seconds 86400 --seed 2026 --buffer-ms "$buffer" \
+      --pipeline-trace "$scenarios/df3-voxlock-${threads}t.json" > "build/audio-sim/dual-${threads}t-${buffer}ms.json"
+  done
+done
+```
+
+각 기록의 `denoise`와 `inference`는 초기 구간(`startup_us`)을 한 번 읽은 뒤 세 회차의 연속 실측 구간(`steady_us`)을 순서대로 반복한다. 전처리는 480샘플마다, 화자 분리는 출력 홉마다 하나를 소비한다. 장애 중에는 각 작업자가 실제로 시작할 때 기록이 진행된다.
+
+`first_input_frames`와 `first_output_frames`는 필터 지연을 제외한 첫 출력에 필요한 입력량과 그 출력 길이다. `lookahead_frames`는 이후 384프레임 홉을 내보낼 때 추가로 필요한 입력량이다. 필터 재시작 시에는 `filter_delay_frames`를 다시 반영하고, 출력 시각에는 실시간 엔진과 같은 `fir_delay_frames`를 적용한다. 이 값들의 단위는 모두 48 kHz 입력 프레임이다. 실제 두 모델에서 첫 출력 552프레임과 두 번째 출력 384프레임은 각각 985번째, 1,366번째 입력 샘플에서 준비됐다. [측정 조건과 결과](../../../../TESTING.ko.md)
+
 ## 시나리오 편집하기
 
 모든 필드는 선택 사항이다. [장치·추론 중단 예시](scenarios/interruptions.json)와 [클럭 변화 예시](scenarios/clock.json)를 복사해 조정한다.
@@ -59,6 +79,7 @@ done
 | `capture_jitter_us`, `output_jitter_us` | 각 콜백에 더할 무작위 지연의 상한, 최대 30,000 µs. 같은 장치의 콜백 순서를 보존한다. |
 | `inference_us`, `denoise_us` | 8 ms 추론 홉별 균등 분포의 [최소, 최대] 시간과 480프레임 전처리 작업 시간(µs). |
 | `inference_trace_us` | 양의 정수로 된 홉별 추론 시간 배열(µs). 지정하면 `inference_us` 대신 사용한다. CLI의 `--inference-trace`와 `--buffer-ms`로 기록과 버퍼를 바꿀 수 있다. |
+| `pipeline_trace` | 두 모델을 함께 켠 전처리·화자 분리 시간과 출력 준비에 필요한 프레임 수. `--pipeline-trace`로 측정 파일을 지정하며, 홉 전용 기록과는 하나만 선택한다. |
 | `output_ppm`, `clock_changes` | 마이크에 대한 VAC 속도 차이(±500 ppm). 목록에 변경 시각 `at_ms`와 새 `ppm`을 시간순으로 지정한다. |
 | `quiet_ms_per_second` | 매 초 시작 부분의 실제 입력 무음 길이(0~1,000 ms). |
 | `faults` | 각 항목에 `stage`, `at_ms`, `duration_ms`를 지정한다. 단계는 `microphone`, `denoise`, `inference`, `output`, `ipc_drop`, `ipc_delay` 중 하나다. 서로 다른 단계의 장애를 겹칠 수 있다. |
