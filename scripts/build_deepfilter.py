@@ -26,7 +26,6 @@ def main():
         subprocess.run(["git", "apply", "--unidiff-zero", "--ignore-space-change", str(native / "time.patch")], cwd=src, check=True)
         subprocess.run(["git", "apply", "--ignore-space-change", str(native / "external-model.patch")], cwd=src, check=True)
         subprocess.run(["git", "apply", "--unidiff-zero", "--ignore-space-change", str(native / "short-synthesis.patch")], cwd=src, check=True)
-        subprocess.run(["git", "apply", "--unidiff-zero", "--ignore-space-change", str(native / "stream-buffers.patch")], cwd=src, check=True)
         shutil.copyfile(native / "capi.rs", src / "libDF/src/capi.rs")
         target = build / "deepfilter-target"
         subprocess.run(["cargo", "rustc", "--locked", "--target-dir", str(target), "-p", "deep_filter",

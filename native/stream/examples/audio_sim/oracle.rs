@@ -7,7 +7,6 @@ struct Submission {
     start: usize,
     block: Output,
     source: usize,
-    source_frames: usize,
 }
 #[derive(Default)]
 pub struct Oracle {
@@ -19,11 +18,10 @@ pub struct Oracle {
     pub checked: usize,
 }
 impl Oracle {
-    pub fn submit(&mut self, block: &Output, source: usize, source_frames: usize) {
+    pub fn submit(&mut self, block: &Output, source: usize) {
         self.queued.push_back(Submission {
             start: self.submitted,
             source,
-            source_frames,
             block: Output {
                 first: block.first,
                 len: block.len,
@@ -77,7 +75,8 @@ impl Oracle {
             let age_ms = (now - b.block.first - pos as f64 / 48000.) * 1000.;
             self.max_age_ms = self.max_age_ms.max(age_ms);
             self.window_age_ms = self.window_age_ms.max(age_ms);
-            observed(b.source + (pos + len - 1) * b.source_frames / b.block.len);
+            // Map the converted block back onto its 384 source frames.
+            observed(b.source + (pos + len - 1) * 384 / b.block.len);
             self.last_end = id + len;
             self.checked += len;
             out = at - start + len;
@@ -116,7 +115,6 @@ mod tests {
                 pcm,
             },
             0,
-            2,
         );
         assert!(oracle.verify(&[0.7], 0, &[(0, 0, 1)], 0., |_| {}).is_err());
         oracle.verify(&[0.25], 0, &[(0, 0, 1)], 0., |_| {}).unwrap();

@@ -5,11 +5,6 @@ from pathlib import Path
 import shutil
 import subprocess
 
-if __package__:
-    from . import cpu_runtime
-else:
-    import cpu_runtime
-
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "native" / "stream" / "Cargo.toml"
 
@@ -37,7 +32,6 @@ def main():
                 raise ValueError(f"Missing license text for {pkg['name']}")
             for file in notices:
                 out.write(file.read_text(encoding="utf-8") + "\n")
-    cpu_runtime.install(args.out / "onnxruntime-cpu", ROOT / "build" / "wheels")
     shutil.copy2(args.target_dir / "release" / "voxdesk-stream.exe", args.out / "voxdesk-stream.exe")
 
 

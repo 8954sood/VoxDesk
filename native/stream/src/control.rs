@@ -17,7 +17,7 @@ use voxdesk_stream::{
 };
 
 pub use voxdesk_stream::meters::{Meters, power};
-fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>, output_period: u32) {
+fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>) {
     let weak = Arc::downgrade(meters);
     thread::spawn(move || {
         let mut drift = crate::timing::Drift::default();
@@ -37,12 +37,8 @@ fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>, output_
                 crate::live::clock(),
                 captured,
                 requested,
-                (get(&m.latency_us) * 48 / 1000) as usize,
-                crate::timing::PublicationTiming::target_age(
-                    get(&m.reserve_target) as usize,
-                    get(&m.publication_budget_frames) as usize,
-                    output_period,
-                ),
+                get(&m.published).saturating_sub(get(&m.consumed)) as usize,
+                get(&m.reserve_target) as usize + 768,
             );
             m.observed_ppm.store(
                 drift.observed_ppm.map_or(i64::MIN, |p| p.round() as i64),
@@ -145,9 +141,9 @@ impl Control {
             max_processor_us: 0,
         }
     }
-    pub fn start_monitor(&mut self, output_period: u32) {
+    pub fn start_monitor(&mut self) {
         let progress = Arc::new(Latest::default());
-        monitor(&self.meters, progress.clone(), output_period);
+        monitor(&self.meters, progress.clone());
         let weak = Arc::downgrade(&self.meters);
         let status = self.status.clone();
         let replies = self.replies.take().expect("one writer per session");

@@ -90,13 +90,7 @@ struct Separator {
 }
 impl Separator {
     fn new(c: &Config) -> Result<Self> {
-        let spin_during_run = !c.gpu
-            && matches!(c.threads, 2 | 3)
-            && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8");
-        // The DirectML build uses ORT 1.24. The separate CPU build supports a
-        // bounded spin before helpers sleep between parallel operators.
-        let bounded_spin = c.cpu_ort_library.as_ref().filter(|_| spin_during_run);
-        let env = ort::init_from(bounded_spin.unwrap_or(&c.ort_library))?
+        let env = ort::init_from(&c.ort_library)?
             .with_telemetry(false)
             .build()?;
         let err =
@@ -107,48 +101,35 @@ impl Separator {
                 .map_err(err)?
                 .with_inter_threads(1)
                 .map_err(err)?
+                .with_config_entry("session.intra_op.allow_spinning", "0")
+                .map_err(err)?
                 .with_config_entry("session.inter_op.allow_spinning", "0")
                 .map_err(err)
         };
-        let mut encoder = builder()?
-            .with_config_entry("session.intra_op.allow_spinning", "0")
-            .map_err(err)?
-            .commit_from_file(&c.enroll)?;
+        let mut encoder = builder()?.commit_from_file(&c.enroll)?;
         let voice = floats(&c.reference)?;
         ensure!(voice.len() == 48000, "Expected a three-second enrollment");
         let sample = Tensor::from_array(([1, 48000], voice))?;
         let features = encoder.run(ort::inputs!["enroll"=>sample])?;
         let mut options = builder()?.with_dimension_override("S", 512).map_err(err)?;
-        // Keep the helper ready between operators, then park it between audio hops.
-        options = options
-            .with_config_entry(
-                "session.intra_op.allow_spinning",
-                if spin_during_run { "1" } else { "0" },
-            )
-            .map_err(err)?;
-        if spin_during_run {
-            options = options
-                .with_config_entry("session.force_spinning_stop", "1")
-                .map_err(err)?;
-        }
-        if bounded_spin.is_some() {
-            // Leave CPU time for the concurrent 10 ms DeepFilterNet worker.
-            let concurrent_denoise = c.live.is_some() && c.denoise;
-            let spin_us = if c.threads == 3 && !concurrent_denoise {
-                "100"
-            } else {
-                "50"
-            };
-            options = options
-                .with_config_entry("session.intra_op.spin_duration_us", spin_us)
-                .map_err(err)?
-                .with_config_entry("session.intra_op.spin_backoff_max", "8")
-                .map_err(err)?;
-        }
         if !c.gpu && c.live.is_some() {
             options = options
                 .with_thread_manager(crate::scheduling::AudioWorkers)
                 .map_err(err)?;
+            if c.threads == 3
+                && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8")
+                && c.live
+                    .as_ref()
+                    .is_some_and(|s| s.chunk_ms == 8 && s.buffer_ms == 0)
+                && c.denoise
+                && c.df_advance != 0
+            {
+                options = options
+                    .with_config_entry("session.intra_op.allow_spinning", "1")
+                    .map_err(err)?
+                    .with_config_entry("session.force_spinning_stop", "1")
+                    .map_err(err)?;
+            }
         }
         if c.gpu {
             options = options
@@ -195,15 +176,12 @@ impl Separator {
             zeros,
             waveform,
         };
-        // Enrollment prewarm already runs the kernels before the endpoints start.
-        // File processing can initialize them on its first real frame.
-        if c.live.is_some() && !c.prewarm {
-            for _ in 0..12 {
-                separator.run(&[0.; 512], &mut [0.; 512])?;
-            }
-            for key in ["h", "c"] {
-                separator.bindings[separator.current].bind_input(key, &separator.zeros)?;
-            }
+        // First-run kernel setup must finish before either endpoint starts.
+        for _ in 0..12 {
+            separator.run(&[0.; 512], &mut [0.; 512])?;
+        }
+        for key in ["h", "c"] {
+            separator.bindings[separator.current].bind_input(key, &separator.zeros)?;
         }
         Ok(separator)
     }
@@ -489,15 +467,6 @@ impl Processor {
     pub fn process(
         &mut self,
         denoised: &[f32; 480],
-        emit: impl FnMut(&[f32]) -> Result<()>,
-    ) -> Result<()> {
-        self.process_until_gap(denoised, || false, emit)
-    }
-
-    pub fn process_until_gap(
-        &mut self,
-        denoised: &[f32; 480],
-        superseded: impl Fn() -> bool,
         mut emit: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
         let skip = self.skip.min(denoised.len());
@@ -567,10 +536,6 @@ impl Processor {
                         self.first = false;
                         self.window[384] = y;
                         self.filled = 385;
-                    }
-                    if superseded() {
-                        // The next block necessarily restarts the recurrent model.
-                        return Ok(());
                     }
                 }
             }

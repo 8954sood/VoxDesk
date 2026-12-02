@@ -28,42 +28,6 @@ impl Fault {
     }
 }
 
-/// Play the startup prefix once, then loop the entire steady-state recording.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StageTrace {
-    pub startup_us: Vec<u32>,
-    pub steady_us: Vec<u32>,
-}
-
-impl StageTrace {
-    pub fn costs(&self) -> impl Iterator<Item = &u32> {
-        self.startup_us.iter().chain(self.steady_us.iter().cycle())
-    }
-
-    fn valid(&self) -> bool {
-        !self.steady_us.is_empty()
-            && self
-                .startup_us
-                .iter()
-                .chain(&self.steady_us)
-                .all(|&us| us > 0)
-    }
-}
-
-/// Measured input requirements are in 48 kHz source frames, before filter delay.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PipelineTrace {
-    pub denoise: StageTrace,
-    pub inference: StageTrace,
-    pub first_input_frames: usize,
-    pub first_output_frames: usize,
-    pub lookahead_frames: usize,
-    pub filter_delay_frames: usize,
-    pub fir_delay_frames: usize,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scenario {
@@ -78,11 +42,7 @@ pub struct Scenario {
     pub capture_jitter_us: u32,
     pub output_jitter_us: u32,
     pub inference_us: [u32; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inference_trace_us: Option<Vec<u32>>,
     pub denoise_us: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pipeline_trace: Option<PipelineTrace>,
     pub output_ppm: i32,
     pub clock_changes: Vec<ClockChange>,
     pub quiet_ms_per_second: usize,
@@ -119,9 +79,7 @@ impl Default for Scenario {
             capture_jitter_us: 0,
             output_jitter_us: 0,
             inference_us: [3000, 3000],
-            inference_trace_us: None,
             denoise_us: 500,
-            pipeline_trace: None,
             output_ppm: 0,
             clock_changes: vec![],
             quiet_ms_per_second: 0,
@@ -164,33 +122,9 @@ impl Scenario {
             "invalid processing cost"
         );
         ensure!(
-            self.inference_trace_us
-                .as_ref()
-                .is_none_or(|trace| !trace.is_empty() && trace.iter().all(|&micros| micros > 0)),
-            "inference trace must contain positive hop durations in microseconds"
-        );
-        ensure!(
             self.quiet_ms_per_second <= 1000 && self.output_ppm.unsigned_abs() <= 500,
             "invalid quiet interval or clock rate"
         );
-        if let Some(t) = &self.pipeline_trace {
-            ensure!(
-                self.inference_trace_us.is_none(),
-                "choose one inference or pipeline trace"
-            );
-            ensure!(
-                t.denoise.valid() && t.inference.valid(),
-                "pipeline trace must contain positive durations for both stages"
-            );
-            ensure!(
-                (1..=voxdesk_stream::audio::MAX_OUTPUT).contains(&t.first_output_frames)
-                    && (t.first_output_frames..=4800).contains(&t.first_input_frames)
-                    && t.lookahead_frames <= 4800
-                    && t.filter_delay_frames <= 4800
-                    && t.fir_delay_frames <= 4800,
-                "invalid pipeline frame counts"
-            );
-        }
         if let Some(q) = &self.quality {
             ensure!(
                 q.max_age_ms.is_finite()

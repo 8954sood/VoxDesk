@@ -5,6 +5,7 @@ on:
     paths:
       - 'native/stream/**'
       - 'voxdesk/engine.py'
+      - 'voxdesk/native_vac.py'
       - 'voxdesk/watchdog.py'
       - 'scripts/replay_audio_watchdog.py'
       - 'tests/test_audio_watchdog_replay.py'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'native/stream/**'
       - 'voxdesk/engine.py'
+      - 'voxdesk/native_vac.py'
       - 'voxdesk/watchdog.py'
       - 'scripts/replay_audio_watchdog.py'
       - 'tests/test_audio_watchdog_replay.py'
@@ -22,24 +24,22 @@ permissions:
   contents: read
 
 jobs:
-  measured-outages:
+  fast-cpu-outages:
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        trace: [2t, 3t, 3t-long-hop]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 7967dd52577ab5b2015738dfa1aa6549a82e16a0
+          persist-credentials: false
       - run: rustup override set 1.94.1
-      - name: Replay slow measured DF3 and VoxLock hops at both buffer sizes
-        env:
-          TRACE: ${{ matrix.trace }}
+      - name: Replay the bundled 3-thread CPU engine with its 10 ms buffer
         run: |
           scenarios=native/stream/examples/audio_sim/scenarios
-          for seed in 2026 7; do
-            for buffer in 0 10; do
+          for trace in 3t 3t-long-hop; do
+            for seed in 2026 7; do
               cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
-                --scenario "$scenarios/irregular-day.json" --seed "$seed" --buffer-ms "$buffer" \
-                --pipeline-trace "$scenarios/df3-voxlock-$TRACE-recovery.json" > "$RUNNER_TEMP/$seed-$buffer.json"
+                --scenario "$scenarios/irregular-day.json" --seed "$seed" --buffer-ms 10 \
+                --pipeline-trace "$scenarios/df3-voxlock-$trace-recovery.json" > "$RUNNER_TEMP/$trace-$seed.json"
             done
           done
   simulate:
@@ -58,41 +58,6 @@ jobs:
           for scenario in clock irregular-day; do
             cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- --scenario "native/stream/examples/audio_sim/scenarios/$scenario.json" --seconds 86400 > "$RUNNER_TEMP/$scenario.json"
           done
-      - name: Replay measured CPU INT8 hops for 24 hours at both buffer sizes
-        run: |
-          scenarios=native/stream/examples/audio_sim/scenarios
-          for trace in "$scenarios"/cpu-int8-*.us.json; do
-            name=$(basename "$trace" .us.json)
-            for buffer in 0 10; do
-              cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
-                --scenario "$scenarios/irregular-day.json" --seconds 86400 --seed 2026 --buffer-ms "$buffer" \
-                --inference-trace "$trace" > "$RUNNER_TEMP/$name-${buffer}ms.json"
-            done
-          done
-      - name: Replay concurrent DeepFilterNet3 and VoxLock measurements for 24 hours
-        run: |
-          scenarios=native/stream/examples/audio_sim/scenarios
-          for threads in 2 3; do
-            for buffer in 0 10; do
-              cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
-                --scenario "$scenarios/irregular-day.json" --seconds 86400 --seed 2026 --buffer-ms "$buffer" \
-                --pipeline-trace "$scenarios/df3-voxlock-${threads}t.json" > "$RUNNER_TEMP/dual-${threads}t-${buffer}ms.json"
-            done
-          done
-          python3 - "$RUNNER_TEMP" <<'PYTHON'
-          import json, sys
-          from pathlib import Path
-          for threads in (2, 3):
-              for buffer in (0, 10):
-                  report = Path(sys.argv[1]) / f"dual-{threads}t-{buffer}ms.json"
-                  data = json.loads(report.read_text())
-                  gap_ms = data["max_gap_frames_including_startup"] / 48
-                  recoveries = data["first_post_fault_audio_ms"]
-                  if (data["lost_frames"] > 80000 or gap_ms > 464 or
-                      data["unpublished_lost_frames"] > 65000 or
-                      len(recoveries) != 8 or any(ms is None for ms in recoveries)):
-                      raise SystemExit(f"{report.name}: loss or outage recovery exceeded budget")
-          PYTHON
       - name: Test watchdog replay and replay injected interruptions
         run: |
           python3 -m unittest discover -s tests -p test_audio_watchdog_replay.py

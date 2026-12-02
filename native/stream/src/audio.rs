@@ -6,13 +6,10 @@ use rtrb::Consumer;
 use serde::Serialize;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 pub const OUTPUT_CAPACITY: usize = 20;
-pub(crate) const FAST_AGE_LIMIT_FRAMES: usize = 4776;
-const MIN_RECOVERY_AGE: f64 = 0.045;
 pub struct PlaybackConfig {
-    pub recovery: RecoveryPolicy,
     pub period: u32,
     pub buffer_ms: usize,
     pub chunk_ms: usize,
@@ -66,89 +63,11 @@ pub fn publish_input(queue: &ArrayQueue<Input>, block: Input, recover: bool) -> 
     Ok(())
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RecoveryPolicy {
-    Standard,
-    LowLatencyCpu,
-}
-
-impl RecoveryPolicy {
-    pub fn for_cpu_filter(chunk_ms: usize, filter_delay: Option<usize>) -> Self {
-        if chunk_ms == 8 && filter_delay.is_some_and(|frames| frames <= 480) {
-            Self::LowLatencyCpu
-        } else {
-            Self::Standard
-        }
-    }
-
-    fn quiet_recovery_hops(self) -> usize {
-        match self {
-            Self::Standard => 2,
-            // Wait until 80 ms of later hops are queued before shortening silence.
-            Self::LowLatencyCpu => 10,
-        }
-    }
-}
-/// A producer eviction invalidates any further hops from the old input segment.
-/// The separator still publishes the result of a hop that has already finished.
-pub struct FilteredInputQueue {
-    blocks: ArrayQueue<Input>,
-    policy: RecoveryPolicy,
-    evicted_end: AtomicUsize,
-}
-
-impl FilteredInputQueue {
-    pub fn new(policy: RecoveryPolicy) -> Self {
-        Self {
-            blocks: ArrayQueue::new(DENOISED_CAPACITY),
-            policy,
-            evicted_end: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn publish(&self, block: Input, recover: bool) -> Result<()> {
-        if !recover || self.policy == RecoveryPolicy::Standard {
-            return publish_input(&self.blocks, block, recover);
-        }
-        if let Some(old) = self.blocks.force_push(block) {
-            self.evicted_end.store(old.meta.at + 480, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    pub fn len(&self) -> usize {
-        self.blocks.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
-    }
-
-    pub fn superseded(&self, next_expected: usize) -> bool {
-        self.policy == RecoveryPolicy::LowLatencyCpu
-            && self.evicted_end.load(Ordering::Relaxed) > next_expected
-    }
-
-    pub fn next(&self, expected: usize, recover: bool) -> Option<Input> {
-        // Keep prefiltered audio available for a bounded catch-up burst.
-        let keep = if self.policy == RecoveryPolicy::LowLatencyCpu {
-            7
-        } else {
-            3
-        };
-        take_input(&self.blocks, expected, recover, keep)
-    }
-}
-
-fn take_input(
-    queue: &ArrayQueue<Input>,
-    expected: usize,
-    recover: bool,
-    keep: usize,
-) -> Option<Input> {
+pub fn next_input(queue: &ArrayQueue<Input>, expected: usize, recover: bool) -> Option<Input> {
     let mut block = queue.pop()?;
     if recover && block.meta.at != expected {
-        let skip = queue.len().saturating_sub(keep - 1);
+        // Keep this and two newer 10 ms blocks at most. Do not wait for input.
+        let skip = queue.len().saturating_sub(2);
         for _ in 0..skip {
             if let Some(newer) = queue.pop() {
                 block = newer;
@@ -156,10 +75,6 @@ fn take_input(
         }
     }
     Some(block)
-}
-
-pub fn next_input(queue: &ArrayQueue<Input>, expected: usize, recover: bool) -> Option<Input> {
-    take_input(queue, expected, recover, 3)
 }
 
 #[derive(Default, Serialize)]
@@ -176,8 +91,6 @@ pub struct Playout {
     pub priming: usize,
     pub ending: usize,
     pub peak_queued: usize,
-    #[serde(skip)]
-    pub callback_age_us: u64,
     pub recovered_quiet: usize,
     pub matched_silence: usize,
     pub buffered_frames: usize,
@@ -207,9 +120,6 @@ pub struct Render {
     prefill: usize,
     reserve: Reserve,
     age_limit: f64,
-    recovery_age: f64,
-    quiet_recovery_hops: usize,
-    steady_grace_frames: usize,
     last_callback: Option<f64>,
     rx: Consumer<Output>,
     partial: Option<Output>,
@@ -249,14 +159,7 @@ impl Render {
                 ..Default::default()
             },
             last_callback: None,
-            recovery_age: MIN_RECOVERY_AGE,
-            quiet_recovery_hops: settings.recovery.quiet_recovery_hops(),
-            steady_grace_frames: if settings.recovery == RecoveryPolicy::LowLatencyCpu {
-                3 * settings.period as usize
-            } else {
-                0
-            },
-            age_limit: FAST_AGE_LIMIT_FRAMES as f64 / 48000.
+            age_limit: 0.0995
                 + (settings.buffer_ms + settings.chunk_ms.saturating_sub(8)) as f64 / 1000.,
             finished,
             rx: output,
@@ -394,15 +297,11 @@ impl Render {
             // Checking the full hop keeps short consonants and within-word zero crossings intact.
             if self.missing > 0
                 && repair_budget > 0
-                && self.rx.slots() >= self.quiet_recovery_hops
-                && age > self.recovery_age
+                && self.rx.slots() >= 2
+                && age > 0.045
                 && self.quiet_frames >= 2880
             {
-                let excess = ((age - self.recovery_age) * 48000.) as usize;
-                let trim = (block.len - self.pos)
-                    .min(self.missing)
-                    .min(repair_budget)
-                    .min(excess);
+                let trim = (block.len - self.pos).min(self.missing).min(repair_budget);
                 age -= trim as f64 / 48000.;
                 self.missing -= trim;
                 self.pos += trim;
@@ -416,10 +315,7 @@ impl Render {
             }
             // Allow late speech to use only the time already lost to an actual underrun.
             // A separate hard limit still bounds stale output after prolonged loss of service.
-            // Allow the controller and the device callbacks to straddle the
-            // steady target. A long underrun already grants its own grace.
-            let grace_frames = self.missing.min(9600).max(self.steady_grace_frames);
-            let deadline = self.age_limit + grace_frames as f64 / 48000.;
+            let deadline = self.age_limit + self.missing.min(9600) as f64 / 48000.;
             let late = age - deadline;
             let grace = self.ready && delayed && late <= frames.min(240) as f64 / 48000.;
             if late > 0. && !grace {
@@ -456,13 +352,13 @@ impl Render {
                     self.report.matched_silence += matched;
                 }
             }
-            if n == padding {
-                self.report.callback_age_us =
-                    ((age + padding as f64 / 48000.).max(0.) * 1e6) as u64;
-                if let Some(m) = &self.meters {
-                    m.latency_us
-                        .store(self.report.callback_age_us, Ordering::Relaxed);
-                }
+            if n == padding
+                && let Some(m) = &self.meters
+            {
+                m.latency_us.store(
+                    ((age + padding as f64 / 48000.).max(0.) * 1e6) as u64,
+                    Ordering::Relaxed,
+                );
             }
             self.ready = true;
             let take = (frames - n).min(block.len - self.pos);
@@ -514,12 +410,6 @@ impl Render {
             let previous = self.gap_frames;
             self.gap_frames += frames - n;
             if self.gap_frames >= 960 {
-                // The latency already present before the outage was serving
-                // normal publication jitter. Only the extra delay is repayable.
-                if previous < 960 && self.missing == 0 {
-                    self.recovery_age = (self.report.callback_age_us as f64 / 1e6)
-                        .clamp(MIN_RECOVERY_AGE, self.age_limit);
-                }
                 let lost = if previous < 960 {
                     self.gap_frames
                 } else {
@@ -588,9 +478,6 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
-            recovery_age: MIN_RECOVERY_AGE,
-            quiet_recovery_hops: 2,
-            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -654,9 +541,6 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
-            recovery_age: MIN_RECOVERY_AGE,
-            quiet_recovery_hops: 2,
-            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -703,9 +587,6 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
-            recovery_age: MIN_RECOVERY_AGE,
-            quiet_recovery_hops: 2,
-            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -721,33 +602,6 @@ mod tests {
             trace: None,
             max_trace: 0,
         }
-    }
-
-    #[test]
-    fn quiet_recovery_retains_the_playout_margin_from_before_a_long_gap() {
-        let (mut tx, rx) = RingBuffer::new(8);
-        let mut state = running_fast_render(rx);
-        state.report.callback_age_us = 75000;
-        let mut dst = [0.; 240];
-        for step in 0..4 {
-            state.fill_at(&mut dst, 1, false, 1. + step as f64 * 0.005);
-        }
-        assert_eq!(state.missing, 960);
-        state.quiet_frames = 2880;
-        let now = 1.020;
-        // The returning silence is just half a millisecond above the old delay.
-        for hop in 0..4 {
-            tx.push(Output {
-                first: now + 0.005 - 0.0755 + hop as f64 * 0.008,
-                len: 384,
-                pcm: [0.; MAX_OUTPUT + 1],
-            })
-            .ok()
-            .unwrap();
-        }
-        state.fill_at(&mut dst, 1, false, now);
-        assert!((23..=24).contains(&state.report.recovered_quiet));
-        assert_eq!(state.report.starved, 960);
     }
 
     #[test]
@@ -813,67 +667,6 @@ mod tests {
             assert_eq!(next_input(&q, expected, true).unwrap().meta.at, i * 480);
         }
         assert!(q.is_empty());
-    }
-
-    #[test]
-    fn filtered_queue_yields_between_hops_only_if_the_next_input_was_overwritten() {
-        let policy = RecoveryPolicy::for_cpu_filter(8, Some(216));
-        assert_eq!(policy, RecoveryPolicy::LowLatencyCpu);
-        for (chunk, delay) in [(8, None), (8, Some(1440)), (16, Some(216))] {
-            assert_eq!(
-                RecoveryPolicy::for_cpu_filter(chunk, delay),
-                RecoveryPolicy::Standard
-            );
-        }
-        for (blocks, first_kept) in [(16, 0), (20, 0), (21, 14), (48, 41)] {
-            let queue = FilteredInputQueue::new(policy);
-            for i in 0..blocks {
-                let block = Input {
-                    meta: InputMetadata {
-                        at: i * 480,
-                        ..Default::default()
-                    },
-                    df_start: 0.,
-                    df_end: 0.,
-                    first: 0.,
-                    samples: [0.; 480],
-                    raw: [0.; 480],
-                };
-                queue.publish(block, true).unwrap();
-            }
-            assert_eq!(queue.superseded(0), blocks > DENOISED_CAPACITY);
-            let mut expected = 0;
-            for i in first_kept..blocks {
-                let block = queue.next(expected, true).unwrap();
-                assert_eq!(block.meta.at, i * 480);
-                expected = block.meta.at + 480;
-                assert!(!queue.superseded(expected));
-            }
-            assert!(queue.is_empty());
-        }
-    }
-
-    #[test]
-    fn filtered_playout_keeps_quiet_audio_when_the_remaining_queue_is_shallow() {
-        for (following, should_trim) in [(9, false), (10, true)] {
-            let (mut tx, rx) = RingBuffer::new(OUTPUT_CAPACITY);
-            let mut state = running_fast_render(rx);
-            state.quiet_recovery_hops = RecoveryPolicy::LowLatencyCpu.quiet_recovery_hops();
-            state.missing = 960;
-            state.quiet_frames = 2880;
-            for i in 0..=following {
-                tx.push(Output {
-                    first: 0.925 + i as f64 * 0.008,
-                    len: 384,
-                    pcm: [0.; MAX_OUTPUT + 1],
-                })
-                .ok()
-                .unwrap();
-            }
-            state.fill_at(&mut [0.; 240], 1, false, 1.);
-            assert_eq!(state.report.recovered_quiet > 0, should_trim);
-            assert_eq!(state.report.starved, 0);
-        }
     }
 
     #[test]
@@ -955,9 +748,6 @@ mod tests {
             prefill: 0,
             reserve: Reserve::default(),
             last_callback: None,
-            recovery_age: MIN_RECOVERY_AGE,
-            quiet_recovery_hops: 2,
-            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,

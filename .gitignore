@@ -18,7 +18,6 @@ Desktop.ini
 # Build output, runtime/model caches and packages
 build/
 /native/stream/target/
-/voxdesk/onnxruntime-cpu/
 dist/
 dist-*/
 release/
@@ -74,3 +73,5 @@ diagnostics.json
 *.p12
 credentials.json
 secrets.json
+
+/voxdesk/fast-cpu/

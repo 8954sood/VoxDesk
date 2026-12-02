@@ -1,110 +1,15 @@
-//! Endpoint clock and playout-delay correction sampled outside the device callbacks.
-use crate::audio::{Output, RecoveryPolicy};
-
-/// Publication budget in 48 kHz frames, based on the age of a hop's first sample.
-#[derive(Default)]
-pub struct PublicationTiming {
-    last: Option<f64>,
-    window_end: f64,
-    previous_peak: usize,
-    peak: usize,
-    typical_age: Option<f64>,
-    recovering: bool,
-    gap_margin: usize,
-    max_recovery_budget: Option<usize>,
-    interrupted: bool,
-}
-
-impl PublicationTiming {
-    pub fn with_cpu_filter_delay(
-        delay_frames: Option<usize>,
-        policy: RecoveryPolicy,
-        period: u32,
-    ) -> Self {
-        Self {
-            gap_margin: delay_frames
-                .filter(|&n| n <= 480)
-                .map_or(0, |n| 3 * crate::audio::HOP + n),
-            // The controller adds two endpoint periods to this budget. Keep
-            // its steady target within the normal Fast expiry threshold.
-            max_recovery_budget: (policy == RecoveryPolicy::LowLatencyCpu)
-                .then(|| crate::audio::FAST_AGE_LIMIT_FRAMES.saturating_sub(2 * period as usize)),
-
-            ..Self::default()
-        }
-    }
-
-    pub fn observe(&mut self, now: f64, first_sample: f64, observed_ppm: Option<f64>) -> usize {
-        const WINDOW: f64 = 180.;
-        const HOP_FRAMES: f64 = (3 * crate::audio::HOP) as f64;
-        let age = ((now - first_sample).max(0.) * 48000.).ceil();
-        let typical = self.typical_age.get_or_insert(age);
-        if now >= self.window_end {
-            self.previous_peak = if now < self.window_end + WINDOW {
-                self.peak
-            } else {
-                0
-            };
-            self.peak = 0;
-            self.window_end = now + WINDOW;
-        }
-        // Include consecutive slow hops. A service interruption and the old
-        // audio draining after it belong to gap recovery, not the steady delay.
-        // A slow CPU hop can take longer than 64 ms including capture and
-        // denoising. Keep its measured duration in the bounded steady budget.
-        let interruption = if self.max_recovery_budget.is_some() {
-            crate::audio::FAST_AGE_LIMIT_FRAMES as f64 / 48000.
-        } else {
-            0.064
-        };
-        if self
-            .last
-            .replace(now)
-            .is_some_and(|last| now - last > interruption)
-        {
-            self.recovering = true;
-            self.interrupted |= age > *typical + HOP_FRAMES;
-        }
-        if age <= *typical + HOP_FRAMES {
-            self.recovering = false;
-        }
-        if !self.recovering {
-            self.peak = self.peak.max(age as usize);
-        }
-        *typical += (age - *typical).clamp(-HOP_FRAMES, HOP_FRAMES) / 128.;
-        let margin = if !self.interrupted {
-            0
-        } else if self.max_recovery_budget.is_some() {
-            // Protect one 10 ms filter block plus 20 s of measured VAC-minus-mic
-            // clock skew. Use endpoint counts, independent of playout feedback.
-            let skew_frames = observed_ppm.unwrap_or(0.).clamp(-500., 500.) * 20. * 48000. / 1e6;
-            (480. + skew_frames).clamp(240., 960.).round() as usize
-        } else {
-            self.gap_margin
-        };
-        let budget = self.peak.max(self.previous_peak) + margin;
-        self.max_recovery_budget
-            .map_or(budget, |limit| budget.min(limit))
-    }
-
-    pub fn target_age(reserve: usize, publication_budget: usize, period: u32) -> usize {
-        // Render's reported age includes one endpoint period. A hop may also
-        // miss the start of a callback by up to a period. The chosen reserve
-        // serves the same deadline and only adds delay if it exceeds both.
-        publication_budget + (2 * period as usize).max(reserve)
-    }
-}
+//! Endpoint clocks and queue pressure sampled outside the device callbacks.
+use crate::audio::Output;
 
 #[derive(Default)]
 pub struct Drift {
     last: Option<(f64, u64, u64)>,
     window: Option<(f64, f64)>,
     difference: f64,
-    playout_age: f64,
+    queue: f64,
     previous_ppm: Option<f64>,
-    clock_ppm: f64,
+    target: f64,
     uncertain_windows: u8,
-    tracking: bool,
     pub ppm: f64,
     pub observed_ppm: Option<f64>,
 }
@@ -115,14 +20,14 @@ impl Drift {
         now: f64,
         input: u64,
         output: u64,
-        age_frames: usize,
-        target_age: usize,
+        queued: usize,
+        target_queue: usize,
     ) {
         let difference = output as f64 - input as f64;
         let Some((last, mic, vac)) = self.last.replace((now, input, output)) else {
             self.window = Some((now, difference));
             self.difference = difference;
-            self.playout_age = age_frames as f64;
+            self.queue = queued as f64;
             return;
         };
         let dt = now - last;
@@ -136,17 +41,15 @@ impl Drift {
         {
             self.window = Some((now, difference));
             self.difference = difference;
-            self.playout_age = age_frames as f64;
+            self.queue = queued as f64;
             self.previous_ppm = None;
-            self.tracking = false;
             self.observed_ppm = None;
-            self.clock_ppm = 0.;
-            self.uncertain_windows = 0;
+            self.target = 0.;
         } else {
             // Smooth packet quantization before differentiating endpoint counts.
             let weight = 1. - (-dt / 3.).exp();
             self.difference += weight * (difference - self.difference);
-            self.playout_age += (1. - (-dt / 1.5).exp()) * (age_frames as f64 - self.playout_age);
+            self.queue += weight * (queued as f64 - self.queue);
             let (start, initial) = self.window.unwrap();
             if now - start >= 30. {
                 let estimate = (self.difference - initial) / ((now - start) * 48000.) * 1e6;
@@ -156,33 +59,27 @@ impl Drift {
                     if (old - estimate).abs() <= 120. {
                         self.uncertain_windows = 0;
                         let clock = (old + estimate) * 0.5;
-                        self.clock_ppm = if clock.abs() >= 15. { clock } else { 0. };
-                        self.tracking |= self.clock_ppm != 0.;
+                        let error = target_queue as f64 - self.queue;
+                        let feedback = error.signum() * (error.abs() - 192.).max(0.) * 0.12;
+                        self.target = if clock.abs() >= 15. {
+                            (clock + feedback.clamp(-100., 100.)).clamp(-550., 550.)
+                        } else {
+                            0.
+                        };
                     } else {
                         // One inconsistent estimate can be scheduler jitter. Give
                         // the next observation a chance to confirm the change.
                         self.uncertain_windows = self.uncertain_windows.saturating_add(1);
                         if self.uncertain_windows >= 2 {
-                            self.clock_ppm = 0.;
+                            self.target = 0.;
                         }
                     }
                 }
                 self.previous_ppm = Some(estimate);
             }
         }
-        // Start correcting only after a confirmed clock mismatch. Once tracking,
-        // continue to regulate the measured age through clock reversals.
-        let target = if !self.tracking {
-            0.
-        } else {
-            let error = target_age as f64 - self.playout_age;
-            // A millisecond of timestamp jitter is inside the deadband. Recover
-            // sustained delay error over four seconds subject to the slew limit.
-            let feedback = error.signum() * (error.abs() - 48.).max(0.) * (1e6 / (48000. * 4.));
-            (self.clock_ppm + feedback).clamp(-550., 550.)
-        };
-        let step = 48. * dt.clamp(0., 1.);
-        self.ppm += (target - self.ppm).clamp(-step, step);
+        let step = 12. * dt.clamp(0., 1.);
+        self.ppm += (self.target - self.ppm).clamp(-step, step);
     }
 }
 
@@ -289,110 +186,6 @@ impl ClockConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn publication_age_tracks_slow_hops_and_excludes_the_outage_backlog() {
-        let mut timing = PublicationTiming::default();
-        let sample = |t: &mut PublicationTiming, at: usize, age: usize| {
-            t.observe(at as f64 / 48000., (at - age) as f64 / 48000., None)
-        };
-        sample(&mut timing, 4800, 960);
-        sample(&mut timing, 5500, 1276);
-        let peak = sample(&mut timing, 6200, 1592);
-        assert!((1592..=1593).contains(&peak));
-        assert_eq!(sample(&mut timing, 24000, 12000), peak);
-        assert_eq!(sample(&mut timing, 24384, 9600), peak);
-        sample(&mut timing, 25000, 960);
-        assert_eq!(sample(&mut timing, 181 * 48000, 960), peak);
-        assert!((960..=961).contains(&sample(&mut timing, 362 * 48000, 960)));
-        assert_eq!(PublicationTiming::target_age(0, 1600, 240), 2080);
-        assert_eq!(PublicationTiming::target_age(240, 1600, 240), 2080);
-        assert_eq!(PublicationTiming::target_age(960, 1600, 240), 2560);
-    }
-
-    #[test]
-    fn low_latency_filter_adds_one_restart_margin_only_after_a_late_publication() {
-        for (delay, observed, margin) in [
-            (None, Some(500.), 0),
-            (Some(1440), Some(500.), 0),
-            (Some(216), None, 480),
-            (Some(216), Some(125.), 600),
-            (Some(216), Some(-125.), 360),
-            (Some(216), Some(-1000.), 240),
-            (Some(216), Some(1000.), 960),
-        ] {
-            let mut timing = PublicationTiming::with_cpu_filter_delay(
-                delay,
-                RecoveryPolicy::for_cpu_filter(8, delay),
-                240,
-            );
-            let normal = timing.observe(1., 0.98, observed);
-            // A paused input returning with fresh samples needs no extra headroom.
-            assert!(timing.observe(2., 1.98, observed).abs_diff(normal) <= 1);
-            let late = timing.observe(3., 2.8, observed);
-            assert!(late.abs_diff(normal + margin) <= 1);
-            assert_eq!(timing.observe(3.008, 2.82, observed), late);
-            assert_eq!(timing.observe(4., 3.8, observed), late);
-        }
-    }
-
-    #[test]
-    fn a_slow_hop_cannot_steer_playout_past_the_render_deadline() {
-        for period in [48, 240, 480] {
-            let mut timing = PublicationTiming::with_cpu_filter_delay(
-                Some(216),
-                RecoveryPolicy::LowLatencyCpu,
-                period,
-            );
-            timing.observe(1., 0.98, None);
-            // A late 85 ms publication must influence the steady budget.
-            let budget = timing.observe(1.085, 0.960, Some(500.));
-            let target = PublicationTiming::target_age(0, budget, period);
-            assert_eq!(target, crate::audio::FAST_AGE_LIMIT_FRAMES);
-            assert_eq!(timing.observe(2., 1.8, Some(500.)), budget);
-        }
-    }
-
-    #[test]
-    fn standard_chunk_preserves_its_fixed_recovery_margin() {
-        let mut timing =
-            PublicationTiming::with_cpu_filter_delay(Some(216), RecoveryPolicy::Standard, 240);
-        let normal = timing.observe(1., 0.98, None);
-        let late = timing.observe(3., 2.8, Some(-500.));
-        assert!(late.abs_diff(normal + 600) <= 1);
-    }
-
-    #[test]
-    fn playout_age_changes_correction_between_clock_estimates() {
-        let mut drift = Drift::default();
-        let tick = |d: &mut Drift, step: u64, queue| {
-            let mic = step * 24000;
-            d.observe(step as f64 * 0.5, mic, mic + mic / 10000, queue, 768);
-        };
-        for step in 0..=240 {
-            tick(&mut drift, step, 768);
-        }
-        let clock = drift.ppm;
-        assert!((clock - 100.).abs() < 2.);
-        for step in 241..=264 {
-            tick(&mut drift, step, 0);
-        }
-        assert!(drift.ppm > clock + 100.);
-        for step in 265..=298 {
-            tick(&mut drift, step, 2048);
-        }
-        assert!(drift.ppm < clock);
-    }
-
-    #[test]
-    fn aligned_clocks_keep_the_original_rate_until_skew_is_confirmed() {
-        let mut drift = Drift::default();
-        for step in 0..=360 {
-            let frames = step * 24000;
-            drift.observe(step as f64 / 2., frames, frames, 1000, 1800);
-            assert_eq!(drift.ppm, 0.);
-        }
-    }
-
     #[test]
     fn sustained_clock_mismatch_is_corrected_in_both_directions() {
         for delta in [-288, 288] {
