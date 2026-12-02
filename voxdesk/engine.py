@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import math
 import re
+import stat
 import sys
 import threading
 import time
@@ -266,10 +267,41 @@ def _separate_samples(raw, ref, model_dir, config, *, output_rate, cancel=None):
     return raw, voice
 
 
+def clean_abandoned_sessions(root: Path):
+    """Called by the GUI launcher while it holds the data directory's instance lock."""
+    def ordinary_directory(path):
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        linked = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        return stat.S_ISDIR(info.st_mode) and not linked
+
+    if not ordinary_directory(root):
+        return
+    for directory in root.glob("VoxDesk-live-*"):
+        if not ordinary_directory(directory):
+            continue
+        try:
+            marker = directory / ".voxdesk-session"
+            if not stat.S_ISREG(marker.lstat().st_mode) or marker.stat().st_size:
+                continue
+            for item in directory.iterdir():
+                if (item.name in {"enrollment.f32", "error.log", "stream.json"}
+                        or re.fullmatch(r"(mic|voice)-[0-9]+\.f32", item.name)):
+                    item.unlink(missing_ok=True)
+            marker.unlink()
+            directory.rmdir()
+        except OSError:
+            # A dying child may still have stderr open. Retry on the next launch.
+            continue
+
+
 class LiveEngine:
     """Own one Rust worker. The GUI only exchanges control messages and meters."""
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, *, session_root=None):
         self.models = model_dir
+        self.session_root = session_root
         self.lock = threading.RLock()
         self.session = None
         self.state = {"state": "stopped"}
@@ -283,14 +315,19 @@ class LiveEngine:
             if serial != self.serial:
                 return
             self.state = {"state": "starting"}
-        tmp = tempfile.TemporaryDirectory(prefix="VoxDesk-live-")
+        tmp = None
         session = None
         try:
+            if self.session_root is not None:
+                self.session_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = tempfile.TemporaryDirectory(prefix="VoxDesk-live-", dir=self.session_root)
+            directory = Path(tmp.name)
+            if self.session_root is not None:
+                (directory / ".voxdesk-session").touch()
             rows = {d.index: d for d in devices()}
             mic, out = rows[input_index], rows[output_index]
             if expected and tuple(expected) != (mic.endpoint_id or mic.name, mic.api, out.name, out.api):
                 raise ValueError("장치가 변경됐습니다. 다시 선택해 주세요.")
-            directory = Path(tmp.name)
             cfg = native_vac.model_config(directory, self.models, prepare_reference(reference_paths), config)
             cfg["live"] = native_vac.live_settings(rows, mic, out, 240 if config.short_output_period else 480, 0)
             cfg["live"].update(managed=True, chunk_ms=config.chunk_ms, buffer_ms=config.buffer_ms)
@@ -317,7 +354,7 @@ class LiveEngine:
                               "fault_code": self.state.get("fault_code")}
             raise
         finally:
-            if session is None:
+            if session is None and tmp is not None:
                 tmp.cleanup()
 
     def _watchdog(self, session, serial):
@@ -536,8 +573,10 @@ class _Session:
         self.deadline = time.monotonic() + watchdog.STARTUP_TIMEOUT
         try:
             log = (self.directory / "error.log").open("w", encoding="utf8")
+            self.has_error_log = True
         except OSError:
             log = nullcontext(subprocess.DEVNULL)
+            self.has_error_log = False
         with log as error:
             self.proc = native_vac.spawn(self.directory, self.cfg, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=error)
@@ -551,11 +590,18 @@ class _Session:
     def error(self):
         if self.failure:
             return self.failure
-        try:
-            detail = (self.directory / "error.log").read_text(encoding="utf8", errors="replace").strip()
-        except OSError:
-            detail = ""
-        return detail or "Rust 음성 엔진이 종료됐습니다."
+        if self.has_error_log:
+            try:
+                detail = (self.directory / "error.log").read_text(encoding="utf8", errors="replace").strip()
+                if detail:
+                    return detail
+            except OSError:
+                pass
+        code = self.proc.returncode
+        stage = {20: "마이크 입력", 21: "VAC 출력", 22: "VoxLock 모델", 23: "DeepFilterNet3"}.get(code)
+        if stage:
+            return f"{stage} 오류로 엔진이 종료됐습니다 (코드 {code})."
+        return "Rust 음성 엔진이 종료됐습니다."
 
     def send(self, command):
         self.proc.stdin.write(command + "\n")
@@ -593,6 +639,16 @@ class _Session:
             self._file_users -= 1
             last = self._file_users == 0
         if last:
+            # Windows readers may briefly keep error.log open after the child
+            # exits. Retry only the sharing violation, outside the session lock.
+            for delay in (.02, .05, .1, .2):
+                try:
+                    self.temp.cleanup()
+                    return
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) != 32:
+                        raise
+                    time.sleep(delay)
             self.temp.cleanup()
 
     def close(self):

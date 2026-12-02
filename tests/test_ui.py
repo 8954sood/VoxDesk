@@ -1252,6 +1252,19 @@ def test_tray_debug_log_can_toggle_while_audio_is_running(desk):
     assert path.read_bytes() == before
 
 
+def test_debug_write_failure_leaves_separation_running(desk, app):
+    window, engine, _ = desk
+    register(desk)
+    window.toggle_run()
+    wait(app, lambda: engine.state == "running" and not window.busy_mode)
+    window.debug_action.trigger()
+    (window.audio_debug.directory / "audio-debug.jsonl").mkdir()
+    window.status_update()
+    assert engine.state == "running" and window.requested
+    assert not window.audio_debug.enabled and not window.debug_action.isChecked()
+    assert "로그 쓰기 실패" in window.last_ui_error
+
+
 def test_delayed_usb_resume_keeps_intent_until_original_mic_returns(desk, app):
     window, engine, rows = desk
     register(desk)

@@ -204,6 +204,56 @@ def test_error_log_failure_still_starts_and_closes_child(monkeypatch):
         assert not session.directory.exists() and session.closed.is_set()
 
 
+def test_restarted_child_without_log_reports_its_own_fault(tmp_path, monkeypatch):
+    import tempfile
+    from pathlib import Path
+
+    def spawn(directory, cfg, **pipes):
+        script = ("import sys; print('previous input fault', file=sys.stderr); sys.exit(20)"
+                  if cfg["first"] else "import sys; sys.exit(22)")
+        return subprocess.Popen([sys.executable, "-c", script], text=True, **pipes)
+
+    monkeypatch.setattr(engine.native_vac, "spawn", spawn)
+    session = engine._Session(tempfile.TemporaryDirectory(dir=tmp_path), {"first": True})
+    try:
+        assert session.proc.wait(timeout=5) == 20
+        assert session.error() == "previous input fault"
+        session.cfg["first"] = False
+        original = Path.open
+
+        def readonly(path, mode="r", *args, **kw):
+            if path.name == "error.log" and mode == "w":
+                raise PermissionError("locked")
+            return original(path, mode, *args, **kw)
+
+        monkeypatch.setattr(Path, "open", readonly)
+        session.restart()
+        assert session.proc.wait(timeout=5) == 22
+        assert "VoxLock" in session.error() and "22" in session.error()
+    finally:
+        session.close()
+
+
+def test_cleanup_after_parent_exit_only_removes_owned_session_files(tmp_path):
+    root = tmp_path / "live-sessions"
+    abandoned = root / "VoxDesk-live-example"
+    abandoned.mkdir(parents=True)
+    (abandoned / ".voxdesk-session").touch()
+    for name in ("stream.json", "enrollment.f32", "error.log", "voice-12.f32", "mic-12.f32"):
+        (abandoned / name).write_bytes(b"session")
+    foreign = root / "VoxDesk-live-other"
+    foreign.mkdir()
+    (foreign / "personal.wav").touch()
+    (foreign / "error.log").touch()
+    sibling = tmp_path / "VoxDesk-live-outside"
+    sibling.mkdir()
+    (sibling / "enrollment.f32").touch()
+    engine.clean_abandoned_sessions(root)
+    assert not abandoned.exists()
+    assert (foreign / "personal.wav").exists() and (foreign / "error.log").exists()
+    assert (sibling / "enrollment.f32").exists()
+
+
 @pytest.fixture
 def recording_backend(backend, monkeypatch):
     script = """
@@ -274,3 +324,37 @@ def test_failed_recording_read_cleans_files_and_allows_next_test(recording_backe
     assert not list(live.session.directory.glob(f"*-{token}.f32"))
     raw, voice = live.end_test(live.begin_test())
     assert raw.tolist() == voice.tolist() == [0.25]
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows delete sharing")
+def test_session_cleanup_after_short_lived_error_log_lock(monkeypatch):
+    import tempfile
+
+    def spawn(directory, cfg, **pipes):
+        return subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                text=True, **pipes)
+
+    monkeypatch.setattr(engine.native_vac, "spawn", spawn)
+    with tempfile.TemporaryDirectory() as outer:
+        tmp = tempfile.TemporaryDirectory(dir=outer)
+        session = engine._Session(tmp, {})
+        # A second reader can outlive the child. Release its real Windows file
+        # handle immediately after the first confirmed sharing violation.
+        reader = (session.directory / "error.log").open("rb")
+        cleanup = tmp.cleanup
+        failures = []
+
+        def cleanup_with_reader():
+            try:
+                cleanup()
+            except PermissionError as exc:
+                failures.append(exc.winerror)
+                reader.close()
+                raise
+
+        monkeypatch.setattr(tmp, "cleanup", cleanup_with_reader)
+        try:
+            session.close()
+        finally:
+            reader.close()
+        assert failures == [32]
+        assert session.closed.is_set() and not session.directory.exists()

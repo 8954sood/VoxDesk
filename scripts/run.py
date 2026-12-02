@@ -72,6 +72,8 @@ def main():
             ctypes.windll.user32.MessageBoxW(None, "VoxDesk가 이미 실행 중입니다. 시스템 트레이를 확인해 주세요.", "VoxDesk", 0x40)
         return 0
     try:
+        from voxdesk.engine import clean_abandoned_sessions
+        clean_abandoned_sessions(DATA / "live-sessions")
         if "--self-test" in sys.argv:
             self_test()
             return 0

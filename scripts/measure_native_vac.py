@@ -60,11 +60,47 @@ def render_queue_timing(sample, spans, packets, callbacks):
                 offset_in_hop=int(generated - (packets[hop - 1, 0] if hop else 0)))
 
 
+def render_gaps(spans, packets, callbacks, markers, fir_delay):
+    """Report internal intervals without model PCM, including undetected words."""
+    windows = [(start + fir_delay, start + fir_delay + len(word)) for start, _, word in markers]
+    gaps = []
+    for previous, following in zip(spans, spans[1:]):
+        stop = int(previous[0] + previous[2])
+        length = int(following[0]) - stop
+        if length <= 0:
+            continue
+        generated = int(following[1])
+        # If model samples were discarded here, attribution to a single input
+        # position is ambiguous. Keep the event without assigning it to a word.
+        last_end = int(previous[1] + previous[2])
+        continuous = last_end == generated
+        word = None
+        if continuous:
+            word = next((i for i, (a, b) in enumerate(windows) if a < generated < b), None)
+        ambiguous = not continuous and any(a <= generated and last_end < b for a, b in windows)
+        hop = int(np.searchsorted(packets[:, 0], generated, side="right"))
+        cb = int(np.searchsorted(callbacks[:, 0], stop))
+        gaps.append(dict(render_start=stop, frames=length, next_generated_sample=generated,
+                         next_hop=hop, request_callback=cb,
+                         word=word, continuous_model_pcm=continuous, ambiguous_word=ambiguous,
+                         next_publish_after_request_ms=float((packets[hop, 5] - callbacks[cb, 1]) * 1000)))
+    word_lengths = [event["frames"] for event in gaps if event["word"] is not None]
+    return dict(events=gaps, word_gap_frames=sum(word_lengths), longest_word_gap_frames=max(word_lengths, default=0),
+                ambiguous_word_gaps=sum(gap["ambiguous_word"] for gap in gaps))
+
+
 def measure(args, directory):
     rows = {d.index: d for d in engine.devices()}
     if args.reader not in vac.endpoints(rows)[1]:
         raise ValueError("Select the WASAPI recording endpoint of VAC Line 1.")
     raw, markers = probe_signal(args.speech, [engine.read_audio(p, RATE) for p in args.speech], args.repeat)
+    if getattr(args, "sweep_phase", False):
+        # Visit all ten 1 ms positions within a 10 ms input packet.
+        raw.fill(0)
+        markers = [(start + (i * 7 % 10) * 48, path, word)
+                   for i, (start, path, word) in enumerate(markers)]
+        for start, _, word in markers:
+            raw[start:start + len(word)] = word
     cfg = native_vac.configuration(directory, rows, args.microphone, args.output, args.reference,
                                    args.engine, args.clarity, args.period, 1)
     if args.threads is not None:
@@ -110,6 +146,19 @@ def measure(args, directory):
         runs = np.asarray(stats["model_times"])
         if len(packets) != len(runs) or not len(runs):
             raise RuntimeError("Incomplete native stage trace")
+        # File inference trims the combined FIR group delay from its output.
+        stats["render_gaps"] = render_gaps(spans, packets, callbacks, markers, len(cfg["fir"]) - 1)
+        for gap in stats["render_gaps"]["events"]:
+            hop = gap["next_hop"]
+            request_time = callbacks[gap["request_callback"], 1]
+            sample = int(packets[hop, 1]) - 1
+            packet_index = int(np.searchsorted(source[:, 0], sample, side="right") - 1)
+            gap["capture_packet"] = packet_index
+            gap["stage_relative_to_request_ms"] = {
+                k: float((t - request_time) * 1000) for k, t in (
+                    ("df3_start", packets[hop, 2]), ("df3_end", packets[hop, 3]),
+                    ("worker_take", packets[hop, 4]), ("model_start", runs[hop, 1]),
+                    ("model_end", runs[hop, 2]), ("synthesis_end", runs[hop, 3]))}
     for start, path, speech in markers:
         length = min(8640, len(speech))
         power = gold[start:start+len(speech):16].astype(float)**2
@@ -167,6 +216,9 @@ if __name__ == "__main__":
     p.add_argument("--period", type=int, choices=(192, 240), default=240)
     p.add_argument("--max-wave-error-db", type=float, default=-30.)
     p.add_argument("--stage-timing", action="store_true", help="Include per-hop DF3, VoxLock, synthesis and output queue timestamps.")
+    p.add_argument("--sweep-phase", action="store_true", help="Vary word starts across ten input packet offsets.")
+    p.add_argument("--max-word-gap-frames", type=int,
+                   help="Fail on a longer gap within a test word or uncertain word attribution. Enables stage timing.")
     p.add_argument("--repeat", type=int, default=8)
     p.add_argument("--engine", choices=("cpu", "gpu"), default="cpu")
     p.add_argument("--clarity", action="store_true")
@@ -175,11 +227,19 @@ if __name__ == "__main__":
         p.error("Capture period must be 0 to 480 frames")
     if not np.isfinite(args.max_wave_error_db):
         p.error("The waveform error limit must be finite")
+    if args.max_word_gap_frames is not None:
+        if args.max_word_gap_frames < 0:
+            p.error("The word gap limit must be non-negative")
+        args.stage_timing = True
     if not 2 <= args.repeat <= 120:
         p.error("--repeat must be between 2 and 120")
     with tempfile.TemporaryDirectory(prefix="VoxDesk-VAC-probe-") as tmp:
         report = measure(args, Path(tmp))
     print(json.dumps(report, ensure_ascii=False, indent=2, default=lambda v: v.item()))
+    if args.max_word_gap_frames is not None:
+        gaps = report["render_gaps"]
+        if gaps["longest_word_gap_frames"] > args.max_word_gap_frames or gaps["ambiguous_word_gaps"]:
+            raise SystemExit(1)
     raise SystemExit(0 if report["expected"] and report["detected"] == report["expected"]
                      and not report["above_error_limit"] and not report["render"]["stale"]
                      and not report["render"]["underflows"] and not report["reader_flags"] else 1)

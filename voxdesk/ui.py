@@ -1818,7 +1818,7 @@ class MainWindow(QMainWindow):
                 self.settings.advanced["custom"] = asdict(legacy)
                 self.settings.preset = "custom"
         self.profiles = ProfileStore(self.root / "profiles")
-        self.engine = engine if engine is not None else api.LiveEngine(self.model_dir)
+        self.engine = engine if engine is not None else api.LiveEngine(self.model_dir, session_root=self.root / "live-sessions")
         self.gpu = False
         self.gpu_checked = False
         self.devices_checking = True

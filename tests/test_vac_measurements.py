@@ -4,6 +4,21 @@ import pytest
 from voxdesk.measurements import RATE, detect, trace_marker, probe_signal
 
 
+def test_unmapped_word_interval_reports_late_hop_even_without_a_detected_marker():
+    from scripts.measure_native_vac import render_gaps
+
+    spans = np.array([(240, 0, 408), (720, 408, 120), (960, 600, 60)])
+    packets = np.array([(408, 0, 0, 0, 0, .990), (792, 0, 0, 0, 0, 1.00011)])
+    callbacks = np.array([(479, .995), (719, 1.), (959, 1.005), (1199, 1.010)])
+    result = render_gaps(spans, packets, callbacks, [(300, "word", np.zeros(400))], 62)
+    assert result["word_gap_frames"] == result["longest_word_gap_frames"] == 72
+    late, crossed_discard = result["events"]
+    assert late["word"] == 0 and late["next_publish_after_request_ms"] == pytest.approx(.11)
+    assert crossed_discard["word"] is None and not crossed_discard["continuous_model_pcm"]
+    assert result["ambiguous_word_gaps"] == 1
+    assert render_gaps(spans[:1], packets, callbacks, [], 62)["events"] == []
+
+
 def test_stage_timing_uses_the_callback_containing_the_same_sample():
     rng = np.random.default_rng(59)
     template = rng.normal(size=1200).astype("float32")
