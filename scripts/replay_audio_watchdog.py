@@ -11,6 +11,7 @@ from voxdesk import watchdog
 
 def replay(rows):
     progress = {}
+    latest = {}
     running = False
     deadline = watchdog.STARTUP_TIMEOUT
     interval = int(watchdog.POLL_SECONDS * 1_000_000_000)
@@ -41,6 +42,10 @@ def replay(rows):
                 return result
             now = row["ns"] / 1e9
             msg = row["message"]
+            if "sampled_at" in msg:
+                now = watchdog.sample_time(msg, now, latest)
+                if now is None:
+                    continue
             if "progress" in msg:
                 last_progress = now
                 watchdog.observe(progress, msg["progress"], now, running)

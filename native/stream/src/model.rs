@@ -549,6 +549,44 @@ impl Processor {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "run by the Windows release model regression with installed INT8 and DF3 weights"]
+    fn reset_matches_a_fresh_model() -> Result<()> {
+        let cfg: Config =
+            serde_json::from_reader(std::fs::File::open(std::env::var("VOXDESK_RESET_CONFIG")?)?)?;
+        let mut processor = Processor::new(&cfg)?;
+        let mut denoiser = Denoiser::new(&cfg)?;
+        let run = |processor: &mut Processor, denoiser: &mut Denoiser| -> Result<Vec<f32>> {
+            let mut out = Vec::new();
+            for frame in 0..64 {
+                let input =
+                    std::array::from_fn(|i| ((frame * 480 + i) as f32 * 0.037).sin() * 0.18);
+                let block = denoiser.process(&input, 1.)?;
+                processor.process(&block, |pcm| {
+                    out.extend_from_slice(pcm);
+                    Ok(())
+                })?;
+            }
+            Ok(out)
+        };
+        let expected = run(&mut processor, &mut denoiser)?;
+        denoiser.reset()?;
+        processor.restart_after_gap(&cfg, 0)?;
+        let actual = run(&mut processor, &mut denoiser)?;
+        ensure!(
+            expected.iter().any(|x| x.abs() > 1e-6) && actual.len() == expected.len(),
+            "invalid reset output length or silence"
+        );
+        ensure!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-4),
+            "post-gap model waveform changed"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn wrapped_history_matches_scalar_fir_for_all_phases() {
         let taps: Vec<_> = (0..63).map(|i| (i as f32 - 16.) / 71.).collect();
         for step in [1, 3] {

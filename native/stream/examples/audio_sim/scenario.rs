@@ -34,6 +34,8 @@ pub struct Scenario {
     pub seconds: u64,
     pub seed: u64,
     pub gpu: bool,
+    pub chunk_ms: usize,
+    pub fixed_buffer: bool,
     pub buffer_ms: usize,
     pub packet_frames: Vec<usize>,
     pub output_period: u32,
@@ -45,7 +47,17 @@ pub struct Scenario {
     pub clock_changes: Vec<ClockChange>,
     pub quiet_ms_per_second: usize,
     pub faults: Vec<Fault>,
+    pub quality: Option<QualityLimits>,
 }
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QualityLimits {
+    pub max_lost_frames: usize,
+    pub max_starved_frames: usize,
+    pub max_age_ms: f64,
+    pub min_played_fraction: f64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClockChange {
@@ -59,6 +71,8 @@ impl Default for Scenario {
             seconds: 10,
             seed: 1,
             gpu: false,
+            chunk_ms: 8,
+            fixed_buffer: false,
             buffer_ms: 5,
             packet_frames: vec![480],
             output_period: 240,
@@ -70,6 +84,7 @@ impl Default for Scenario {
             clock_changes: vec![],
             quiet_ms_per_second: 0,
             faults: vec![],
+            quality: None,
         }
     }
 }
@@ -86,7 +101,9 @@ impl Scenario {
             "seconds must be 1..86400"
         );
         ensure!(
-            self.buffer_ms <= 60 && (48..=480).contains(&self.output_period),
+            matches!(self.chunk_ms, 8 | 16 | 24 | 32 | 40 | 48)
+                && self.buffer_ms <= 60
+                && (48..=480).contains(&self.output_period),
             "unsupported playout configuration"
         );
         ensure!(
@@ -108,6 +125,14 @@ impl Scenario {
             self.quiet_ms_per_second <= 1000 && self.output_ppm.unsigned_abs() <= 500,
             "invalid quiet interval or clock rate"
         );
+        if let Some(q) = &self.quality {
+            ensure!(
+                q.max_age_ms.is_finite()
+                    && q.max_age_ms >= 0.
+                    && (0.0..=1.0).contains(&q.min_played_fraction),
+                "invalid quality limits"
+            );
+        }
         for (i, c) in self.clock_changes.iter().enumerate() {
             ensure!(
                 c.ppm.unsigned_abs() <= 500

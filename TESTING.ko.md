@@ -4,7 +4,7 @@ Windows GUI의 실시간 분리, 파일 분리, Diagnostics.cmd 및 VAC 수신 �
 
 ## 가상 오디오 회귀 시험
 
-마이크나 모델 없이 같은 시드로 부하와 장치 정지를 재현하고 VAC 콜백의 PCM을 검사할 수 있다. 실행 명령, 장애 주입 형식, 지표의 단위는 [가상 오디오 시뮬레이터 안내](native/stream/examples/audio_sim/README.ko.md)에 있다.
+마이크나 모델 없이 같은 시드로 부하와 장치 정지를 재현하고 VAC 콜백의 PCM을 검사할 수 있다. 실행 명령, 장애 주입 형식, 지표의 단위는 [가상 오디오 시뮬레이터 안내](native/stream/examples/audio_sim/README.ko.md)에 있다. CI는 PCM 순서·보존 검사와 별도로 10분 지터 및 24시간 클럭 시나리오의 손실·지연 기준을 검사한다.
 
 ### 같은 가상 입력으로 비교한 엔진 정책
 

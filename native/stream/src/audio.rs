@@ -95,6 +95,7 @@ pub struct Playout {
     pub matched_silence: usize,
     pub buffered_frames: usize,
     pub reserve_target: usize,
+    pub reserve_held: usize,
     pub reserve_released: usize,
 }
 #[derive(Default)]
@@ -221,7 +222,15 @@ impl Render {
                 .or_else(|| self.rx.peek().ok())
                 .is_some_and(|b| b.len > 0 && b.pcm[..b.len].iter().all(|x| *x == 0.));
             if quiet || self.gap_frames >= 960 {
-                self.prefill = self.reserve.target.saturating_sub(self.pending_frames());
+                let available = self
+                    .reserve
+                    .target
+                    .saturating_sub(self.reserve.floor + self.reserve.inserted);
+                self.prefill = self
+                    .reserve
+                    .target
+                    .saturating_sub(self.pending_frames())
+                    .min(available);
             }
             self.reserve.refill = false;
         }
@@ -231,7 +240,7 @@ impl Render {
             self.prefill -= padding;
             self.report.buffered_frames += padding;
             if self.ready {
-                self.reserve.inserted = (self.reserve.inserted + padding).min(self.reserve.limit);
+                self.reserve.inserted += padding;
             }
             n = padding;
         }
@@ -255,20 +264,30 @@ impl Render {
             let block = self.partial.as_ref().unwrap();
             if self.reserve.target > self.reserve.floor && now >= self.reserve.shrink_after {
                 let step = (self.reserve.target - self.reserve.floor).min(48);
-                self.reserve.target -= step;
-                self.reserve.shrink_after = now + 0.25;
+                // A requested but never inserted frame costs no latency. Keep
+                // actual padding charged until the corresponding delay is removed.
+                let unused = self.reserve.target - self.reserve.floor - self.reserve.inserted;
+                let before = self.reserve.target;
+                self.reserve.target -= step.min(unused);
                 if self.reserve.inserted > 0
                     && self.rx.slots() >= 3
                     && block.pcm[..block.len].iter().all(|x| *x == 0.)
                 {
-                    let trim = step.min(self.reserve.inserted).min(block.len - self.pos);
+                    let trim = step
+                        .saturating_sub(unused)
+                        .min(self.reserve.inserted)
+                        .min(block.len - self.pos);
                     self.reserve.inserted -= trim;
+                    self.reserve.target -= trim;
                     self.report.reserve_released += trim;
                     self.pos += trim;
-                    if self.pos == block.len {
-                        self.partial = None;
-                        continue;
-                    }
+                }
+                if self.reserve.target < before {
+                    self.reserve.shrink_after = now + 0.25;
+                }
+                if self.pos == block.len {
+                    self.partial = None;
+                    continue;
                 }
             }
             let mut age =
@@ -287,6 +306,7 @@ impl Render {
                 self.missing -= trim;
                 self.pos += trim;
                 repair_budget -= trim;
+                self.reserve.inserted = self.reserve.inserted.saturating_sub(trim);
                 self.report.recovered_quiet += trim;
                 if self.pos == block.len {
                     self.partial = None;
@@ -304,6 +324,7 @@ impl Render {
                 }
                 let dropped = ((late * 48000.).ceil() as usize).min(block.len - self.pos);
                 self.missing = self.missing.saturating_sub(dropped);
+                self.reserve.inserted = self.reserve.inserted.saturating_sub(dropped);
                 self.report.stale += dropped;
                 self.pos += dropped;
                 if self.pos == block.len {
@@ -364,6 +385,7 @@ impl Render {
         if self.ready && n < frames && !self.finished.load(Ordering::Relaxed) {
             self.reserve.shortage(frames - n, now);
         }
+        self.report.reserve_held = self.reserve.inserted;
         self.report.reserve_target = self.reserve.target.max(self.reserve.floor);
         self.report.priming += padding;
         self.report.played += n - padding;
@@ -407,6 +429,8 @@ impl Render {
                 channels,
                 underflow,
             );
+            m.reserve_held
+                .store(self.report.reserve_held as u64, Ordering::Relaxed);
             m.reserve_target
                 .store(self.report.reserve_target as u64, Ordering::Relaxed);
             m.output_power
@@ -860,6 +884,50 @@ mod tests {
             assert_eq!(state.reserve.target, 240);
         }
         assert_eq!(state.report.starved, 4 * 140);
+    }
+
+    #[test]
+    fn held_padding_survives_voiced_decay_until_silence_repays_it() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut r = running_fast_render(rx);
+        r.reserve = Reserve {
+            floor: 240,
+            limit: 480,
+            target: 336,
+            refill: true,
+            ..Default::default()
+        };
+        let packet = |first, level| Output {
+            first,
+            len: 240,
+            pcm: [level; MAX_OUTPUT + 1],
+        };
+        tx.push(packet(0., 0.)).ok().unwrap();
+        r.fill_at(&mut [0.; 240], 1, false, 0.);
+        assert_eq!(r.report.reserve_held, 96);
+        for k in 1..=1200 {
+            let t = k as f64 * 0.005;
+            tx.push(packet(t, 0.25)).ok().unwrap();
+            r.fill_at(&mut [0.; 240], 1, false, t);
+            assert_eq!(r.report.reserve_target, 336);
+            assert_eq!(r.report.reserve_held, 96);
+        }
+        for _ in 0..3 {
+            tx.push(packet(6., 0.)).ok().unwrap();
+        }
+        for k in 1..=140 {
+            let t = 6. + k as f64 * 0.005;
+            tx.push(packet(t, 0.)).ok().unwrap();
+            r.fill_at(&mut [0.; 240], 1, false, t);
+        }
+        assert_eq!(
+            (
+                r.report.reserve_target,
+                r.report.reserve_held,
+                r.report.reserve_released
+            ),
+            (240, 0, 96)
+        );
     }
 
     #[test]

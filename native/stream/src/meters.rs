@@ -16,6 +16,7 @@ pub struct Meters {
     pub debug: AtomicBool,
     pub debug_epoch: AtomicU64,
     pub reserve_target: AtomicU64,
+    pub reserve_held: AtomicU64,
     pub requested: AtomicU64,
     pub played: AtomicU64,
     pub starved_samples: AtomicU64,

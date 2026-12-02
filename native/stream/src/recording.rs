@@ -1,5 +1,5 @@
 //! Bounded taps for user-initiated comparisons on a common 48 kHz timeline.
-use crate::{meters::Meters, telemetry::Latest};
+use crate::meters::Meters;
 use crossbeam_queue::ArrayQueue;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -149,6 +149,9 @@ impl Recording {
             voice: Track::new(limit),
         }
     }
+    fn complete(&self, frames: usize) -> bool {
+        self.raw.end >= frames as i64 && self.voice.end >= frames as i64
+    }
     pub fn length(&self, finish: f64) -> usize {
         (((finish - self.start) * 48000.).round().max(0.) as usize).min(self.raw.pcm.len())
     }
@@ -169,7 +172,7 @@ pub fn commands(
     dir: PathBuf,
     clock: impl Fn() -> f64,
     rx: mpsc::Receiver<String>,
-    replies: Arc<Latest<(u64, bool)>>,
+    replies: mpsc::SyncSender<(u64, bool)>,
 ) {
     let mut recording: Option<Recording> = None;
     loop {
@@ -215,14 +218,31 @@ pub fn commands(
             }
             Some("finish") if recording.as_ref().is_some_and(|r| r.id == id) => {
                 let mut rec = recording.take().unwrap();
-                let length = rec.length(clock());
-                // A capture packet containing the last samples may arrive later.
-                thread::sleep(Duration::from_millis(30));
+                let now = clock();
+                let finish = fields
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|t| t.is_finite())
+                    .unwrap_or(now)
+                    .min(now);
+                let length = rec.length(finish);
+                // end advances only after the consumer has copied a producer's
+                // packet. Both endpoints must cross the same exclusive boundary.
+                let timeout = std::time::Instant::now() + Duration::from_secs(1);
+                while !rec.complete(length)
+                    && !m.taps.lost(id)
+                    && std::time::Instant::now() < timeout
+                {
+                    m.taps.drain(Some(&mut rec));
+                    if !rec.complete(length) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
                 m.taps.stop();
-                m.taps.drain(Some(&mut rec));
                 let raw = dir.join(format!("mic-{id}.f32"));
                 let voice = dir.join(format!("voice-{id}.f32"));
-                let ok = !m.taps.lost(id)
+                let ok = rec.complete(length)
+                    && !m.taps.lost(id)
                     && length > 0
                     && write_floats(&raw, &rec.raw.pcm[..length])
                         .and_then(|_| write_floats(&voice, &rec.voice.pcm[..length]))
@@ -231,7 +251,14 @@ pub fn commands(
                     let _ = std::fs::remove_file(&raw);
                     let _ = std::fs::remove_file(&voice);
                 }
-                replies.publish((id, ok));
+                if replies.send((id, ok)).is_err() {
+                    return;
+                }
+            }
+            Some("finish") => {
+                if replies.send((id, false)).is_err() {
+                    return;
+                }
             }
             _ => {}
         }
@@ -244,7 +271,7 @@ mod tests {
     #[test]
     fn commands_save_aligned_files_and_preserve_session_after_write_failure() {
         let meters = Arc::<Meters>::default();
-        let ack = Arc::<Latest<(u64, bool)>>::default();
+        let (replies, ack) = mpsc::sync_channel(8);
         let ticks = AtomicU64::new(0);
         let (tx, rx) = mpsc::sync_channel(8);
         let nonce = std::time::SystemTime::now()
@@ -263,7 +290,7 @@ mod tests {
         };
         thread::scope(|scope| {
             let m = meters.clone();
-            let replies = ack.clone();
+
             let output = dir.clone();
             let clock = || ticks.load(Ordering::Acquire) as f64 / 48000.;
             scope.spawn(move || commands(m, output, clock, rx, replies));
@@ -280,6 +307,12 @@ mod tests {
                 meters
                     .taps
                     .push(Endpoint::Vac, 0, start, &[0.; 120], 1, false);
+                ticks.fetch_add(480, Ordering::Release);
+                let finish = clock();
+                ticks.fetch_add(960, Ordering::Release); // Late command delivery
+                tx.send(format!("finish {id} {finish}")).unwrap();
+                // Finish is in flight while the final VAC callback is delayed.
+                thread::sleep(Duration::from_millis(75));
                 meters.taps.push(
                     Endpoint::Vac,
                     120,
@@ -288,9 +321,10 @@ mod tests {
                     1,
                     false,
                 );
-                ticks.fetch_add(480, Ordering::Release);
-                tx.send(format!("finish {id}")).unwrap();
-                wait(&|| ack.take().is_some_and(|r| r == (id, id == 1)));
+                assert_eq!(
+                    ack.recv_timeout(Duration::from_secs(3)).unwrap(),
+                    (id, id == 1)
+                );
                 if id == 1 {
                     let raw = std::fs::read(dir.join("mic-1.f32")).unwrap();
                     let voice = std::fs::read(dir.join("voice-1.f32")).unwrap();
@@ -306,6 +340,24 @@ mod tests {
                     std::fs::remove_dir_all(&dir).unwrap();
                 }
             }
+            // A stopped VAC cannot acknowledge the boundary. Report failure
+            // and continue accepting control commands after the timeout.
+            std::fs::create_dir(&dir).unwrap();
+            tx.send("record 3 1".into()).unwrap();
+            wait(&|| meters.taps.active.load(Ordering::Acquire) == 3);
+            meters
+                .taps
+                .push(Endpoint::Mic, 0, clock(), &[0.5; 480], 1, false);
+            ticks.fetch_add(480, Ordering::Release);
+            tx.send("finish 3".into()).unwrap();
+            assert_eq!(
+                ack.recv_timeout(Duration::from_secs(3)).unwrap(),
+                (3, false)
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            tx.send("debug off".into()).unwrap();
+            wait(&|| !meters.debug.load(Ordering::Relaxed));
+            std::fs::remove_dir(&dir).unwrap();
             drop(tx);
         });
     }

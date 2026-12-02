@@ -2861,6 +2861,8 @@ class MainWindow(QMainWindow):
             hints["running"] = "DirectML에서 CPU 분리로 전환했어요." if notice.startswith("DirectML → CPU") else notice
         if status == "running" and s.get("overloaded"):
             hints["running"] += "  ·  지속적인 연산 부하로 입력 일부가 누락되고 있어요."
+            if s.get("provider") == "CPUExecutionProvider":
+                hints["running"] += " 게임이나 백그라운드 작업의 CPU 부하를 낮춰 주세요."
         losses = (
             ("capture_overflows", "마이크 오버플로", "회"),
             ("input_discarded", "입력 큐 폐기", "샘플"),

@@ -16,6 +16,42 @@ impl<T> Latest<T> {
     }
 }
 
+fn emit(value: serde_json::Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &value)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+pub fn write_pending<S>(
+    meters: &crate::meters::Meters,
+    replies: &std::sync::mpsc::Receiver<(u64, bool)>,
+    progress: &Latest<(f64, [u64; 4])>,
+    status: &Latest<S>,
+    serialize: impl FnOnce(S) -> serde_json::Value,
+) -> std::io::Result<()> {
+    use serde_json::json;
+    if let Ok((id, ok)) = replies.try_recv() {
+        emit(json!({"recorded":ok,"id":id}))?;
+    }
+    let period = meters
+        .capture_period
+        .swap(0, std::sync::atomic::Ordering::AcqRel);
+    if period > 0 {
+        emit(json!({"capture_opened":true,"period_frames":period}))?;
+    }
+    if let Some((sampled_at, [capture, denoise, model, output])) = progress.take() {
+        emit(
+            json!({"sampled_at":sampled_at,"progress":{"capture":capture,"denoise":denoise,"model":model,"output":output}}),
+        )?;
+    }
+    if let Some(s) = status.take() {
+        emit(serialize(s))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

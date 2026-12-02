@@ -1,8 +1,21 @@
 """Time-based engine supervision shared by the live controller and trace replay."""
 
+import math
+
 POLL_SECONDS = 0.5
 STARTUP_TIMEOUT = 25
 STATUS_TIMEOUT = 4
+
+
+def sample_time(message, received, latest):
+    """Rust QPC and Python monotonic share the Windows performance counter."""
+    kind = "progress" if "progress" in message else "status"
+    stamp = message.get("sampled_at", received)  # Also accept older engines.
+    if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+            or not 0 <= received - stamp <= 1.5 or stamp <= latest.get(kind, -1)):
+        return None
+    latest[kind] = stamp
+    return stamp
 
 
 def observe(progress, counts, now, running):

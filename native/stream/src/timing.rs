@@ -86,19 +86,28 @@ impl Drift {
 /// DirectML managed sessions evaluate non-overlapping windows of 64 measured hops.
 #[derive(Default)]
 pub struct GpuHopBudget {
+    heavy_windows: usize,
+    work_ms: f64,
     timed: usize,
     late: usize,
 }
 impl GpuHopBudget {
     pub fn exceeded(&mut self, elapsed_ms: f64) -> bool {
+        self.work_ms += elapsed_ms;
         self.timed += 1;
         self.late += usize::from(elapsed_ms > 8.);
         if self.timed < 64 {
             return false;
         }
-        let exceeded = self.late >= 48;
-        *self = Self::default();
-        exceeded
+        self.heavy_windows = if self.late >= 48 && self.work_ms > 64. * 8. {
+            self.heavy_windows + 1
+        } else {
+            0
+        };
+        self.work_ms = 0.;
+        self.timed = 0;
+        self.late = 0;
+        self.heavy_windows >= 2
     }
 }
 
@@ -268,5 +277,88 @@ mod tests {
             );
             position += 480;
         }
+    }
+}
+
+/// Capture timestamps are QPC seconds at the first frame. Keep an endpoint
+/// position anchor so draining several queued packets does not collapse time.
+#[derive(Default)]
+pub struct CaptureClock {
+    next: Option<(u64, f64)>,
+    trusted: bool,
+}
+impl CaptureClock {
+    pub fn first(
+        &mut self,
+        position: Option<u64>,
+        frames: usize,
+        qpc: Option<f64>,
+        arrived: f64,
+        discontinuity: bool,
+    ) -> (f64, Option<f64>) {
+        let duration = frames as f64 / 48000.;
+        let arrival_estimate = arrived - duration;
+        let previous = self.next.filter(|_| !discontinuity);
+        // A timestamp-error packet has neither a reliable QPC nor a device
+        // index. Step forward by the previous packet length when contiguous.
+        let position = position.or_else(|| previous.map(|(next, _)| next));
+        let predicted = previous
+            .and_then(|(next, end)| {
+                let gap = position?.checked_sub(next)?;
+                (gap <= 48000).then_some(end + gap as f64 / 48000.)
+            })
+            .filter(|t| *t <= arrived && arrived - *t <= 1.);
+        // Reject impossible ages and jumps from an otherwise contiguous device
+        // clock. A fresh stream/discontinuity is free to establish a new anchor.
+        let valid = qpc.filter(|&t| {
+            t > 0.
+                && t <= arrived
+                && arrived - t <= 1.
+                && (!self.trusted || predicted.is_none_or(|p| (t - p).abs() <= 0.002))
+        });
+        let first = valid.or(predicted).unwrap_or(arrival_estimate);
+        self.trusted = valid.is_some() || (self.trusted && predicted.is_some());
+        self.next = position
+            .and_then(|p| p.checked_add(frames as u64))
+            .map(|p| (p, first + duration));
+        (first, valid)
+    }
+}
+
+/// Managed live and virtual workers wait for the same 10 ms input blocks.
+pub fn waiting_for_chunk(chunk_ms: usize, processed: usize, queued: usize) -> bool {
+    chunk_ms > 10 && processed % (chunk_ms * 48) < 480 && queued < chunk_ms.div_ceil(10)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn delayed_reads_use_sample_position_and_reject_bad_device_times() {
+        let mut c = CaptureClock::default();
+        assert_eq!(c.first(Some(0), 480, Some(10.), 10.2, false).0, 10.);
+        assert_eq!(c.first(None, 480, None, 10.2, false).0, 10.01);
+        let (t, q) = c.first(Some(960), 480, Some(10.19), 10.2, false);
+        assert!((t - 10.02).abs() < 1e-8 && q.is_none());
+        let (t, q) = c.first(Some(0), 480, Some(200.), 11., true);
+        assert_eq!((t, q), (10.99, None));
+        assert_eq!(
+            c.first(Some(480), 480, Some(10.91), 11., false).1,
+            Some(10.91)
+        );
+    }
+    #[test]
+    fn transient_or_fast_average_hops_do_not_trigger_fallback() {
+        let mut b = GpuHopBudget::default();
+        for k in 0..512 {
+            assert!(!b.exceeded(if k % 128 < 64 { 10. } else { 2. }));
+        }
+        for k in 0..256 {
+            assert!(!b.exceeded(if k % 64 < 48 { 8.1 } else { 2. }));
+        }
+        for _ in 0..127 {
+            assert!(!b.exceeded(9.));
+        }
+        assert!(b.exceeded(9.));
     }
 }

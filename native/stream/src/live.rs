@@ -233,6 +233,7 @@ fn capture(
         samples: [0.; 480],
         raw: [0.; 480],
     };
+    let mut capture_clock = crate::timing::CaptureClock::default();
     let mut tap_gap = false;
     let mut offset = 0;
     let channels = usize::from(format.get_nchannels());
@@ -250,15 +251,20 @@ fn capture(
                 break;
             }
             let count = count as usize;
-            // Common marker clock: arrival minus this packet, identical to the Python control.
-            let first = now - count as f64 / 48000.;
+            let qpc = (!info.flags.timestamp_error && info.timestamp != 0)
+                .then_some(info.timestamp as f64 / 10_000_000.);
+            let (first, valid_qpc) = capture_clock.first(
+                (!info.flags.timestamp_error).then_some(info.index),
+                count,
+                qpc,
+                now,
+                info.flags.data_discontinuity,
+            );
             if s.trace {
                 rec.last_packet_frames = count;
-                rec.events.push((rec.frames, first));
-                rec.device_qpc.push(
-                    (!info.flags.timestamp_error && info.timestamp != 0)
-                        .then_some(info.timestamp as f64 / 10_000_000.),
-                );
+                // Keep historical callback-to-reader measurements comparable.
+                rec.events.push((rec.frames, now - count as f64 / 48000.));
+                rec.device_qpc.push(valid_qpc);
             }
             if rec.frames != 0 && info.flags.data_discontinuity {
                 rec.discontinuities += 1;
@@ -469,7 +475,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         0
     });
     let meters = control.as_ref().map(|c| c.meters.clone());
-    if let Some(c) = &control {
+    if let Some(c) = &mut control {
         c.start_monitor();
     }
     let mut converter = crate::timing::ClockConverter::default();
@@ -498,9 +504,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         let mut last = Instant::now();
         let processing = (|| -> Result<()> {
             while captured < settings.limit() {
-                if settings.chunk_ms > 10
-                    && captured % (settings.chunk_ms * 48) < 480
-                    && input.len() < settings.chunk_ms.div_ceil(10)
+                if crate::timing::waiting_for_chunk(settings.chunk_ms, captured, input.len())
                     && !source.is_finished()
                 {
                     ensure!(

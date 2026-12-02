@@ -35,7 +35,9 @@ cargo run --release --locked --manifest-path native/stream/Cargo.toml --example 
 | JSON 필드 | 의미 |
 |---|---|
 | `seconds`, `seed` | 가상 실행 시간 1~86,400초와 난수 시드. CLI 값이 우선한다. |
-| `gpu`, `buffer_ms` | DirectML 또는 CPU의 관리 모드 정책과 추가 버퍼 0~60 ms. 모델 작업은 두 경우 모두 Fast 8 ms 단위다. |
+| `gpu`, `buffer_ms` | DirectML 또는 CPU의 관리 모드 정책과 추가 버퍼 0~60 ms. 모델은 8 ms 홉 단위로 진행한다. |
+| `chunk_ms`, `fixed_buffer` | 8·16·24·32·40·48 ms 청크와 고정 버퍼 사용 여부. 실시간 엔진과 같이 8 ms 청크에서 적응형 버퍼를 사용할 수 있다. |
+| `quality` | 허용 손실·재생 부족 프레임 수, 최대 입력→콜백 지연(ms), 최소 재생 비율. [10분 지터 예시](scenarios/jitter.json) 참고. |
 | `packet_frames`, `output_period` | 입력에서 순환할 패킷 크기 목록(각 1~4,800프레임), VAC 요청 크기(48~480프레임). |
 | `capture_jitter_us`, `output_jitter_us` | 각 콜백에 더할 무작위 지연의 상한, 최대 30,000 µs. 같은 장치의 콜백 순서를 보존한다. |
 | `inference_us`, `denoise_us` | 8 ms 추론 홉별 균등 분포의 [최소, 최대] 시간과 480프레임 전처리 작업 시간(µs). |
@@ -48,8 +50,9 @@ cargo run --release --locked --manifest-path native/stream/Cargo.toml --example 
 - 매 VAC 콜백에서 PCM을 독립적으로 보관한 게시 데이터와 대조한다. 테스트는 샘플 중복·순서 역전, 공백의 비영(非零) 샘플, 게시한 프레임과 재생·폐기·잔여 프레임 합계의 불일치가 발생하면 실패한다.
 - `verified_frames`는 게시 데이터와 일치한 재생 프레임 수다. `render.starved`는 재생 부족으로 채운 프레임, `render.stale`은 만료되어 폐기한 프레임, `retained_frames`는 종료 시 큐에 남은 프레임이다. 장치 정지로 콜백 요청 자체가 생략된 양은 `missed_output_frames`에 따로 기록한다.
 - `first_post_fault_audio_ms`는 각 장애 종료 후 그 시점 이후에 수집한 PCM이 VAC 콜백에 처음 도달하기까지 걸린 가상 시간이다. 순서는 `faults`와 같고, IPC 장애 또는 종료까지 복구를 관측하지 못한 경우 값은 `null`이다.
-- `minute_windows`의 큐 점유량은 매 분 시점의 프레임 수다. 재생 부족·만료량은 누적값, 최대 지연은 해당 분에 재생한 샘플의 입력 시각부터 VAC 콜백까지의 추정값이다. `terminal`이 설정되면 해당 정책이 실행을 끝낸 시각과 이유를 확인한다. 모델링된 과부하 종료와 재생 부족은 관찰 결과이므로 종료 코드 0과 함께 보고될 수 있다.
-- `render.reserve_target`은 현재 목표 프레임 수, `buffered_frames`는 누적 삽입량, `reserve_released`는 안정된 구간에서 추가 지연을 줄이기 위해 제거한 무음 프레임 수다.
+- `minute_windows`의 큐 점유량은 매 분 시점의 프레임 수다. 재생 부족·만료량은 누적값, 최대 지연은 해당 분에 재생한 샘플의 입력 시각부터 VAC 콜백까지의 추정값이다. `terminal`이 설정되면 해당 정책이 실행을 끝낸 시각과 이유를 확인한다. `quality`가 있으면 조기 종료 또는 한도 초과 시 JSON을 쓴 뒤 실패 코드로 종료한다. 장애 관찰용 시나리오에서는 이 필드를 생략할 수 있다.
+- `render.reserve_target`은 현재 목표 프레임 수, `reserve_held`는 초기 여유분을 초과해 삽입한 뒤 아직 회수하지 않은 패딩, `buffered_frames`는 누적 삽입량, `reserve_released`는 안정된 구간에서 추가 지연을 줄이기 위해 제거한 무음 프레임 수다.
+- `lost_frames`는 첫 게시 홉 앞과 게시 홉 사이의 원본 누락, 만료 폐기, 부족 복구를 위해 줄인 무음을 합산한다. 종료 시 아직 처리 중인 꼬리는 제외한다. `played_fraction`은 장치 정지로 생략된 요청을 포함한 전체 출력 프레임 중 실제 PCM을 재생한 비율이다.
 - IPC 전송이 지연된 동안 상태와 진행 정보는 종류별로 최신 한 건씩 보관한다. `ipc_coalesced`는 새 값으로 교체한 건수다. IPC 기록에는 전송 시각과 전달 예정 시각을 나노초 단위로 저장한다. Python 재생 결과는 현행 watchdog이 처음 내린 판정이다. 입력한 장애의 원인과 비교해 오판을 재현할 수 있다.
 
-이 환경의 범위는 Fast 8 ms 단일 세션의 큐·재생·복구 정책이다. 추론 음질, 모델 내부 지연, Windows 스케줄러와 드라이버, stdout 파이프의 실제 역압, GUI의 자식 프로세스 재시작·종료는 별도 통합 시험 대상이다.
+Rust 시험은 1,464개 청크·버퍼·엔진 설정과 무작위 스케줄 96개를 검사한다. 별도의 자식 프로세스 시험은 OS stdout 파이프를 채운 동안 렌더링과 녹음 응답 순서를 검사한다. Python 생명주기 시험은 가짜 엔진 프로세스를 실제로 종료하고 교체한다. Windows 릴리스 시험에서는 실제 DF3·INT8 모델의 초기화 전후 파형을 대조한다. 드라이버 시각, 실제 DirectML 추론 시간, VAC 수신 지연과 음질은 Windows 실기기에서 측정한다.

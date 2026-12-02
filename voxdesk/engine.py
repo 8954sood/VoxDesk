@@ -342,11 +342,17 @@ class LiveEngine:
                     msg = json.loads(line)
                     with self.lock:
                         if serial != self.serial: return
+                        received = time.monotonic()
+                        sampled = received
+                        if "sampled_at" in msg:
+                            sampled = watchdog.sample_time(msg, received, session.latest_samples)
+                            if sampled is None:
+                                continue
                         if "initializing" in msg:
                             session.initializing = msg["initializing"]
                             session.deadline = time.monotonic() + watchdog.STARTUP_TIMEOUT
                         elif "progress" in msg:
-                            session.last_progress = time.monotonic()
+                            session.last_progress = sampled
                             watchdog.observe(session.progress, msg["progress"], session.last_progress,
                                              session.running_since is not None)
                         elif msg.get("capture_opened"):
@@ -358,11 +364,11 @@ class LiveEngine:
                         else:
                             session.initializing = None
                             if session.running_since is None:
-                                session.running_since = time.monotonic()
+                                session.running_since = sampled
                                 session.last_progress = max(session.last_progress, session.running_since)
-                            session.deadline = time.monotonic() + watchdog.STATUS_TIMEOUT
+                            session.deadline = sampled + watchdog.STATUS_TIMEOUT
                             self.state = dict(msg, notice=session.notice, capture=session.capture,
-                                              stream_id=proc.pid, heartbeat_at=time.monotonic())
+                                              stream_id=proc.pid, heartbeat_at=sampled)
                             session.ready.set()
                 proc.wait()
                 with self.lock:
@@ -468,7 +474,7 @@ class LiveEngine:
             if test_id is None or not session or self.state["state"] != "running" or session.test_id != test_id:
                 raise RuntimeError("마이크 테스트가 중단됐습니다.")
             event = session.test_event
-            session.send(f"finish {test_id}")
+            session.send(f"finish {test_id} {time.monotonic():.9f}")
         if not event.wait(3):
             raise RuntimeError("마이크 테스트 응답 시간 초과")
         with self.lock:
@@ -503,6 +509,7 @@ class _Session:
     def restart(self):
         self._close_pipes()
         self.initializing = None
+        self.latest_samples = {}
         self.progress = {}
         self.last_progress = 0.0
         self.running_since = None

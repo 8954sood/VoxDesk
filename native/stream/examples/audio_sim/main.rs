@@ -87,8 +87,9 @@ struct Wire {
     coalesced: usize,
 }
 impl Wire {
-    fn write(&mut self, message: Message, due: u64) -> Result<()> {
+    fn write(&mut self, mut message: Message, due: u64) -> Result<()> {
         if let Some(w) = &mut self.writer {
+            message.value["sampled_at"] = json!(message.sent as f64 / SECOND as f64);
             writeln!(
                 w,
                 "{}",
@@ -157,8 +158,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         PlaybackConfig {
             period: cfg.output_period,
             buffer_ms: cfg.buffer_ms,
-            chunk_ms: 8,
-            fixed_buffer: false,
+            chunk_ms: cfg.chunk_ms,
+            fixed_buffer: cfg.fixed_buffer,
             trace: false,
             stage_timing: true,
         },
@@ -167,6 +168,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         None,
         0,
     );
+    let mut capture_clock = voxdesk_stream::timing::CaptureClock::default();
+    let mut processed = 0;
     let mut mic = Clock::new(cfg.seed);
     let mut vac = Clock::new(cfg.seed ^ 0x9e3779b9);
     let mut rng = Rng::new(cfg.seed ^ 0x85ebca6b);
@@ -208,6 +211,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut discarded = 0;
     let mut carry = VecDeque::<f32>::with_capacity(864);
     let mut hop_source = 0;
+    let mut source_end = 0;
+    let mut unpublished = 0;
     let mut pending = VecDeque::<(usize, Output)>::new();
     let mut blocked_since = None;
     let mut overload_seen = false;
@@ -248,6 +253,13 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 missing_packet = true;
                 offset = 0;
             } else {
+                let (first, _) = capture_clock.first(
+                    Some(source as u64),
+                    frames,
+                    Some(sample_time(source) as f64 / SECOND as f64),
+                    seconds,
+                    missing_packet,
+                );
                 if missing_packet {
                     epoch += 1;
                     missing_packet = false;
@@ -257,7 +269,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     if offset == 0 {
                         partial.meta.at = source + i;
                         partial.meta.epoch = epoch;
-                        partial.first = seconds - (frames - i) as f64 / 48000.;
+                        partial.first = first + i as f64 / 48000.;
                     }
                     partial.samples[offset] = marker(source + i, cfg.quiet_ms_per_second);
                     offset += 1;
@@ -319,6 +331,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
             }
             while !tx.is_full() && !pending.is_empty() {
                 let (start, block) = pending.pop_front().unwrap();
+                unpublished += start - source_end;
+                source_end = start + 384;
                 oracle.submit(&block, start);
                 tx.push(block).ok().context("unexpected full output ring")?;
                 generated += 384;
@@ -345,7 +359,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 inference_due = now + MS;
             }
         }
-        if inference_due == NEVER {
+        if inference_due == NEVER
+            && !voxdesk_stream::timing::waiting_for_chunk(cfg.chunk_ms, processed, denoised.len())
+        {
             if let Some(block) = next_input(&denoised, expected, true) {
                 if block.meta.discontinuous(expected, last_epoch) {
                     ensure!(block.meta.at >= expected, "input sequence reversed");
@@ -355,6 +371,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     hop_source = block.meta.at;
                     converter = ClockConverter::default();
                 }
+                processed += 480;
                 last_epoch = block.meta.epoch;
                 expected = block.meta.at + 480;
                 let shortages = render.report.starved as u64;
@@ -484,8 +501,12 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 + retained,
         "published PCM conservation failed"
     );
+    // Conservative loss bound includes silent input too. Starvation is
+    // budgeted separately because a late voiced frame may still be played.
+    let lost_frames = unpublished + r.stale + r.recovered_quiet;
+    let played_fraction = r.played as f64 / (r.requested + skipped_output).max(1) as f64;
     Ok(
-        json!({"scenario":cfg,"elapsed_ms":stopped_at as f64/MS as f64,"terminal":terminal,
+        json!({"lost_frames":lost_frames,"played_fraction":played_fraction,"scenario":cfg,"elapsed_ms":stopped_at as f64/MS as f64,"terminal":terminal,
         "mic_frames":captured,"missing_mic_frames":source-captured,"missed_output_frames":skipped_output,
         "minute_windows":windows,"max_callback_interval_ms":max_callback_interval as f64/MS as f64,"input_gap_frames":discarded,"input_resets":resets,
         "sustained_load":overload_seen,"model_frames":generated,"published_frames":oracle.submitted,
@@ -494,6 +515,20 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         "first_post_fault_audio_ms":recovery,"observed_ppm":drift.observed_ppm,"correction_ppm":drift.ppm,
         "ipc_coalesced":wire.coalesced,"ipc_dropped":wire.dropped,"ipc_delayed":wire.delayed}),
     )
+}
+
+fn check_quality(cfg: &Scenario, report: &Value) -> Result<()> {
+    if let Some(q) = &cfg.quality {
+        ensure!(
+            report["terminal"].is_null()
+                && report["lost_frames"].as_u64().unwrap() <= q.max_lost_frames as u64
+                && report["render"]["starved"].as_u64().unwrap() <= q.max_starved_frames as u64
+                && report["max_callback_age_ms"].as_f64().unwrap() <= q.max_age_ms
+                && report["played_fraction"].as_f64().unwrap() >= q.min_played_fraction,
+            "audio quality budget exceeded (see JSON report and scenario limits)"
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -532,16 +567,94 @@ fn main() -> Result<()> {
     let output = trace
         .map(|p| File::create_new(&p).with_context(|| format!("cannot create {p}")))
         .transpose()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&simulate(&cfg, output)?)?
-    );
-    Ok(())
+    let report = simulate(&cfg, output)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    check_quality(&cfg, &report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_supported_playout_settings_meet_clean_stream_budgets() {
+        for chunk_ms in [8, 16, 24, 32, 40, 48] {
+            for fixed_buffer in [false, true] {
+                for gpu in [false, true] {
+                    for buffer_ms in 0..=60 {
+                        let cfg = Scenario {
+                            seconds: 1,
+                            chunk_ms,
+                            buffer_ms,
+                            fixed_buffer,
+                            gpu,
+                            quality: Some(QualityLimits {
+                                max_lost_frames: 0,
+                                max_starved_frames: 384,
+                                max_age_ms: (chunk_ms + buffer_ms + 24) as f64,
+                                min_played_fraction: 0.87,
+                            }),
+                            ..Default::default()
+                        };
+                        let report = simulate(&cfg, None).unwrap();
+                        check_quality(&cfg, &report).unwrap_or_else(|e| panic!("{e} {report}"));
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+        #[test]
+        fn randomized_schedules_preserve_pcm_and_reserve_bounds(
+            ms in 0usize..=60, chunk in 1usize..=6, gpu in proptest::bool::ANY,
+            fixed in proptest::bool::ANY, period in 48u32..=480, jitter in 0u32..=30000,
+            packets in proptest::collection::vec(1usize..=1920,1..6), seed in proptest::num::u64::ANY
+        ) {
+            let cfg=Scenario {seconds:2, seed, gpu, buffer_ms:ms,chunk_ms:8*chunk,
+                fixed_buffer:fixed, output_period:period, capture_jitter_us:jitter,
+                output_jitter_us:jitter, packet_frames:packets, ..Default::default()};
+            let report=simulate(&cfg,None).unwrap();
+            proptest::prop_assert!(report["terminal"].is_null());
+            let render=&report["render"];
+            proptest::prop_assert!(render["reserve_held"].as_u64().unwrap() <= render["reserve_target"].as_u64().unwrap());
+            proptest::prop_assert!(render["reserve_target"].as_u64().unwrap() <= ms as u64*48);
+        }
+    }
+
+    #[test]
+    fn cpu_under_sustained_pressure_stays_on_cpu_and_recovers_latest_input() {
+        for chunk_ms in [8, 16, 24, 32, 40, 48] {
+            let cfg = Scenario {
+                seconds: 5,
+                chunk_ms,
+                inference_us: [15000, 15000],
+                ..Default::default()
+            };
+            let r = simulate(&cfg, None).unwrap();
+            assert!(r["terminal"].is_null() && r["sustained_load"] == true);
+            assert!(
+                r["input_resets"].as_u64().unwrap() > 0
+                    && r["verified_frames"].as_u64().unwrap() > 48000
+            );
+        }
+    }
+
+    #[test]
+    fn quality_failure_is_independent_of_pcm_conservation() {
+        let cfg = Scenario {
+            seconds: 2,
+            quality: Some(QualityLimits {
+                max_lost_frames: 0,
+                max_starved_frames: 0,
+                max_age_ms: 1.,
+                min_played_fraction: 1.,
+            }),
+            ..Default::default()
+        };
+        let report = simulate(&cfg, None).unwrap();
+        assert!(check_quality(&cfg, &report).is_err());
+    }
     #[test]
     fn output_pause_at_end_preserves_pending_tail() {
         let cfg = Scenario {
@@ -591,7 +704,11 @@ mod tests {
             inference_us: [9000, 9000],
             ..Default::default()
         };
-        assert_eq!(simulate(&cfg, None).unwrap()["terminal"], "gpu_hop_budget");
+        for chunk_ms in [8, 16, 24, 32, 40, 48] {
+            cfg.chunk_ms = chunk_ms;
+            assert_eq!(simulate(&cfg, None).unwrap()["terminal"], "gpu_hop_budget");
+        }
+        cfg.chunk_ms = 8;
         cfg.gpu = false;
         cfg.faults.push(Fault {
             stage: Stage::Output,

@@ -14,5 +14,11 @@
   "quiet_ms_per_second": 200,
   "output_ppm": 200,
   "capture_jitter_us": 2000,
-  "output_jitter_us": 4000
+  "output_jitter_us": 4000,
+  "quality": {
+    "max_lost_frames": 0,
+    "max_starved_frames": 3000,
+    "max_age_ms": 60,
+    "min_played_fraction": 0.999
+  }
 }

@@ -18,3 +18,6 @@ wasapi = "0.28"
 
 [profile.release]
 lto = "thin"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

@@ -29,6 +29,15 @@ jobs:
       - run: rustup override set 1.94.1
       - name: Test shared Rust policies and virtual devices
         run: cargo test --locked --manifest-path native/stream/Cargo.toml --lib --example audio_sim
+      - name: Enforce ten-minute jitter loss and latency budgets
+        run: |
+          cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+            --scenario native/stream/examples/audio_sim/scenarios/jitter.json
+      - name: Enforce 24-hour clock and intermittent overload budgets
+        run: |
+          for scenario in clock irregular-day; do
+            cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- --scenario "native/stream/examples/audio_sim/scenarios/$scenario.json" --seconds 86400 > "$RUNNER_TEMP/$scenario.json"
+          done
       - name: Test watchdog replay and replay injected interruptions
         run: |
           python3 -m unittest discover -s tests -p test_audio_watchdog_replay.py

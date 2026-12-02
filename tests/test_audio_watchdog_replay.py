@@ -61,3 +61,16 @@ class AudioWatchdogReplayTests(unittest.TestCase):
     def test_missing_end_record_is_invalid(self):
         with self.assertRaisesRegex(ValueError, "missing end_ns"):
             replay([message(0, {"state": "running"})])
+
+
+    def test_delayed_burst_cannot_refresh_session_or_overwrite_newer_counts(self):
+        from voxdesk.watchdog import sample_time
+        rows = [message(0, {"state": "running","sampled_at": 0.}),
+                message(0, {"progress":{"capture": 0},"sampled_at": 0.}),
+                message(100, {"state":"running","sampled_at": .1}, delay_ms=3900),
+                message(200, {"progress":{"capture": 1},"sampled_at": .2}, delay_ms=3800),
+                {"end_ns":5_000_000_000}]
+        assert replay(rows)["reason"] == "Rust IPC 응답 시간 초과"
+        last = {}
+        assert sample_time({"progress": {}, "sampled_at": 2.},2.1,last) == 2.
+        assert sample_time({"progress": {}, "sampled_at": 1.9},2.2,last) is None

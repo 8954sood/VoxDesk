@@ -8,5 +8,6 @@
     {"at_ms": 1200000, "ppm": 40},
     {"at_ms": 1800000, "ppm": 500},
     {"at_ms": 2400000, "ppm": 0}
-  ]
+  ],
+  "quality": {"max_lost_frames": 0, "max_starved_frames": 4800, "max_age_ms": 100, "min_played_fraction": 0.9999}
 }
