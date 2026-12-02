@@ -141,3 +141,19 @@ def test_optional_noise_download_is_explicit_atomic_and_offline(tmp_path, monkey
     with pytest.raises(RuntimeError, match="DeepFilterNet3"):
         offline.weights(variant)
     assert s.prepare(variant, online=True) and s.weights(variant) == blob
+
+
+def test_content_is_rechecked_after_coarse_timestamp_settles(tmp_path, files, monkeypatch):
+    store = ms.ModelStore(tmp_path, fetch=fake_fetch(files, []))
+    monkeypatch.setattr(store, "_cacheable", lambda stamp: False)
+    assert store.prepare("int8", online=True)
+    path = store.root / "chunk_int8.onnx"
+    same_tick = store._stamp(path)
+    stat = store._stamp
+    monkeypatch.setattr(store, "_stamp", lambda p: same_tick if p == path else stat(p))
+    assert store.ready("int8")
+    with path.open("r+b") as f:
+        f.write(b"x")
+    monkeypatch.setattr(store, "_cacheable", lambda stamp: True)
+    assert not store.ready("int8")
+    assert not store.prepare("int8")

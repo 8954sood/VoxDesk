@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -90,9 +91,14 @@ class ModelStore:
         except OSError:
             return None
 
+    @staticmethod
+    def _cacheable(stamp):
+        # A Windows filesystem can give two same-size writes the same mtime.
+        # Only reuse a digest checked after the modification tick has elapsed.
+        return os.name != "nt" or time.time_ns() - stamp[1] > 2_000_000_000
+
     def _trusted(self, name):
-        stamp = self._stamp(self.root / name)
-        return stamp is not None and self._verified.get(name) == stamp
+        return self._valid_cache(name, lambda: False, previously_verified=True)
 
     def ready(self, precision):
         return all(self._trusted(name) for name in self.names(precision))
@@ -100,14 +106,18 @@ class ModelStore:
     def bytes_needed(self, precision):
         return sum(self.assets[name][0] for name in self.names(precision) if not self._trusted(name))
 
-    def _valid_cache(self, name, cancel):
+    def _valid_cache(self, name, cancel, *, previously_verified=False):
         path = self.root / name
         stamp = self._stamp(path)
         size, expected = self.assets[name]
         if not stamp or stamp[0] != size:
             return False
-        if self._verified.get(name) == stamp:
-            return True
+        last_stamp, valid, reusable = self._verified.get(name, (None, False, False))
+        if last_stamp == stamp and reusable:
+            return valid
+        if previously_verified and (last_stamp != stamp or not valid):
+            return False
+        cacheable = self._cacheable(stamp)
         sha = hashlib.sha256()
         try:
             with path.open("rb") as fin:
@@ -116,10 +126,11 @@ class ModelStore:
                     sha.update(chunk)
         except OSError:
             return False
-        if sha.hexdigest() != expected or self._stamp(path) != stamp:
+        if self._stamp(path) != stamp:
             return False
-        self._verified[name] = stamp
-        return True
+        valid = sha.hexdigest() == expected
+        self._verified[name] = (stamp, valid, cacheable)
+        return valid
 
     def _install(self, name, src, cancel, update):
         size, expected = self.assets[name]
@@ -146,7 +157,9 @@ class ModelStore:
                 os.fsync(out.fileno())
             _check_cancel(cancel)
             os.replace(temp, final)
-            self._verified[name] = self._stamp(final)
+            stamp = self._stamp(final)
+            if stamp:
+                self._verified[name] = (stamp, True, self._cacheable(stamp))
         finally:
             Path(temp).unlink(missing_ok=True)
 
@@ -212,7 +225,6 @@ class DeepFilterStore(ModelStore):
     def __init__(self, data_dir, *, fetch=None):
         super().__init__(data_dir, fetch=fetch)
         self.root = Path(data_dir) / "models" / "deepfilternet3" / DF_REV
-        self._checked = {}
 
     @staticmethod
     def names(variant):
@@ -222,14 +234,7 @@ class DeepFilterStore(ModelStore):
         return DF_BASE + name
 
     def installed(self, variant):
-        name = DF_FILES[variant]
-        stamp = self._stamp(self.root / name)
-        if stamp is None:
-            return False
-        if self._checked.get(name) != stamp:
-            self._valid_cache(name, lambda: False)
-            self._checked[name] = stamp
-        return self._trusted(name)
+        return self._valid_cache(DF_FILES[variant], lambda: False)
 
     def weights(self, variant):
         name = DF_FILES[variant]
