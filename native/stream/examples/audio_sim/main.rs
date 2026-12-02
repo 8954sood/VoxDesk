@@ -152,10 +152,14 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
     cfg.validate()?;
     let end = cfg.seconds * SECOND;
     let raw = ArrayQueue::new(RAW_CAPACITY);
-    let denoised = ArrayQueue::new(DENOISED_CAPACITY);
+    let trace = cfg.pipeline_trace.as_ref();
+    let delay = trace.filter(|_| !cfg.gpu).map(|t| t.filter_delay_frames);
+    let recovery_policy = RecoveryPolicy::for_cpu_filter(cfg.chunk_ms, delay);
+    let denoised = FilteredInputQueue::new(recovery_policy);
     let (mut tx, rx) = RingBuffer::new(OUTPUT_CAPACITY);
     let mut render = Render::new(
         PlaybackConfig {
+            recovery: recovery_policy,
             period: cfg.output_period,
             buffer_ms: cfg.buffer_ms,
             chunk_ms: cfg.chunk_ms,
@@ -183,9 +187,7 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
     let mut mono = vec![0.; period];
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
-    let trace = cfg.pipeline_trace.as_ref();
-    let delay = trace.filter(|_| !cfg.gpu).map(|t| t.filter_delay_frames);
-    let mut publication = PublicationTiming::with_cpu_filter_delay(delay);
+    let mut publication = PublicationTiming::with_cpu_filter_delay(delay, recovery_policy);
     let mut publication_budget = 0;
     let mut pipeline_load = InputLoad::default();
     let mut inference_load = InputLoad::default();
@@ -260,7 +262,7 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
     let mut max_queued = 0;
     let mut gap = 0;
     let mut max_gap = 0;
-    loop {
+    'events: loop {
         // Tie order is part of the fixture: capture, denoise, publish, render, monitor.
         let now = mic
             .next
@@ -323,7 +325,7 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
             block.meta.filtered_at = filtered as usize;
             df_expected = block.meta.at + 480;
             filtered += 480;
-            publish_input(&denoised, block, true)?;
+            denoised.publish(block, true)?;
             df_due = NEVER;
         }
         if df_job.is_none() {
@@ -372,12 +374,13 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
                 oracle.submit(&block, start, source_frames);
                 let first = block.first;
                 tx.push(block).ok().context("unexpected full output ring")?;
-                publication_budget = publication.observe(seconds, first);
+                publication_budget =
+                    publication.observe(seconds, first, drift.observed_ppm.map(f64::round));
                 generated += source_frames as u64;
                 blocked_since = None;
             }
             if pending.is_empty() {
-                if carry.len() >= required_input {
+                if carry.len() >= required_input && !denoised.superseded(expected) {
                     hop_start = now;
                     inference_due = next_hop(now);
                 } else {
@@ -397,10 +400,10 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
                 inference_due = now + MS;
             }
         }
-        if inference_due == NEVER
+        while inference_due == NEVER
             && !voxdesk_stream::timing::waiting_for_chunk(cfg.chunk_ms, processed, denoised.len())
         {
-            if let Some(block) = next_input(&denoised, expected, true) {
+            if let Some(block) = denoised.next(expected, true) {
                 if block.meta.discontinuous(expected, last_epoch) {
                     ensure!(block.meta.at >= expected, "input sequence reversed");
                     discarded += block.meta.at - expected;
@@ -431,7 +434,7 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
                 if cfg.gpu && model_overload {
                     terminal = Some("sustained_gpu_input_loss");
                     stopped_at = now;
-                    break;
+                    break 'events;
                 }
                 carry.extend(block.samples);
                 if carry.len() >= required_input {
@@ -443,6 +446,8 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
                     wire.send(cfg, now, false, || json!({"state":"running"}))?;
                     last_status = Some(now);
                 }
+            } else {
+                break;
             }
         }
         if now == vac.next {

@@ -337,7 +337,7 @@ fn denoise(
     cfg: &Config,
     s: &Settings,
     stimulus: Option<&[f32]>,
-    tx: &ArrayQueue<Input>,
+    tx: &FilteredInputQueue,
     separator: thread::Thread,
     stop: &AtomicBool,
     meters: Option<&crate::control::Meters>,
@@ -388,7 +388,7 @@ fn denoise(
                             );
                         }
                     }
-                    publish_input(tx, block, recover)?;
+                    tx.publish(block, recover)?;
                     peak = peak.max(tx.len());
                     separator.unpark();
                     frames += 480;
@@ -420,7 +420,12 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         stimulus.is_none_or(|s| s.len() == settings.samples),
         "Incorrect stimulus duration"
     );
-    let input = ArrayQueue::new(DENOISED_CAPACITY);
+    let filter_delay = (cfg.denoise && !cfg.gpu).then(|| cfg.df_delay - cfg.df_advance);
+    let recovery = RecoveryPolicy::for_cpu_filter(
+        settings.chunk_ms,
+        filter_delay.filter(|_| settings.managed),
+    );
+    let input = FilteredInputQueue::new(recovery);
     let recover = settings.managed;
     let (mut send_output, output) = RingBuffer::<Output>::new(OUTPUT_CAPACITY);
     let limit = settings.samples + 48000 * 2;
@@ -438,6 +443,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
     }
     let render = Render::new(
         PlaybackConfig {
+            recovery,
             period: settings.period,
             chunk_ms: settings.chunk_ms,
             buffer_ms: settings.buffer_ms,
@@ -479,8 +485,8 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         c.start_monitor(settings.period);
     }
     let mut converter = crate::timing::ClockConverter::default();
-    let filter_delay = (cfg.denoise && !cfg.gpu).then(|| cfg.df_delay - cfg.df_advance);
-    let mut publication = crate::timing::PublicationTiming::with_cpu_filter_delay(filter_delay);
+    let mut publication =
+        crate::timing::PublicationTiming::with_cpu_filter_delay(filter_delay, recovery);
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
         let source = scope.spawn(|| {
             denoise(
@@ -516,7 +522,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                     thread::park_timeout(Duration::from_millis(2));
                     continue;
                 }
-                if let Some(block) = next_input(&input, expected, recover) {
+                if let Some(block) = input.next(expected, recover) {
                     if block.meta.discontinuous(expected, epoch) {
                         epoch = block.meta.epoch;
                         processor
@@ -562,8 +568,9 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                     processor.monitor_inference = meters
                         .as_ref()
                         .is_some_and(|m| m.debug.load(Ordering::Relaxed));
+                    let superseded = || input.superseded(expected);
                     processor
-                        .process(&block.samples, |pcm| {
+                        .process_until_gap(&block.samples, superseded, |pcm| {
                             let mut packet = Output {
                                 first: block.first
                                     + ((generated - segment_generated) as f64
@@ -598,8 +605,10 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                             generated += pcm.len();
                             if let Some(m) = &meters {
                                 m.published.fetch_add(packet_len as u64, Ordering::Relaxed);
+                                let measured = m.observed_ppm.load(Ordering::Relaxed);
+                                let observed = (measured != i64::MIN).then_some(measured as f64);
                                 m.publication_budget_frames.store(
-                                    publication.observe(clock(), first) as u64,
+                                    publication.observe(clock(), first, observed) as u64,
                                     Ordering::Relaxed,
                                 );
                                 m.generated.store(generated as u64, Ordering::Relaxed);

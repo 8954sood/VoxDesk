@@ -489,6 +489,15 @@ impl Processor {
     pub fn process(
         &mut self,
         denoised: &[f32; 480],
+        emit: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        self.process_until_gap(denoised, || false, emit)
+    }
+
+    pub fn process_until_gap(
+        &mut self,
+        denoised: &[f32; 480],
+        superseded: impl Fn() -> bool,
         mut emit: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
         let skip = self.skip.min(denoised.len());
@@ -558,6 +567,10 @@ impl Processor {
                         self.first = false;
                         self.window[384] = y;
                         self.filled = 385;
+                    }
+                    if superseded() {
+                        // The next block necessarily restarts the recurrent model.
+                        return Ok(());
                     }
                 }
             }

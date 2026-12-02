@@ -1,5 +1,5 @@
 //! Endpoint clock and playout-delay correction sampled outside the device callbacks.
-use crate::audio::Output;
+use crate::audio::{Output, RecoveryPolicy};
 
 /// Publication budget in 48 kHz frames, based on the age of a hop's first sample.
 #[derive(Default)]
@@ -11,22 +11,22 @@ pub struct PublicationTiming {
     typical_age: Option<f64>,
     recovering: bool,
     gap_margin: usize,
+    clock_recovery: bool,
     interrupted: bool,
 }
 
 impl PublicationTiming {
-    pub fn with_cpu_filter_delay(delay_frames: Option<usize>) -> Self {
-        // For the low-latency filter, protect one model hop and the samples
-        // still held by the filter if this session experiences a long stall.
+    pub fn with_cpu_filter_delay(delay_frames: Option<usize>, policy: RecoveryPolicy) -> Self {
         Self {
             gap_margin: delay_frames
                 .filter(|&n| n <= 480)
                 .map_or(0, |n| 3 * crate::audio::HOP + n),
+            clock_recovery: policy == RecoveryPolicy::LowLatencyCpu,
             ..Self::default()
         }
     }
 
-    pub fn observe(&mut self, now: f64, first_sample: f64) -> usize {
+    pub fn observe(&mut self, now: f64, first_sample: f64, observed_ppm: Option<f64>) -> usize {
         const WINDOW: f64 = 180.;
         const HOP_FRAMES: f64 = (3 * crate::audio::HOP) as f64;
         let age = ((now - first_sample).max(0.) * 48000.).ceil();
@@ -57,7 +57,17 @@ impl PublicationTiming {
             self.peak = self.peak.max(age as usize);
         }
         *typical += (age - *typical).clamp(-HOP_FRAMES, HOP_FRAMES) / 128.;
-        self.peak.max(self.previous_peak) + if self.interrupted { self.gap_margin } else { 0 }
+        let margin = if !self.interrupted {
+            0
+        } else if self.clock_recovery {
+            // Protect one 10 ms filter block plus 20 s of measured VAC-minus-mic
+            // clock skew. Use endpoint counts, independent of playout feedback.
+            let skew_frames = observed_ppm.unwrap_or(0.).clamp(-500., 500.) * 20. * 48000. / 1e6;
+            (480. + skew_frames).clamp(240., 960.).round() as usize
+        } else {
+            self.gap_margin
+        };
+        self.peak.max(self.previous_peak) + margin
     }
 
     pub fn target_age(reserve: usize, publication_budget: usize, period: u32) -> usize {
@@ -266,7 +276,7 @@ mod tests {
     fn publication_age_tracks_slow_hops_and_excludes_the_outage_backlog() {
         let mut timing = PublicationTiming::default();
         let sample = |t: &mut PublicationTiming, at: usize, age: usize| {
-            t.observe(at as f64 / 48000., (at - age) as f64 / 48000.)
+            t.observe(at as f64 / 48000., (at - age) as f64 / 48000., None)
         };
         sample(&mut timing, 4800, 960);
         sample(&mut timing, 5500, 1276);
@@ -284,16 +294,36 @@ mod tests {
 
     #[test]
     fn low_latency_filter_adds_one_restart_margin_only_after_a_late_publication() {
-        for (delay, margin) in [(None, 0), (Some(216), 600), (Some(1440), 0)] {
-            let mut timing = PublicationTiming::with_cpu_filter_delay(delay);
-            let normal = timing.observe(1., 0.98);
+        for (delay, observed, margin) in [
+            (None, Some(500.), 0),
+            (Some(1440), Some(500.), 0),
+            (Some(216), None, 480),
+            (Some(216), Some(125.), 600),
+            (Some(216), Some(-125.), 360),
+            (Some(216), Some(-1000.), 240),
+            (Some(216), Some(1000.), 960),
+        ] {
+            let mut timing = PublicationTiming::with_cpu_filter_delay(
+                delay,
+                RecoveryPolicy::for_cpu_filter(8, delay),
+            );
+            let normal = timing.observe(1., 0.98, observed);
             // A paused input returning with fresh samples needs no extra headroom.
-            assert!(timing.observe(2., 1.98).abs_diff(normal) <= 1);
-            let late = timing.observe(3., 2.8);
+            assert!(timing.observe(2., 1.98, observed).abs_diff(normal) <= 1);
+            let late = timing.observe(3., 2.8, observed);
             assert!(late.abs_diff(normal + margin) <= 1);
-            assert_eq!(timing.observe(3.008, 2.82), late);
-            assert_eq!(timing.observe(4., 3.8), late);
+            assert_eq!(timing.observe(3.008, 2.82, observed), late);
+            assert_eq!(timing.observe(4., 3.8, observed), late);
         }
+    }
+
+    #[test]
+    fn standard_chunk_preserves_its_fixed_recovery_margin() {
+        let mut timing =
+            PublicationTiming::with_cpu_filter_delay(Some(216), RecoveryPolicy::Standard);
+        let normal = timing.observe(1., 0.98, None);
+        let late = timing.observe(3., 2.8, Some(-500.));
+        assert!(late.abs_diff(normal + 600) <= 1);
     }
 
     #[test]

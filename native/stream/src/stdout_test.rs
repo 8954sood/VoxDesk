@@ -27,6 +27,7 @@ fn slow_stdout() {
         let (mut audio, consumer) = rtrb::RingBuffer::new(4);
         let mut render = Render::new(
             PlaybackConfig {
+                recovery: RecoveryPolicy::Standard,
                 chunk_ms: 8,
                 buffer_ms: 0,
                 fixed_buffer: false,
