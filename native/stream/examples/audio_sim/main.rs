@@ -15,6 +15,7 @@ use std::{
 };
 use voxdesk_stream::{
     audio::*,
+    telemetry::Latest,
     timing::{ClockConverter, Drift, GpuHopBudget, InputLoad},
 };
 
@@ -60,6 +61,7 @@ fn input(at: usize, epoch: u64, first: f64) -> Input {
         meta: InputMetadata {
             at,
             df_start_frame: 0,
+            filtered_at: 0,
             epoch,
         },
         first,
@@ -70,29 +72,75 @@ fn input(at: usize, epoch: u64, first: f64) -> Input {
     }
 }
 
+struct Message {
+    sent: u64,
+    value: Value,
+}
+#[derive(Default)]
 struct Wire {
     writer: Option<BufWriter<File>>,
-    last_delivery: u64,
+    status: Latest<Message>,
+    progress: Latest<Message>,
+    resume: Option<u64>,
     dropped: usize,
     delayed: usize,
+    coalesced: usize,
 }
 impl Wire {
-    fn send(&mut self, cfg: &Scenario, now: u64, make: impl FnOnce() -> Value) -> Result<()> {
+    fn write(&mut self, message: Message, due: u64) -> Result<()> {
+        if let Some(w) = &mut self.writer {
+            writeln!(
+                w,
+                "{}",
+                json!({"sent_ns":message.sent,"ns":due,"message":message.value})
+            )?;
+        }
+        Ok(())
+    }
+    fn advance(&mut self, now: u64) -> Result<()> {
+        if let Some(due) = self.resume
+            && now >= due
+        {
+            self.resume = None;
+            let mut retained = [self.status.take(), self.progress.take()];
+            retained.sort_by_key(|x| x.as_ref().map(|m| m.sent));
+            for msg in retained.into_iter().flatten() {
+                self.write(msg, due)?;
+            }
+        }
+        Ok(())
+    }
+    fn send(
+        &mut self,
+        cfg: &Scenario,
+        now: u64,
+        progress: bool,
+        make: impl FnOnce() -> Value,
+    ) -> Result<()> {
+        self.advance(now)?;
         if cfg.active(Stage::IpcDrop, now).is_some() {
             self.dropped += 1;
-            return Ok(());
-        }
-        let due = cfg
-            .active(Stage::IpcDelay, now)
-            .map_or(now, Fault::end)
-            .max(self.last_delivery);
-        self.last_delivery = due;
-        self.delayed += usize::from(due > now);
-        if let Some(writer) = &mut self.writer {
-            writeln!(
-                writer,
-                "{}",
-                json!({"sent_ns":now,"ns":due,"message":make()})
+        } else if let Some(delay) = cfg.active(Stage::IpcDelay, now) {
+            let slot = if progress {
+                &self.progress
+            } else {
+                &self.status
+            };
+            let value = if self.writer.is_some() {
+                make()
+            } else {
+                Value::Null
+            };
+            self.coalesced += usize::from(slot.publish(Message { sent: now, value }));
+            self.resume = Some(delay.end());
+            self.delayed += 1;
+        } else if self.writer.is_some() {
+            self.write(
+                Message {
+                    sent: now,
+                    value: make(),
+                },
+                now,
             )?;
         }
         Ok(())
@@ -111,7 +159,6 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
             buffer_ms: cfg.buffer_ms,
             chunk_ms: 8,
             fixed_buffer: false,
-            cpu: !cfg.gpu,
             trace: false,
             stage_timing: true,
         },
@@ -133,8 +180,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut mono = vec![0.; period];
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
-    let mut converting = false;
-    let mut load = InputLoad::default();
+    let mut pipeline_load = InputLoad::default();
+    let mut inference_load = InputLoad::default();
+    let mut output_waits = 0;
     let mut epoch = 0;
     let mut source = 0;
     let mut captured = 0;
@@ -169,9 +217,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
     let mut oracle = Oracle::default();
     let mut wire = Wire {
         writer: trace.map(BufWriter::new),
-        last_delivery: 0,
-        dropped: 0,
-        delayed: 0,
+        ..Default::default()
     };
     let mut recovery = vec![None; cfg.faults.len()];
     let mut output_gap = false;
@@ -231,7 +277,8 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
             mic.schedule(cfg.packet_frames[packet], 0, cfg.capture_jitter_us);
         }
         if now == df_due {
-            let block = df_job.take().unwrap();
+            let mut block = df_job.take().unwrap();
+            block.meta.filtered_at = filtered as usize;
             df_expected = block.meta.at + 480;
             filtered += 480;
             publish_input(&denoised, block, true)?;
@@ -266,12 +313,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     pcm: [0.; MAX_OUTPUT + 1],
                 };
                 let correction = drift.ppm.round();
-                converting |= correction != 0.;
-                if converting {
-                    out.len = converter.convert(&hop, correction, &mut out.pcm);
-                } else {
-                    out.pcm[..384].copy_from_slice(&hop);
-                }
+                converter.convert(&hop, correction, &mut out);
                 pending.push_back((hop_source, out));
                 hop_source += 384;
             }
@@ -291,6 +333,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                     inference_due = NEVER;
                 }
             } else {
+                if blocked_since.is_none() {
+                    output_waits += 1;
+                }
                 let blocked = *blocked_since.get_or_insert(now);
                 if now - blocked >= SECOND {
                     terminal = Some("vac_output_timeout");
@@ -312,9 +357,18 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 }
                 last_epoch = block.meta.epoch;
                 expected = block.meta.at + 480;
-                let overloaded = load.sustained(block.first, discarded);
-                overload_seen |= overloaded;
-                if cfg.gpu && overloaded {
+                let shortages = render.report.starved as u64;
+                let depth = denoised.len();
+                overload_seen |=
+                    pipeline_load.sustained(seconds, block.meta.at, shortages, depth, 0);
+                let model_overload = inference_load.sustained(
+                    seconds,
+                    block.meta.filtered_at,
+                    shortages,
+                    depth,
+                    output_waits,
+                );
+                if cfg.gpu && model_overload {
                     terminal = Some("sustained_gpu_input_loss");
                     stopped_at = now;
                     break;
@@ -324,7 +378,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 inference_due = next_hop(now);
                 job = Some((block.meta.at, block.first));
                 if last_status.is_none_or(|at| now - at >= 100 * MS) {
-                    wire.send(cfg, now, || json!({"state":"running"}))?;
+                    wire.send(cfg, now, false, || json!({"state":"running"}))?;
                     last_status = Some(now);
                 }
             }
@@ -367,7 +421,9 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 max_gap = max_gap.max(gap);
                 spans.clear();
                 let r = &render.report;
-                oracle.retire(r.played + r.stale + r.recovered_quiet + r.matched_silence);
+                oracle.retire(
+                    r.played + r.stale + r.recovered_quiet + r.reserve_released + r.matched_silence,
+                );
             }
             while rate_changes.peek().is_some_and(|c| c.at_ms * MS <= now) {
                 ppm = rate_changes.next().unwrap().ppm;
@@ -375,13 +431,19 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
             vac.schedule(cfg.output_period as usize, ppm, cfg.output_jitter_us);
         }
         if now == health {
-            drift.observe(seconds, captured as u64, render.report.requested as u64);
-            wire.send(cfg,now,||json!({"progress":{"capture":captured,"denoise":filtered,"model":generated,"output":render.report.requested}}))?;
+            drift.observe(
+                seconds,
+                captured as u64,
+                render.report.requested as u64,
+                render.pending_frames(),
+                render.report.reserve_target + 768,
+            );
+            wire.send(cfg,now,true,||json!({"progress":{"capture":captured,"denoise":filtered,"model":generated,"output":render.report.requested}}))?;
             if now % (60 * SECOND) == 0 {
                 windows.push(
                     json!({"at_s":now/SECOND, "queue_frames":render.pending_frames(),
                     "starved_frames":render.report.starved, "stale_frames":render.report.stale,
-                    "observed_ppm":drift.observed_ppm, "correction_ppm":drift.ppm.round(),
+                    "reserve_target_frames":render.report.reserve_target,"observed_ppm":drift.observed_ppm, "correction_ppm":drift.ppm.round(),
                     "max_callback_age_ms":oracle.window_age_ms}),
                 );
                 oracle.window_age_ms = 0.;
@@ -393,9 +455,11 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 - render.report.played
                 - render.report.stale
                 - render.report.recovered_quiet
+                - render.report.reserve_released
                 - render.report.matched_silence,
         );
     }
+    wire.advance(stopped_at)?;
     if let Some(mut w) = wire.writer {
         writeln!(w, "{}", json!({"end_ns":stopped_at}))?;
         w.flush()?;
@@ -411,7 +475,13 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         "VAC output partition mismatch"
     );
     ensure!(
-        oracle.submitted == r.played + r.stale + r.recovered_quiet + r.matched_silence + retained,
+        oracle.submitted
+            == r.played
+                + r.stale
+                + r.recovered_quiet
+                + r.reserve_released
+                + r.matched_silence
+                + retained,
         "published PCM conservation failed"
     );
     Ok(
@@ -422,7 +492,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
         "retained_frames":retained,"peak_queued_frames":max_queued,"render":r,"verified_frames":oracle.checked,
         "max_callback_age_ms":oracle.max_age_ms,"max_gap_frames_including_startup":max_gap,
         "first_post_fault_audio_ms":recovery,"observed_ppm":drift.observed_ppm,"correction_ppm":drift.ppm,
-        "ipc_dropped":wire.dropped,"ipc_delayed":wire.delayed}),
+        "ipc_coalesced":wire.coalesced,"ipc_dropped":wire.dropped,"ipc_delayed":wire.delayed}),
     )
 }
 
@@ -503,7 +573,8 @@ mod tests {
         );
         assert!(first["input_resets"].as_u64().unwrap() > 0);
         assert!(
-            first["ipc_dropped"].as_u64().unwrap() > 0
+            first["ipc_coalesced"].as_u64().unwrap() > 0
+                && first["ipc_dropped"].as_u64().unwrap() > 0
                 && first["ipc_delayed"].as_u64().unwrap() > 0
         );
         cfg.seed += 1;
@@ -558,6 +629,42 @@ mod tests {
         assert!(
             report["published_frames"].as_u64().unwrap() > report["model_frames"].as_u64().unwrap()
         );
+    }
+
+    #[test]
+    fn equivalent_cpu_and_gpu_pcm_use_the_same_playout_policy() {
+        let mut cfg: Scenario =
+            serde_json::from_str(include_str!("scenarios/interruptions.json")).unwrap();
+        let cpu = simulate(&cfg, None).unwrap();
+        cfg.gpu = true;
+        let gpu = simulate(&cfg, None).unwrap();
+        assert_eq!(gpu["terminal"], Value::Null);
+        assert_eq!(cpu["render"], gpu["render"]);
+    }
+
+    #[test]
+    fn upstream_queue_loss_does_not_trigger_gpu_fallback() {
+        let cfg = Scenario {
+            gpu: true,
+            denoise_us: 15000,
+            ..Default::default()
+        };
+        let r = simulate(&cfg, None).unwrap();
+        assert!(r["input_gap_frames"].as_u64().unwrap() > 0);
+        assert_eq!(r["sustained_load"], true);
+        assert_eq!(r["terminal"], Value::Null);
+    }
+
+    #[test]
+    fn persistent_inference_pressure_recovers_before_ten_seconds() {
+        let cfg = Scenario {
+            gpu: true,
+            inference_us: [1000, 18000],
+            ..Default::default()
+        };
+        let r = simulate(&cfg, None).unwrap();
+        assert_eq!(r["terminal"], "sustained_gpu_input_loss");
+        assert!(r["elapsed_ms"].as_f64().unwrap() < 5000.);
     }
 
     #[test]

@@ -49,6 +49,7 @@ cargo run --release --locked --manifest-path native/stream/Cargo.toml --example 
 - `verified_frames`는 게시 데이터와 일치한 재생 프레임 수다. `render.starved`는 재생 부족으로 채운 프레임, `render.stale`은 만료되어 폐기한 프레임, `retained_frames`는 종료 시 큐에 남은 프레임이다. 장치 정지로 콜백 요청 자체가 생략된 양은 `missed_output_frames`에 따로 기록한다.
 - `first_post_fault_audio_ms`는 각 장애 종료 후 그 시점 이후에 수집한 PCM이 VAC 콜백에 처음 도달하기까지 걸린 가상 시간이다. 순서는 `faults`와 같고, IPC 장애 또는 종료까지 복구를 관측하지 못한 경우 값은 `null`이다.
 - `minute_windows`의 큐 점유량은 매 분 시점의 프레임 수다. 재생 부족·만료량은 누적값, 최대 지연은 해당 분에 재생한 샘플의 입력 시각부터 VAC 콜백까지의 추정값이다. `terminal`이 설정되면 해당 정책이 실행을 끝낸 시각과 이유를 확인한다. 모델링된 과부하 종료와 재생 부족은 관찰 결과이므로 종료 코드 0과 함께 보고될 수 있다.
-- IPC 기록에는 전송 시각과 전달 예정 시각을 나노초 단위로 저장한다. Python 재생 결과는 현행 watchdog이 처음 내린 판정이다. 입력한 장애의 원인과 비교해 오판을 재현할 수 있다.
+- `render.reserve_target`은 현재 목표 프레임 수, `buffered_frames`는 누적 삽입량, `reserve_released`는 안정된 구간에서 추가 지연을 줄이기 위해 제거한 무음 프레임 수다.
+- IPC 전송이 지연된 동안 상태와 진행 정보는 종류별로 최신 한 건씩 보관한다. `ipc_coalesced`는 새 값으로 교체한 건수다. IPC 기록에는 전송 시각과 전달 예정 시각을 나노초 단위로 저장한다. Python 재생 결과는 현행 watchdog이 처음 내린 판정이다. 입력한 장애의 원인과 비교해 오판을 재현할 수 있다.
 
 이 환경의 범위는 Fast 8 ms 단일 세션의 큐·재생·복구 정책이다. 추론 음질, 모델 내부 지연, Windows 스케줄러와 드라이버, stdout 파이프의 실제 역압, GUI의 자식 프로세스 재시작·종료는 별도 통합 시험 대상이다.

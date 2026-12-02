@@ -51,7 +51,7 @@ class AudioDebugLog:
             health.update(engine.debug_snapshot())
         # Keep the on-disk schema explicit, including for older engine adapters.
         for name in (*COUNTERS, "backend", "stream_id", "epoch", "effective_threads", "effective_precision",
-                     "peak_df_ms", "peak_inference_ms", "denoised_samples", "clock_drift_ppm", "clock_correction_ppm", "input_queue_blocks", "output_queue_samples", "worker_input_age_ms", "peak_worker_block_ms",
+                     "peak_df_ms", "peak_inference_ms", "denoised_samples", "clock_drift_ppm", "clock_correction_ppm", "reserve_target_frames", "input_queue_blocks", "output_queue_samples", "worker_input_age_ms", "peak_worker_block_ms",
                      "source_age_limit_ms", "input_callback_age_ms", "output_callback_age_ms",
                      "recent_inference_peak_ms", "recent_capture_gap_peak_ms", "recent_render_gap_peak_ms",
                      "input_timing_age_ms", "output_timing_lead_ms", "input_backend", "output_backend", "inference_mmcss"):

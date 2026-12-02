@@ -1,0 +1,330 @@
+//! Bounded taps for user-initiated comparisons on a common 48 kHz timeline.
+use crate::{meters::Meters, telemetry::Latest};
+use crossbeam_queue::ArrayQueue;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+
+#[derive(Clone, Copy)]
+pub enum Endpoint {
+    Mic,
+    Vac,
+}
+
+struct Packet {
+    id: u64,
+    endpoint: Endpoint,
+    position: usize,
+    first: f64,
+    discontinuity: bool,
+    frames: usize,
+    mono: [f32; 480],
+}
+
+pub struct Taps {
+    active: AtomicU64,
+    overflow: AtomicU64,
+    packets: ArrayQueue<Packet>,
+}
+
+impl Default for Taps {
+    fn default() -> Self {
+        Self {
+            active: AtomicU64::new(0),
+            overflow: AtomicU64::new(0),
+            packets: ArrayQueue::new(256),
+        }
+    }
+}
+
+impl Taps {
+    pub fn start(&self, id: u64) {
+        self.active.store(id, Ordering::Release);
+    }
+    pub fn stop(&self) {
+        self.active.store(0, Ordering::Release);
+    }
+    pub fn push(
+        &self,
+        endpoint: Endpoint,
+        position: usize,
+        first: f64,
+        samples: &[f32],
+        channels: usize,
+        discontinuity: bool,
+    ) {
+        let id = self.active.load(Ordering::Acquire);
+        if id == 0 {
+            return;
+        }
+        for (i, block) in samples.chunks(480 * channels).enumerate() {
+            let offset = i * 480;
+            let mut packet = Packet {
+                id,
+                endpoint,
+                position: position + offset,
+                first: first + offset as f64 / 48000.,
+                discontinuity: discontinuity && i == 0,
+                frames: block.len() / channels,
+                mono: [0.; 480],
+            };
+            for (dest, frame) in packet.mono.iter_mut().zip(block.chunks_exact(channels)) {
+                *dest = frame[0];
+            }
+            if self.packets.push(packet).is_err() {
+                self.overflow.fetch_max(id, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn drain(&self, mut recording: Option<&mut Recording>) {
+        while let Some(p) = self.packets.pop() {
+            if let Some(r) = recording.as_deref_mut()
+                && r.id == p.id
+            {
+                let track = match p.endpoint {
+                    Endpoint::Mic => &mut r.raw,
+                    Endpoint::Vac => &mut r.voice,
+                };
+                track.append(r.start, &p);
+            }
+        }
+    }
+    pub fn lost(&self, id: u64) -> bool {
+        self.overflow.load(Ordering::Relaxed) == id
+    }
+}
+
+pub struct Track {
+    pub pcm: Vec<f32>,
+    anchor: Option<(usize, i64)>,
+    end: i64,
+}
+
+impl Track {
+    fn new(limit: usize) -> Self {
+        Self {
+            pcm: vec![0.; limit],
+            anchor: None,
+            end: i64::MIN,
+        }
+    }
+    fn append(&mut self, start: f64, packet: &Packet) {
+        let wall = ((packet.first - start) * 48000.).round() as i64;
+        let mut at = self.anchor.map_or(wall, |(source, offset)| {
+            offset + packet.position as i64 - source as i64
+        });
+        // Use sample positions across callback jitter. Re-anchor after a
+        // stopped clock, preserving the unserved interval as real silence.
+        if self.anchor.is_none() || packet.discontinuity || (wall - at).abs() > 1440 {
+            at = wall.max(self.end);
+            self.anchor = Some((packet.position, at));
+        }
+        self.end = at + packet.frames as i64;
+        let from = (-at).clamp(0, packet.frames as i64) as usize;
+        let dest = at.max(0) as usize;
+        let count = (packet.frames - from).min(self.pcm.len().saturating_sub(dest));
+        if count > 0 {
+            self.pcm[dest..dest + count].copy_from_slice(&packet.mono[from..from + count]);
+        }
+    }
+}
+
+pub struct Recording {
+    pub id: u64,
+    pub start: f64,
+    pub raw: Track,
+    pub voice: Track,
+}
+impl Recording {
+    pub fn new(id: u64, start: f64, limit: usize) -> Self {
+        Self {
+            id,
+            start,
+            raw: Track::new(limit),
+            voice: Track::new(limit),
+        }
+    }
+    pub fn length(&self, finish: f64) -> usize {
+        (((finish - self.start) * 48000.).round().max(0.) as usize).min(self.raw.pcm.len())
+    }
+}
+
+pub fn write_floats(path: &Path, samples: &[f32]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for x in samples {
+        w.write_all(&x.to_le_bytes())?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+pub fn commands(
+    m: Arc<Meters>,
+    dir: PathBuf,
+    clock: impl Fn() -> f64,
+    rx: mpsc::Receiver<String>,
+    replies: Arc<Latest<(u64, bool)>>,
+) {
+    let mut recording: Option<Recording> = None;
+    loop {
+        m.taps.drain(recording.as_mut());
+        let line = if recording.is_some() {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return,
+            }
+        } else {
+            let Ok(line) = rx.recv() else { return };
+            line
+        };
+        if line == "debug on" || line == "debug off" {
+            m.debug.store(line == "debug on", Ordering::Relaxed);
+            m.debug_epoch.fetch_add(1, Ordering::Release);
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let command = fields.next();
+        let Some(id) = fields
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|id| *id != 0)
+        else {
+            continue;
+        };
+        match command {
+            Some("record") => {
+                if let Some(seconds) = fields
+                    .next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|v| (1..=20).contains(v))
+                {
+                    recording = Some(Recording::new(id, clock(), seconds * 48000));
+                    m.taps.start(id);
+                }
+            }
+            Some("cancel") if recording.as_ref().is_some_and(|r| r.id == id) => {
+                m.taps.stop();
+                recording = None;
+            }
+            Some("finish") if recording.as_ref().is_some_and(|r| r.id == id) => {
+                let mut rec = recording.take().unwrap();
+                let length = rec.length(clock());
+                // A capture packet containing the last samples may arrive later.
+                thread::sleep(Duration::from_millis(30));
+                m.taps.stop();
+                m.taps.drain(Some(&mut rec));
+                let raw = dir.join(format!("mic-{id}.f32"));
+                let voice = dir.join(format!("voice-{id}.f32"));
+                let ok = !m.taps.lost(id)
+                    && length > 0
+                    && write_floats(&raw, &rec.raw.pcm[..length])
+                        .and_then(|_| write_floats(&voice, &rec.voice.pcm[..length]))
+                        .is_ok();
+                if !ok {
+                    let _ = std::fs::remove_file(&raw);
+                    let _ = std::fs::remove_file(&voice);
+                }
+                replies.publish((id, ok));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn commands_save_aligned_files_and_preserve_session_after_write_failure() {
+        let meters = Arc::<Meters>::default();
+        let ack = Arc::<Latest<(u64, bool)>>::default();
+        let ticks = AtomicU64::new(0);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("voxdesk-recording-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let wait = |condition: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !condition() {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::yield_now();
+            }
+        };
+        thread::scope(|scope| {
+            let m = meters.clone();
+            let replies = ack.clone();
+            let output = dir.clone();
+            let clock = || ticks.load(Ordering::Acquire) as f64 / 48000.;
+            scope.spawn(move || commands(m, output, clock, rx, replies));
+            tx.send("debug on".to_owned()).unwrap();
+            wait(&|| meters.debug.load(Ordering::Relaxed));
+            assert_eq!(meters.taps.active.load(Ordering::Acquire), 0);
+            for id in [1, 2] {
+                let start = clock();
+                tx.send(format!("record {id} 1")).unwrap();
+                wait(&|| meters.taps.active.load(Ordering::Acquire) == id);
+                meters
+                    .taps
+                    .push(Endpoint::Mic, 0, start, &[0.5; 480], 1, false);
+                meters
+                    .taps
+                    .push(Endpoint::Vac, 0, start, &[0.; 120], 1, false);
+                meters.taps.push(
+                    Endpoint::Vac,
+                    120,
+                    start + 120. / 48000.,
+                    &[0.25; 360],
+                    1,
+                    false,
+                );
+                ticks.fetch_add(480, Ordering::Release);
+                tx.send(format!("finish {id}")).unwrap();
+                wait(&|| ack.take().is_some_and(|r| r == (id, id == 1)));
+                if id == 1 {
+                    let raw = std::fs::read(dir.join("mic-1.f32")).unwrap();
+                    let voice = std::fs::read(dir.join("voice-1.f32")).unwrap();
+                    assert_eq!(raw, 0.5f32.to_le_bytes().repeat(480));
+                    assert_eq!(
+                        voice,
+                        [
+                            0f32.to_le_bytes().repeat(120),
+                            0.25f32.to_le_bytes().repeat(360)
+                        ]
+                        .concat()
+                    );
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+            drop(tx);
+        });
+    }
+
+    #[test]
+    fn callback_padding_clock_stops_and_stale_ids_keep_their_positions() {
+        let taps = Taps::default();
+        taps.start(1);
+        taps.push(Endpoint::Mic, 0, 0., &[0.9], 1, false);
+        taps.start(2);
+        let mut rec = Recording::new(2, 1., 9600);
+        taps.push(Endpoint::Mic, 100, 1., &[0.5; 480], 1, false);
+        taps.push(Endpoint::Vac, 0, 1., &[0., 0., 0.2, 0.2], 2, false);
+        taps.push(Endpoint::Vac, 2, 1.1, &[0.4, 0.4], 2, true);
+        taps.drain(Some(&mut rec));
+        assert_eq!(&rec.raw.pcm[..2], &[0.5; 2]);
+        assert_eq!(rec.voice.pcm[1], 0.2);
+        assert!(rec.voice.pcm[2..4800].iter().all(|x| *x == 0.));
+        assert_eq!(rec.voice.pcm[4800], 0.4);
+        assert_eq!(rec.length(1.15), 7200);
+    }
+}

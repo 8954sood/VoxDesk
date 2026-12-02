@@ -1,8 +1,9 @@
 //! Control messages belong to the GUI session. Audio only leaves the engine for an explicit mic test.
-use anyhow::Result;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use std::{
-    io::{self, BufRead},
-    path::Path,
+    io::{self, BufRead, Write},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -10,9 +11,10 @@ use std::{
     },
     thread,
 };
+use voxdesk_stream::{recording::commands, telemetry::Latest};
 
 pub use voxdesk_stream::meters::{Meters, power};
-pub fn monitor(meters: &Arc<Meters>) {
+fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<[u64; 4]>>) {
     let weak = Arc::downgrade(meters);
     thread::spawn(move || {
         let mut drift = crate::timing::Drift::default();
@@ -28,20 +30,20 @@ pub fn monitor(meters: &Arc<Meters>) {
                 drift = crate::timing::Drift::default();
                 last_gaps = gaps;
             }
-            drift.observe(crate::live::clock(), captured, requested);
+            drift.observe(
+                crate::live::clock(),
+                captured,
+                requested,
+                get(&m.published).saturating_sub(get(&m.consumed)) as usize,
+                get(&m.reserve_target) as usize + 768,
+            );
             m.observed_ppm.store(
                 drift.observed_ppm.map_or(i64::MIN, |p| p.round() as i64),
                 Ordering::Relaxed,
             );
             m.drift_ppm
                 .store(drift.ppm.round() as i64, Ordering::Relaxed);
-            println!(
-                "{}",
-                serde_json::json!({"progress":{
-                    "capture":captured, "denoise":get(&m.filtered),
-                    "model":get(&m.generated), "output":requested
-                }})
-            );
+            progress.publish([captured, get(&m.filtered), get(&m.generated), requested]);
         }
     });
 }
@@ -49,204 +51,166 @@ fn db(p: f64) -> f64 {
     10. * p.max(1e-9).log10()
 }
 
-struct Recording {
-    id: u64,
-    start: usize,
-    limit: usize,
-    raw: Vec<f32>,
-    voice: Vec<f32>,
+// Only the telemetry writer serializes streaming messages or writes to stdout.
+fn emit(value: Value) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &value)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
 }
-impl Recording {
-    fn append(dest: &mut Vec<f32>, samples: &[f32], at: usize, start: usize, limit: usize) {
-        let first = at.max(start);
-        let end = (at + samples.len()).min(start + limit);
-        if first < end {
-            dest.extend_from_slice(&samples[first - at..end - at]);
+
+struct Status {
+    gpu: bool,
+    generated: usize,
+    at: usize,
+    input_power: f64,
+    queued: usize,
+    age_ms: f64,
+    threads: usize,
+    discarded: usize,
+    overflows: usize,
+    overloaded: bool,
+    slow_blocks: u64,
+    peak_us: u64,
+}
+impl Status {
+    fn message(&self, m: &Meters) -> Value {
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let mut status = json!({"state":"running","provider":if self.gpu {"DmlExecutionProvider"} else {"CPUExecutionProvider"},
+            "overloaded":self.overloaded,"capture_overflows":get(&m.capture_gaps),"input_db":db(self.input_power),
+            "output_db":db(f64::from_bits(get(&m.output_power))),"latency_ms":get(&m.latency_us) as f64/1000.,
+            "underruns":get(&m.starves),"output_underflows":get(&m.underflows),"output_discarded":get(&m.stale),
+            "input_discarded":self.discarded});
+        if m.debug.load(Ordering::Relaxed) {
+            let observed = m.observed_ppm.load(Ordering::Relaxed);
+            status["audio_health"] = json!({
+                "inference_mmcss":(!self.gpu).then(||crate::scheduling::snapshot(self.threads)),
+                "input_queue_overflows":self.overflows,"stale_output_samples":get(&m.stale),"backend":"rust",
+                "worker_input_samples":self.at,"generated_samples":self.generated,"captured_samples":get(&m.captured),
+                "denoised_samples":get(&m.filtered),"output_queue_samples":get(&m.published).saturating_sub(get(&m.consumed)),
+                "clock_drift_ppm":(observed!=i64::MIN).then_some(observed),"clock_correction_ppm":m.drift_ppm.load(Ordering::Relaxed),
+                "requested_samples":get(&m.requested),"played_samples":get(&m.played),"starved_samples":get(&m.starved_samples),
+                "reserve_target_frames":get(&m.reserve_target),"input_queue_blocks":self.queued,"peak_df_ms":get(&m.df_us) as f64/1000.,
+                "peak_inference_ms":get(&m.model_us) as f64/1000.,"worker_input_age_ms":self.age_ms,
+                "slow_blocks":self.slow_blocks,"peak_worker_block_ms":self.peak_us as f64/1000.
+            });
         }
+        status
     }
 }
 
 pub struct Control {
-    commands: mpsc::Receiver<String>,
-    recording: Option<Recording>,
     pub meters: Arc<Meters>,
-    last: Option<std::time::Instant>,
+    status: Arc<Latest<Status>>,
+    replies: Arc<Latest<(u64, bool)>>,
+    last: Option<Instant>,
     pub threads: usize,
     pub input_discarded: usize,
     pub input_overflows: usize,
     pub overloaded: bool,
+    debug_epoch: u64,
     pub slow_blocks: u64,
     pub max_processor_us: u64,
 }
 impl Control {
-    pub fn new() -> Self {
-        let (tx, commands) = mpsc::channel();
+    pub fn new(directory: PathBuf) -> Self {
+        let meters = Arc::<Meters>::default();
+        let (tx, rx) = mpsc::sync_channel(32);
+        let receiver = Arc::clone(&meters);
+        let replies = Arc::<Latest<(u64, bool)>>::default();
+        let ack = replies.clone();
+        thread::spawn(move || commands(receiver, directory, crate::live::clock, rx, ack));
         thread::spawn(move || {
             for line in io::stdin().lock().lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
-                    return;
+                    std::process::exit(1);
                 }
             }
-            // The GUI closed or crashed. Release both devices even if inference is stalled.
             std::process::exit(0);
         });
         Self {
-            commands,
-            recording: None,
-            meters: Arc::default(),
+            meters,
+            status: Arc::default(),
+            replies,
             last: None,
             threads: 1,
             input_discarded: 0,
             input_overflows: 0,
             overloaded: false,
+            debug_epoch: 0,
             slow_blocks: 0,
             max_processor_us: 0,
         }
+    }
+    pub fn start_monitor(&self) {
+        let progress = Arc::new(Latest::default());
+        monitor(&self.meters, progress.clone());
+        let weak = Arc::downgrade(&self.meters);
+        let status = self.status.clone();
+        let replies = self.replies.clone();
+        thread::spawn(move || {
+            loop {
+                let Some(m) = weak.upgrade() else { return };
+                if let Some((id, ok)) = replies.take()
+                    && emit(json!({"recorded":ok,"id":id})).is_err()
+                {
+                    return;
+                }
+                let period = m.capture_period.swap(0, Ordering::AcqRel);
+                if period > 0
+                    && emit(json!({"capture_opened":true,"period_frames":period})).is_err()
+                {
+                    return;
+                }
+                if let Some([capture, denoise, model, output]) = progress.take() {
+                    let counts = json!({"capture":capture, "denoise":denoise, "model":model, "output":output});
+                    if emit(json!({"progress":counts})).is_err() {
+                        return;
+                    }
+                }
+                if let Some(s) = status.take()
+                    && emit(s.message(&m)).is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
     }
     pub fn input(
         &mut self,
         samples: &[f32],
         at: usize,
-        dir: &Path,
         gpu: bool,
         generated: usize,
         queued: usize,
         source_time: f64,
-    ) -> Result<()> {
-        while let Ok(line) = self.commands.try_recv() {
-            let mut fields = line.split_whitespace();
-            let command = fields.next();
-            let id = fields.next().and_then(|v| v.parse::<u64>().ok());
-            if command == Some("record")
-                && let Some(id) = id
-                && let Some(secs) = fields
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|v| (1..=20).contains(v))
-            {
-                let limit = secs * 48000;
-                self.recording = Some(Recording {
-                    id,
-                    start: at,
-                    limit,
-                    raw: Vec::with_capacity(limit),
-                    voice: Vec::with_capacity(limit),
-                });
-            } else if line == "debug on" || line == "debug off" {
-                self.meters
-                    .debug
-                    .store(line == "debug on", Ordering::Relaxed);
-                self.slow_blocks = 0;
-                self.max_processor_us = 0;
-            } else if command == Some("cancel")
-                && self.recording.as_ref().is_some_and(|r| Some(r.id) == id)
-            {
-                self.recording = None;
-            } else if command == Some("finish")
-                && self.recording.as_ref().is_some_and(|r| Some(r.id) == id)
-            {
-                if let Some(rec) = self.recording.take() {
-                    let len = rec.raw.len().min(rec.voice.len());
-                    let dir = dir.to_owned();
-                    thread::spawn(move || {
-                        let result = crate::write_floats(
-                            &dir.join(format!("mic-{}.f32", rec.id)),
-                            &rec.raw[..len],
-                        )
-                        .and_then(|_| {
-                            crate::write_floats(
-                                &dir.join(format!("voice-{}.f32", rec.id)),
-                                &rec.voice[..len],
-                            )
-                        });
-                        println!(
-                            "{}",
-                            serde_json::json!({"recorded":result.is_ok(),"id":rec.id})
-                        );
-                    });
-                } else {
-                    println!("{{\"recorded\":false}}");
-                }
-            }
+    ) {
+        let epoch = self.meters.debug_epoch.load(Ordering::Acquire);
+        if epoch != self.debug_epoch {
+            self.slow_blocks = 0;
+            self.max_processor_us = 0;
+            self.debug_epoch = epoch;
         }
-        if let Some(r) = &mut self.recording {
-            Recording::append(&mut r.raw, samples, at, r.start, r.limit);
+        if self
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+        {
+            self.last = Some(Instant::now());
+            self.status.publish(Status {
+                gpu,
+                generated,
+                at,
+                queued,
+                input_power: power(samples),
+                age_ms: (crate::live::clock() - source_time) * 1000.,
+                threads: self.threads,
+                discarded: self.input_discarded,
+                overflows: self.input_overflows,
+                overloaded: self.overloaded,
+                slow_blocks: self.slow_blocks,
+                peak_us: self.max_processor_us,
+            });
         }
-        if self.last.is_none_or(|t| t.elapsed().as_millis() >= 100) {
-            self.last = Some(std::time::Instant::now());
-            let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
-            let m = &self.meters;
-            let mut status = serde_json::json!({"state":"running","provider":if gpu {"DmlExecutionProvider"} else {"CPUExecutionProvider"},
-                "overloaded":self.overloaded,"capture_overflows":get(&m.capture_gaps), "input_db":db(power(samples)), "output_db":db(f64::from_bits(get(&m.output_power))),
-                "latency_ms": get(&m.latency_us) as f64 / 1000., "underruns":get(&m.starves),
-                "output_underflows":get(&m.underflows),"output_discarded":get(&m.stale),"input_discarded":self.input_discarded});
-            if m.debug.load(Ordering::Relaxed) {
-                let observed = m.observed_ppm.load(Ordering::Relaxed);
-                status["audio_health"] = serde_json::json!({
-                    "inference_mmcss":(!gpu).then(||crate::scheduling::snapshot(self.threads)),
-                    "input_queue_overflows": self.input_overflows, "stale_output_samples":get(&m.stale),
-                    "backend":"rust", "worker_input_samples":at, "generated_samples":generated,
-                    "captured_samples":get(&m.captured), "denoised_samples":get(&m.filtered),
-                    "output_queue_samples":get(&m.published).saturating_sub(get(&m.consumed)), "clock_drift_ppm":(observed != i64::MIN).then_some(observed), "clock_correction_ppm":m.drift_ppm.load(Ordering::Relaxed),
-                    "requested_samples":get(&m.requested), "played_samples":get(&m.played),
-                    "starved_samples":get(&m.starved_samples), "input_queue_blocks":queued,
-                    "peak_df_ms": get(&m.df_us) as f64 / 1000.,
-                    "peak_inference_ms":get(&m.model_us) as f64 / 1000.,
-                    "worker_input_age_ms":(crate::live::clock()-source_time)*1000.,
-                    "slow_blocks":self.slow_blocks, "peak_worker_block_ms":self.max_processor_us as f64/1000.
-                });
-            }
-            println!("{}", status);
-        }
-        Ok(())
-    }
-    pub fn output(&mut self, samples: &[f32], at: usize) {
-        if let Some(r) = &mut self.recording {
-            Recording::append(&mut r.voice, samples, at, r.start, r.limit);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn debug_commands_toggle_health_metrics_without_starting_a_recording() {
-        let (tx, rx) = mpsc::channel();
-        let mut control = Control {
-            commands: rx,
-            recording: None,
-            meters: Arc::default(),
-            last: Some(std::time::Instant::now()),
-            threads: 1,
-            input_discarded: 0,
-            input_overflows: 0,
-            overloaded: false,
-            slow_blocks: 0,
-            max_processor_us: 0,
-        };
-        assert!(!control.meters.debug.load(Ordering::Relaxed));
-        for (command, enabled) in [("debug on", true), ("debug off", false)] {
-            tx.send(command.to_owned()).unwrap();
-            control
-                .input(&[0.; 480], 0, Path::new("."), false, 0, 0, 0.)
-                .unwrap();
-            assert_eq!(control.meters.debug.load(Ordering::Relaxed), enabled);
-            assert!(control.recording.is_none());
-        }
-    }
-
-    #[test]
-    fn mic_test_clips_independent_block_sizes_to_same_source_interval() {
-        let mut raw = Vec::new();
-        let mut separated = Vec::new();
-        Recording::append(&mut raw, &[0., 1., 2., 3.], 0, 3, 4);
-        Recording::append(&mut raw, &[4., 5., 6., 7., 8.], 4, 3, 4);
-        Recording::append(&mut separated, &[0., -1., -2.], 0, 3, 4);
-        Recording::append(&mut separated, &[-3., -4., -5.], 3, 3, 4);
-        Recording::append(&mut separated, &[-6., -7.], 6, 3, 4);
-        assert_eq!(raw, [3., 4., 5., 6.]);
-        assert_eq!(separated, [-3., -4., -5., -6.]);
     }
 }

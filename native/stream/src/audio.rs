@@ -14,7 +14,6 @@ pub struct PlaybackConfig {
     pub buffer_ms: usize,
     pub chunk_ms: usize,
     pub fixed_buffer: bool,
-    pub cpu: bool,
     pub trace: bool,
     pub stage_timing: bool,
 }
@@ -32,6 +31,7 @@ pub const DENOISED_CAPACITY: usize = 20;
 pub struct InputMetadata {
     pub at: usize,
     pub df_start_frame: usize,
+    pub filtered_at: usize,
     pub epoch: u64,
 }
 impl InputMetadata {
@@ -94,13 +94,31 @@ pub struct Playout {
     pub recovered_quiet: usize,
     pub matched_silence: usize,
     pub buffered_frames: usize,
+    pub reserve_target: usize,
+    pub reserve_released: usize,
 }
+#[derive(Default)]
+struct Reserve {
+    floor: usize,
+    limit: usize,
+    target: usize,
+    refill: bool,
+    inserted: usize,
+    shrink_after: f64,
+}
+impl Reserve {
+    fn shortage(&mut self, frames: usize, now: f64) {
+        self.target = (self.target + frames.min(96)).min(self.limit);
+        self.refill = self.target > 0;
+        self.shrink_after = now + 2.;
+    }
+}
+
 pub struct Render {
     meters: Option<Arc<Meters>>,
     prefill: usize,
-    reserve_limit: usize,
+    reserve: Reserve,
     age_limit: f64,
-    cpu: bool,
     last_callback: Option<f64>,
     rx: Consumer<Output>,
     partial: Option<Output>,
@@ -124,15 +142,21 @@ impl Render {
         meters: Option<Arc<Meters>>,
         limit: usize,
     ) -> Self {
+        let initial = if settings.chunk_ms <= 8 && !settings.fixed_buffer {
+            settings.buffer_ms.min(5)
+        } else {
+            settings.buffer_ms
+        } * 48;
+        let adaptive = settings.chunk_ms <= 8 && !settings.fixed_buffer;
         Self {
             meters,
-            prefill: if settings.chunk_ms <= 8 && !settings.fixed_buffer {
-                settings.buffer_ms.min(5)
-            } else {
-                settings.buffer_ms
-            } * 48,
-            reserve_limit: settings.buffer_ms * 48,
-            cpu: settings.cpu,
+            prefill: initial,
+            reserve: Reserve {
+                floor: initial,
+                target: if adaptive { initial } else { 0 },
+                limit: if adaptive { settings.buffer_ms * 48 } else { 0 },
+                ..Default::default()
+            },
             last_callback: None,
             age_limit: 0.0995
                 + (settings.buffer_ms + settings.chunk_ms.saturating_sub(8)) as f64 / 1000.,
@@ -183,16 +207,32 @@ impl Render {
             .last_callback
             .replace(now)
             .is_some_and(|last| now - last >= 2. * frames as f64 / 48000.);
-        let mut repair_budget = if self.cpu && self.rx.slots() >= 10 {
+        let mut repair_budget = if self.rx.slots() >= 10 {
             (frames / 4).max(frames.min(240))
         } else {
             frames / 4
         };
+        if self.reserve.refill && (self.partial.is_some() || self.rx.peek().is_ok()) {
+            // Extend an existing long gap or a silent hop. An isolated late
+            // publication must never split the following voiced hop with zeros.
+            let quiet = self
+                .partial
+                .as_ref()
+                .or_else(|| self.rx.peek().ok())
+                .is_some_and(|b| b.len > 0 && b.pcm[..b.len].iter().all(|x| *x == 0.));
+            if quiet || self.gap_frames >= 960 {
+                self.prefill = self.reserve.target.saturating_sub(self.pending_frames());
+            }
+            self.reserve.refill = false;
+        }
         let mut padding = 0;
         if self.prefill > 0 && (self.partial.is_some() || self.rx.peek().is_ok()) {
             padding = self.prefill.min(frames);
             self.prefill -= padding;
             self.report.buffered_frames += padding;
+            if self.ready {
+                self.reserve.inserted = (self.reserve.inserted + padding).min(self.reserve.limit);
+            }
             n = padding;
         }
         while n < frames && self.prefill == 0 {
@@ -213,6 +253,24 @@ impl Render {
                 self.partial = Some(block);
             }
             let block = self.partial.as_ref().unwrap();
+            if self.reserve.target > self.reserve.floor && now >= self.reserve.shrink_after {
+                let step = (self.reserve.target - self.reserve.floor).min(48);
+                self.reserve.target -= step;
+                self.reserve.shrink_after = now + 0.25;
+                if self.reserve.inserted > 0
+                    && self.rx.slots() >= 3
+                    && block.pcm[..block.len].iter().all(|x| *x == 0.)
+                {
+                    let trim = step.min(self.reserve.inserted).min(block.len - self.pos);
+                    self.reserve.inserted -= trim;
+                    self.report.reserve_released += trim;
+                    self.pos += trim;
+                    if self.pos == block.len {
+                        self.partial = None;
+                        continue;
+                    }
+                }
+            }
             let mut age =
                 now + self.period as f64 / 48000. - (block.first + self.pos as f64 / 48000.);
             // An inference stall has already inserted silence at the endpoint. Reclaim only
@@ -239,17 +297,12 @@ impl Render {
             // A separate hard limit still bounds stale output after prolonged loss of service.
             let deadline = self.age_limit + self.missing.min(9600) as f64 / 48000.;
             let late = age - deadline;
-            let grace =
-                self.cpu && self.ready && delayed && late <= frames.min(240) as f64 / 48000.;
+            let grace = self.ready && delayed && late <= frames.min(240) as f64 / 48000.;
             if late > 0. && !grace {
                 if let Some(credit) = &mut self.silence_credit {
                     *credit = 0;
                 }
-                let dropped = if self.cpu {
-                    ((late * 48000.).ceil() as usize).min(block.len - self.pos)
-                } else {
-                    block.len - self.pos
-                };
+                let dropped = ((late * 48000.).ceil() as usize).min(block.len - self.pos);
                 self.missing = self.missing.saturating_sub(dropped);
                 self.report.stale += dropped;
                 self.pos += dropped;
@@ -292,6 +345,7 @@ impl Render {
                 let generated = self.report.played + n - padding
                     + self.report.stale
                     + self.report.recovered_quiet
+                    + self.report.reserve_released
                     + self.report.matched_silence;
                 spans.push((self.report.requested - frames + n, generated, take));
             }
@@ -307,12 +361,10 @@ impl Render {
                 self.partial = None;
             }
         }
-        if self.ready && n > padding && n < frames {
-            self.prefill = (frames - n).min(
-                self.reserve_limit
-                    .saturating_sub(self.report.buffered_frames),
-            );
+        if self.ready && n < frames && !self.finished.load(Ordering::Relaxed) {
+            self.reserve.shortage(frames - n, now);
         }
+        self.report.reserve_target = self.reserve.target.max(self.reserve.floor);
         self.report.priming += padding;
         self.report.played += n - padding;
         if n > 0 {
@@ -347,12 +399,23 @@ impl Render {
             self.report.priming += frames - padding;
         }
         if let Some(m) = &self.meters {
+            m.taps.push(
+                crate::recording::Endpoint::Vac,
+                self.report.requested - frames,
+                now,
+                dst,
+                channels,
+                underflow,
+            );
+            m.reserve_target
+                .store(self.report.reserve_target as u64, Ordering::Relaxed);
             m.output_power
                 .store(power(dst).to_bits(), Ordering::Relaxed);
             m.consumed.store(
                 (self.report.played
                     + self.report.stale
                     + self.report.recovered_quiet
+                    + self.report.reserve_released
                     + self.report.matched_silence) as u64,
                 Ordering::Relaxed,
             );
@@ -389,8 +452,7 @@ mod tests {
         let mut state = Render {
             meters: None,
             prefill: 0,
-            reserve_limit: 0,
-            cpu: true,
+            reserve: Reserve::default(),
             last_callback: None,
             age_limit: 0.0995,
             rx,
@@ -453,8 +515,7 @@ mod tests {
         let mut state = Render {
             meters: None,
             prefill: 0,
-            reserve_limit: 0,
-            cpu: true,
+            reserve: Reserve::default(),
             last_callback: None,
             age_limit: 0.0995,
             rx,
@@ -500,8 +561,7 @@ mod tests {
         Render {
             meters: None,
             prefill: 0,
-            reserve_limit: 0,
-            cpu: true,
+            reserve: Reserve::default(),
             last_callback: None,
             age_limit: 0.0995,
             rx,
@@ -521,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_discards_only_the_expired_prefix_and_grants_one_late_callback() {
+    fn playout_discards_only_the_expired_prefix_and_grants_one_late_callback() {
         let (mut tx, rx) = RingBuffer::new(8);
         let mut state = running_fast_render(rx);
         let pcm = std::array::from_fn(|i| (i + 1) as f32);
@@ -565,6 +625,7 @@ mod tests {
                 Input {
                     meta: InputMetadata {
                         at: i * 480,
+                        filtered_at: 0,
                         df_start_frame: 0,
                         epoch: 0,
                     },
@@ -661,8 +722,7 @@ mod tests {
         let mut state = Render {
             meters: None,
             prefill: 0,
-            reserve_limit: 0,
-            cpu: true,
+            reserve: Reserve::default(),
             last_callback: None,
             age_limit: 0.0995,
             rx,
@@ -726,7 +786,7 @@ mod tests {
         let mut render = running_fast_render(rx);
         render.ready = false;
         render.prefill = 240;
-        render.reserve_limit = 480;
+        render.reserve.limit = 480;
         for i in 0..4 {
             tx.push(Output {
                 first: 1.,
@@ -748,11 +808,12 @@ mod tests {
     }
 
     #[test]
-    fn partial_shortage_adds_only_remaining_reserve_budget() {
+    fn repeated_shortages_can_rearm_after_lifetime_budget_is_spent() {
         let (mut tx, rx) = RingBuffer::new(2);
         let mut render = running_fast_render(rx);
-        render.reserve_limit = 260;
-        render.report.buffered_frames = 240;
+        render.reserve.limit = 260;
+        render.reserve.target = 240;
+        render.report.buffered_frames = 4096;
         tx.push(Output {
             first: 1.,
             len: 100,
@@ -761,14 +822,82 @@ mod tests {
         .ok()
         .unwrap();
         render.fill_at(&mut [0.; 240], 1, false, 1.);
-        assert_eq!(render.prefill, 20);
+        assert_eq!(render.reserve.target, 260);
+        assert!(render.reserve.refill);
         assert_eq!(render.report.starved, 140);
     }
+    #[test]
+    fn reserve_rearms_across_bursts_and_preserves_the_next_voiced_hop() {
+        let (mut tx, rx) = RingBuffer::new(8);
+        let mut state = running_fast_render(rx);
+        state.reserve = Reserve {
+            floor: 240,
+            target: 240,
+            limit: 480,
+            ..Default::default()
+        };
+        let mut t = 0.;
+        let packet = |first, len, level| Output {
+            first,
+            len,
+            pcm: [level; MAX_OUTPUT + 1],
+        };
+        for _ in 0..4 {
+            tx.push(packet(t, 100, 0.25)).ok().unwrap();
+            state.fill_at(&mut [0.; 240], 1, false, t);
+            assert!(state.reserve.target > 240);
+            t += 0.005;
+            tx.push(packet(t, 240, 0.5)).ok().unwrap();
+            let mut voice = [0.; 240];
+            state.fill_at(&mut voice, 1, false, t);
+            assert_eq!(voice, [0.5; 240]);
+            t += 0.005;
+            for _ in 0..600 {
+                tx.push(packet(t, 240, 0.)).ok().unwrap();
+                state.fill_at(&mut [0.; 240], 1, false, t);
+                t += 0.005;
+            }
+            assert_eq!(state.reserve.target, 240);
+        }
+        assert_eq!(state.report.starved, 4 * 140);
+    }
+
+    #[test]
+    fn microphone_test_contains_callback_pcm_including_starvation_and_dropped_prefix() {
+        use crate::recording::{Endpoint, Recording};
+        let (mut tx, rx) = RingBuffer::new(4);
+        let mut state = running_fast_render(rx);
+        let m = Arc::<Meters>::default();
+        state.meters = Some(m.clone());
+        let mut recording = Recording::new(1, 1., 960);
+        m.taps.start(1);
+        m.taps.push(Endpoint::Mic, 0, 1., &[0.5; 480], 1, false);
+        let mut stereo = [0.; 480];
+        state.fill_at(&mut stereo, 2, false, 1.);
+        tx.push(Output {
+            first: 1.010 - state.age_limit - 9.5 / 48000.,
+            len: 384,
+            pcm: core::array::from_fn(|i| i as f32),
+        })
+        .ok()
+        .unwrap();
+        state.fill_at(&mut stereo, 2, false, 1.005);
+        m.taps.drain(Some(&mut recording));
+        assert_eq!(state.report.stale, 10);
+        assert_eq!(recording.voice.pcm[..240], [0.; 240]);
+        for i in 0..240 {
+            assert_eq!(recording.voice.pcm[240 + i], stereo[i * 2]);
+        }
+        assert_eq!(recording.voice.pcm[240], 10.);
+        assert_eq!(recording.raw.pcm[..480], [0.5; 480]);
+    }
+
     #[test]
     fn driver_discontinuity_resets_state_even_on_an_exact_block_boundary() {
         let meta = InputMetadata {
             at: 480,
             epoch: 1,
+            filtered_at: 0,
             df_start_frame: 0,
         };
         assert!(meta.discontinuous(480, 0));

@@ -209,11 +209,8 @@ fn capture(
     let bytes_per_frame = format.get_blockalign() as usize;
     let mut bytes = vec![0; ac.get_buffer_size()? as usize * bytes_per_frame];
     ac.start_stream()?;
-    if s.managed {
-        println!(
-            "{}",
-            serde_json::json!({"capture_opened":true,"period_frames":period})
-        );
+    if let Some(m) = meters {
+        m.capture_period.store(u64::from(period), Ordering::Release);
     }
     let trace_packets = if s.trace {
         s.samples / period as usize + 128
@@ -236,6 +233,7 @@ fn capture(
         samples: [0.; 480],
         raw: [0.; 480],
     };
+    let mut tap_gap = false;
     let mut offset = 0;
     let channels = usize::from(format.get_nchannels());
     let width = usize::from(format.get_bitspersample()) / 8;
@@ -264,6 +262,7 @@ fn capture(
             }
             if rec.frames != 0 && info.flags.data_discontinuity {
                 rec.discontinuities += 1;
+                tap_gap = true;
                 ensure!(s.managed, "WASAPI capture discontinuity");
                 if let Some(m) = meters {
                     m.capture_gaps.fetch_add(1, Ordering::Relaxed);
@@ -292,6 +291,17 @@ fn capture(
                 packet.samples[offset] = v;
                 offset += 1;
                 if offset == 480 {
+                    if let Some(m) = meters {
+                        m.taps.push(
+                            voxdesk_stream::recording::Endpoint::Mic,
+                            packet.meta.at,
+                            packet.first,
+                            &packet.samples,
+                            1,
+                            tap_gap,
+                        );
+                    }
+                    tap_gap = false;
                     publish_input(tx, packet, recover)?;
                     rec.peak_raw_blocks = rec.peak_raw_blocks.max(tx.len());
                     worker.unpark();
@@ -351,6 +361,7 @@ fn denoise(
                         df_start_frame = block.meta.at;
                     }
                     block.meta.df_start_frame = df_start_frame;
+                    block.meta.filtered_at = frames;
                     expected = block.meta.at + 480;
                     if s.managed {
                         block.raw = block.samples;
@@ -408,7 +419,14 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
     let (mut send_output, output) = RingBuffer::<Output>::new(OUTPUT_CAPACITY);
     let limit = settings.samples + 48000 * 2;
     let finished = Arc::new(AtomicBool::new(false));
-    let mut control = settings.managed.then(crate::control::Control::new);
+    let mut control = settings.managed.then(|| {
+        crate::control::Control::new(
+            cfg.result
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_owned(),
+        )
+    });
     if let Some(c) = &mut control {
         c.threads = cfg.threads;
     }
@@ -418,7 +436,6 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
             chunk_ms: settings.chunk_ms,
             buffer_ms: settings.buffer_ms,
             fixed_buffer: settings.fixed_buffer,
-            cpu: !cfg.gpu,
             trace: settings.trace,
             stage_timing: settings.stage_timing,
         },
@@ -452,11 +469,10 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         0
     });
     let meters = control.as_ref().map(|c| c.meters.clone());
-    if let Some(m) = &meters {
-        crate::control::monitor(m);
+    if let Some(c) = &control {
+        c.start_monitor();
     }
     let mut converter = crate::timing::ClockConverter::default();
-    let mut converted_clock = false;
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
         let source = scope.spawn(|| {
             denoise(
@@ -473,7 +489,9 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         let mut captured = 0usize;
         let mut expected = 0usize;
         let mut epoch = 0;
-        let mut load = crate::timing::InputLoad::default();
+        let mut pipeline_load = crate::timing::InputLoad::default();
+        let mut inference_load = crate::timing::InputLoad::default();
+        let mut output_waits = 0;
         let mut segment_captured = 0usize;
         let mut segment_generated = 0usize;
         let mut generated = 0usize;
@@ -507,20 +525,30 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                     }
                     expected = block.meta.at + 480;
                     if let Some(c) = &mut control {
-                        c.overloaded = load.sustained(block.first, c.input_discarded);
-                        if c.overloaded && cfg.gpu {
+                        let now = clock();
+                        let starves = c.meters.starves.load(Ordering::Relaxed);
+                        let depth = input.len();
+                        c.overloaded =
+                            pipeline_load.sustained(now, block.meta.at, starves, depth, 0);
+                        let model_overload = inference_load.sustained(
+                            now,
+                            block.meta.filtered_at,
+                            starves,
+                            depth,
+                            output_waits,
+                        );
+                        if model_overload && cfg.gpu {
                             return Err(anyhow::anyhow!("Sustained DirectML input loss")
                                 .context(crate::Fault::Model));
                         }
                         c.input(
                             &block.raw,
                             captured,
-                            cfg.result.parent().unwrap_or(std::path::Path::new(".")),
                             cfg.gpu,
                             generated,
                             input.len(),
                             block.first,
-                        )?;
+                        );
                     }
                     let taken = if settings.stage_timing { clock() } else { 0. };
                     captured += 480;
@@ -542,14 +570,10 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                             let ppm = meters
                                 .as_ref()
                                 .map_or(0, |m| m.drift_ppm.load(Ordering::Relaxed));
-                            converted_clock |= ppm != 0;
-                            if converted_clock {
-                                packet.len = converter.convert(pcm, ppm as f64, &mut packet.pcm);
-                            } else {
-                                packet.pcm[..pcm.len()].copy_from_slice(pcm);
-                            }
+                            converter.convert(pcm, ppm as f64, &mut packet);
                             let published = if settings.stage_timing { clock() } else { 0. };
                             if recover && send_output.is_full() {
+                                output_waits += 1;
                                 // Preserve the completed hop and leave the device callback free.
                                 let until = Instant::now() + Duration::from_secs(1);
                                 while send_output.is_full() {
@@ -564,9 +588,6 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                             send_output
                                 .push(packet)
                                 .map_err(|_| anyhow::anyhow!("Render ring full"))?;
-                            if let Some(c) = &mut control {
-                                c.output(pcm, generated);
-                            }
                             generated += pcm.len();
                             if let Some(m) = &meters {
                                 m.published.fetch_add(packet_len as u64, Ordering::Relaxed);

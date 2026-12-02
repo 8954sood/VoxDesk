@@ -72,15 +72,7 @@ fn floats(p: &Path) -> Result<Vec<f32>> {
         .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
         .collect())
 }
-pub fn write_floats(path: &Path, samples: &[f32]) -> Result<()> {
-    use std::io::Write;
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-    for x in samples {
-        w.write_all(&x.to_le_bytes())?;
-    }
-    w.flush()?;
-    Ok(())
-}
+pub use voxdesk_stream::recording::write_floats;
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,

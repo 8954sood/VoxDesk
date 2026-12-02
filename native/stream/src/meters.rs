@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64};
 #[derive(Default)]
 pub struct Meters {
+    pub taps: crate::recording::Taps,
+    pub capture_period: AtomicU64,
     pub captured: AtomicU64,
     pub filtered: AtomicU64,
     pub generated: AtomicU64,
@@ -12,6 +14,8 @@ pub struct Meters {
     pub model_us: AtomicU64,
     pub df_us: AtomicU64,
     pub debug: AtomicBool,
+    pub debug_epoch: AtomicU64,
+    pub reserve_target: AtomicU64,
     pub requested: AtomicU64,
     pub played: AtomicU64,
     pub starved_samples: AtomicU64,
