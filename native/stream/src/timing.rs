@@ -1,7 +1,7 @@
 //! Endpoint clock and playout-delay correction sampled outside the device callbacks.
 use crate::audio::Output;
 
-/// Age, in 48 kHz frames, of a hop's first sample at publication.
+/// Publication budget in 48 kHz frames, based on the age of a hop's first sample.
 #[derive(Default)]
 pub struct PublicationTiming {
     last: Option<f64>,
@@ -10,9 +10,22 @@ pub struct PublicationTiming {
     peak: usize,
     typical_age: Option<f64>,
     recovering: bool,
+    gap_margin: usize,
+    interrupted: bool,
 }
 
 impl PublicationTiming {
+    pub fn with_cpu_filter_delay(delay_frames: Option<usize>) -> Self {
+        // For the low-latency filter, protect one model hop and the samples
+        // still held by the filter if this session experiences a long stall.
+        Self {
+            gap_margin: delay_frames
+                .filter(|&n| n <= 480)
+                .map_or(0, |n| 3 * crate::audio::HOP + n),
+            ..Self::default()
+        }
+    }
+
     pub fn observe(&mut self, now: f64, first_sample: f64) -> usize {
         const WINDOW: f64 = 180.;
         const HOP_FRAMES: f64 = (3 * crate::audio::HOP) as f64;
@@ -35,6 +48,7 @@ impl PublicationTiming {
             .is_some_and(|last| now - last > 0.064)
         {
             self.recovering = true;
+            self.interrupted |= age > *typical + HOP_FRAMES;
         }
         if age <= *typical + HOP_FRAMES {
             self.recovering = false;
@@ -43,14 +57,14 @@ impl PublicationTiming {
             self.peak = self.peak.max(age as usize);
         }
         *typical += (age - *typical).clamp(-HOP_FRAMES, HOP_FRAMES) / 128.;
-        self.peak.max(self.previous_peak)
+        self.peak.max(self.previous_peak) + if self.interrupted { self.gap_margin } else { 0 }
     }
 
-    pub fn target_age(reserve: usize, ready_age: usize, period: u32) -> usize {
+    pub fn target_age(reserve: usize, publication_budget: usize, period: u32) -> usize {
         // Render's reported age includes one endpoint period. A hop may also
         // miss the start of a callback by up to a period. The chosen reserve
         // serves the same deadline and only adds delay if it exceeds both.
-        ready_age + (2 * period as usize).max(reserve)
+        publication_budget + (2 * period as usize).max(reserve)
     }
 }
 
@@ -266,6 +280,20 @@ mod tests {
         assert_eq!(PublicationTiming::target_age(0, 1600, 240), 2080);
         assert_eq!(PublicationTiming::target_age(240, 1600, 240), 2080);
         assert_eq!(PublicationTiming::target_age(960, 1600, 240), 2560);
+    }
+
+    #[test]
+    fn low_latency_filter_adds_one_restart_margin_only_after_a_late_publication() {
+        for (delay, margin) in [(None, 0), (Some(216), 600), (Some(1440), 0)] {
+            let mut timing = PublicationTiming::with_cpu_filter_delay(delay);
+            let normal = timing.observe(1., 0.98);
+            // A paused input returning with fresh samples needs no extra headroom.
+            assert!(timing.observe(2., 1.98).abs_diff(normal) <= 1);
+            let late = timing.observe(3., 2.8);
+            assert!(late.abs_diff(normal + margin) <= 1);
+            assert_eq!(timing.observe(3.008, 2.82), late);
+            assert_eq!(timing.observe(4., 3.8), late);
+        }
     }
 
     #[test]

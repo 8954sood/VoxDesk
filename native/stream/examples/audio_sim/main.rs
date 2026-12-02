@@ -184,7 +184,8 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
     let trace = cfg.pipeline_trace.as_ref();
-    let mut publication = PublicationTiming::default();
+    let delay = trace.filter(|_| !cfg.gpu).map(|t| t.filter_delay_frames);
+    let mut publication = PublicationTiming::with_cpu_filter_delay(delay);
     let mut publication_budget = 0;
     let mut pipeline_load = InputLoad::default();
     let mut inference_load = InputLoad::default();

@@ -133,7 +133,8 @@ impl Separator {
         }
         if bounded_spin.is_some() {
             // Leave CPU time for the concurrent 10 ms DeepFilterNet worker.
-            let spin_us = if c.threads == 3 && !c.denoise {
+            let concurrent_denoise = c.live.is_some() && c.denoise;
+            let spin_us = if c.threads == 3 && !concurrent_denoise {
                 "100"
             } else {
                 "50"
