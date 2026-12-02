@@ -11,17 +11,25 @@ pub struct PublicationTiming {
     typical_age: Option<f64>,
     recovering: bool,
     gap_margin: usize,
-    clock_recovery: bool,
+    max_recovery_budget: Option<usize>,
     interrupted: bool,
 }
 
 impl PublicationTiming {
-    pub fn with_cpu_filter_delay(delay_frames: Option<usize>, policy: RecoveryPolicy) -> Self {
+    pub fn with_cpu_filter_delay(
+        delay_frames: Option<usize>,
+        policy: RecoveryPolicy,
+        period: u32,
+    ) -> Self {
         Self {
             gap_margin: delay_frames
                 .filter(|&n| n <= 480)
                 .map_or(0, |n| 3 * crate::audio::HOP + n),
-            clock_recovery: policy == RecoveryPolicy::LowLatencyCpu,
+            // The controller adds two endpoint periods to this budget. Keep
+            // its steady target within the normal Fast expiry threshold.
+            max_recovery_budget: (policy == RecoveryPolicy::LowLatencyCpu)
+                .then(|| crate::audio::FAST_AGE_LIMIT_FRAMES.saturating_sub(2 * period as usize)),
+
             ..Self::default()
         }
     }
@@ -42,10 +50,17 @@ impl PublicationTiming {
         }
         // Include consecutive slow hops. A service interruption and the old
         // audio draining after it belong to gap recovery, not the steady delay.
+        // A slow CPU hop can take longer than 64 ms including capture and
+        // denoising. Keep its measured duration in the bounded steady budget.
+        let interruption = if self.max_recovery_budget.is_some() {
+            crate::audio::FAST_AGE_LIMIT_FRAMES as f64 / 48000.
+        } else {
+            0.064
+        };
         if self
             .last
             .replace(now)
-            .is_some_and(|last| now - last > 0.064)
+            .is_some_and(|last| now - last > interruption)
         {
             self.recovering = true;
             self.interrupted |= age > *typical + HOP_FRAMES;
@@ -59,7 +74,7 @@ impl PublicationTiming {
         *typical += (age - *typical).clamp(-HOP_FRAMES, HOP_FRAMES) / 128.;
         let margin = if !self.interrupted {
             0
-        } else if self.clock_recovery {
+        } else if self.max_recovery_budget.is_some() {
             // Protect one 10 ms filter block plus 20 s of measured VAC-minus-mic
             // clock skew. Use endpoint counts, independent of playout feedback.
             let skew_frames = observed_ppm.unwrap_or(0.).clamp(-500., 500.) * 20. * 48000. / 1e6;
@@ -67,7 +82,9 @@ impl PublicationTiming {
         } else {
             self.gap_margin
         };
-        self.peak.max(self.previous_peak) + margin
+        let budget = self.peak.max(self.previous_peak) + margin;
+        self.max_recovery_budget
+            .map_or(budget, |limit| budget.min(limit))
     }
 
     pub fn target_age(reserve: usize, publication_budget: usize, period: u32) -> usize {
@@ -306,6 +323,7 @@ mod tests {
             let mut timing = PublicationTiming::with_cpu_filter_delay(
                 delay,
                 RecoveryPolicy::for_cpu_filter(8, delay),
+                240,
             );
             let normal = timing.observe(1., 0.98, observed);
             // A paused input returning with fresh samples needs no extra headroom.
@@ -318,9 +336,26 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_hop_cannot_steer_playout_past_the_render_deadline() {
+        for period in [48, 240, 480] {
+            let mut timing = PublicationTiming::with_cpu_filter_delay(
+                Some(216),
+                RecoveryPolicy::LowLatencyCpu,
+                period,
+            );
+            timing.observe(1., 0.98, None);
+            // A late 85 ms publication must influence the steady budget.
+            let budget = timing.observe(1.085, 0.960, Some(500.));
+            let target = PublicationTiming::target_age(0, budget, period);
+            assert_eq!(target, crate::audio::FAST_AGE_LIMIT_FRAMES);
+            assert_eq!(timing.observe(2., 1.8, Some(500.)), budget);
+        }
+    }
+
+    #[test]
     fn standard_chunk_preserves_its_fixed_recovery_margin() {
         let mut timing =
-            PublicationTiming::with_cpu_filter_delay(Some(216), RecoveryPolicy::Standard);
+            PublicationTiming::with_cpu_filter_delay(Some(216), RecoveryPolicy::Standard, 240);
         let normal = timing.observe(1., 0.98, None);
         let late = timing.observe(3., 2.8, Some(-500.));
         assert!(late.abs_diff(normal + 600) <= 1);

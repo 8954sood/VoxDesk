@@ -485,8 +485,11 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         c.start_monitor(settings.period);
     }
     let mut converter = crate::timing::ClockConverter::default();
-    let mut publication =
-        crate::timing::PublicationTiming::with_cpu_filter_delay(filter_delay, recovery);
+    let mut publication = crate::timing::PublicationTiming::with_cpu_filter_delay(
+        filter_delay,
+        recovery,
+        settings.period,
+    );
     let (cap, generated) = thread::scope(|scope| -> Result<_> {
         let source = scope.spawn(|| {
             denoise(

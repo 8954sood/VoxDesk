@@ -187,7 +187,8 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
     let mut mono = vec![0.; period];
     let mut drift = Drift::default();
     let mut converter = ClockConverter::default();
-    let mut publication = PublicationTiming::with_cpu_filter_delay(delay, recovery_policy);
+    let mut publication =
+        PublicationTiming::with_cpu_filter_delay(delay, recovery_policy, cfg.output_period);
     let mut publication_budget = 0;
     let mut pipeline_load = InputLoad::default();
     let mut inference_load = InputLoad::default();

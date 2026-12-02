@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 pub const OUTPUT_CAPACITY: usize = 20;
+pub(crate) const FAST_AGE_LIMIT_FRAMES: usize = 4776;
 const MIN_RECOVERY_AGE: f64 = 0.045;
 pub struct PlaybackConfig {
     pub recovery: RecoveryPolicy,
@@ -208,6 +209,7 @@ pub struct Render {
     age_limit: f64,
     recovery_age: f64,
     quiet_recovery_hops: usize,
+    steady_grace_frames: usize,
     last_callback: Option<f64>,
     rx: Consumer<Output>,
     partial: Option<Output>,
@@ -249,7 +251,12 @@ impl Render {
             last_callback: None,
             recovery_age: MIN_RECOVERY_AGE,
             quiet_recovery_hops: settings.recovery.quiet_recovery_hops(),
-            age_limit: 0.0995
+            steady_grace_frames: if settings.recovery == RecoveryPolicy::LowLatencyCpu {
+                3 * settings.period as usize
+            } else {
+                0
+            },
+            age_limit: FAST_AGE_LIMIT_FRAMES as f64 / 48000.
                 + (settings.buffer_ms + settings.chunk_ms.saturating_sub(8)) as f64 / 1000.,
             finished,
             rx: output,
@@ -409,7 +416,10 @@ impl Render {
             }
             // Allow late speech to use only the time already lost to an actual underrun.
             // A separate hard limit still bounds stale output after prolonged loss of service.
-            let deadline = self.age_limit + self.missing.min(9600) as f64 / 48000.;
+            // Allow the controller and the device callbacks to straddle the
+            // steady target. A long underrun already grants its own grace.
+            let grace_frames = self.missing.min(9600).max(self.steady_grace_frames);
+            let deadline = self.age_limit + grace_frames as f64 / 48000.;
             let late = age - deadline;
             let grace = self.ready && delayed && late <= frames.min(240) as f64 / 48000.;
             if late > 0. && !grace {
@@ -580,6 +590,7 @@ mod tests {
             last_callback: None,
             recovery_age: MIN_RECOVERY_AGE,
             quiet_recovery_hops: 2,
+            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -645,6 +656,7 @@ mod tests {
             last_callback: None,
             recovery_age: MIN_RECOVERY_AGE,
             quiet_recovery_hops: 2,
+            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -693,6 +705,7 @@ mod tests {
             last_callback: None,
             recovery_age: MIN_RECOVERY_AGE,
             quiet_recovery_hops: 2,
+            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,
@@ -944,6 +957,7 @@ mod tests {
             last_callback: None,
             recovery_age: MIN_RECOVERY_AGE,
             quiet_recovery_hops: 2,
+            steady_grace_frames: 0,
             age_limit: 0.0995,
             rx,
             partial: None,

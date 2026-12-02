@@ -22,6 +22,26 @@ permissions:
   contents: read
 
 jobs:
+  measured-outages:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        trace: [2t, 3t, 3t-long-hop]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup override set 1.94.1
+      - name: Replay slow measured DF3 and VoxLock hops at both buffer sizes
+        env:
+          TRACE: ${{ matrix.trace }}
+        run: |
+          scenarios=native/stream/examples/audio_sim/scenarios
+          for seed in 2026 7; do
+            for buffer in 0 10; do
+              cargo run --release --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
+                --scenario "$scenarios/irregular-day.json" --seed "$seed" --buffer-ms "$buffer" \
+                --pipeline-trace "$scenarios/df3-voxlock-$TRACE-recovery.json" > "$RUNNER_TEMP/$seed-$buffer.json"
+            done
+          done
   simulate:
     runs-on: ubuntu-24.04
     steps:
