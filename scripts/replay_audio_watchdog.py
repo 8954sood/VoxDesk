@@ -15,12 +15,13 @@ def replay(rows):
     deadline = watchdog.STARTUP_TIMEOUT
     interval = int(watchdog.POLL_SECONDS * 1_000_000_000)
     tick = interval
+    last_progress = 0.0
     last = 0
 
     def poll(until):
         nonlocal tick
         while tick <= until:
-            result = watchdog.failure(progress, running, None, deadline, tick / 1e9)
+            result = watchdog.failure(progress, running, None, deadline, tick / 1e9, last_progress)
             if result:
                 reason, code = result
                 return dict(at_ms=tick / 1e6, reason=reason, fault_code=code)
@@ -32,7 +33,7 @@ def replay(rows):
     pending = deque()
 
     def advance(until):
-        nonlocal running, deadline
+        nonlocal running, deadline, last_progress
         while pending and pending[0]["ns"] <= until:
             row = pending.popleft()
             result = poll(row["ns"] - 1)
@@ -41,8 +42,11 @@ def replay(rows):
             now = row["ns"] / 1e9
             msg = row["message"]
             if "progress" in msg:
+                last_progress = now
                 watchdog.observe(progress, msg["progress"], now, running)
             elif msg.get("state") == "running":
+                if not running:
+                    last_progress = now
                 running = True
                 deadline = now + watchdog.STATUS_TIMEOUT
         return poll(until)

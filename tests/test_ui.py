@@ -1310,3 +1310,21 @@ def test_finishing_live_record_does_not_block_qt_and_ignores_closed_result(desk,
     finally:
         release.set()
     assert dialog.raw is None
+
+
+def test_unwritable_debug_log_suspends_logging_and_preserves_session(desk, monkeypatch):
+    w, engine, _ = desk
+    engine.state = "running"
+    w.debug_action.trigger()
+    attempts = []
+
+    def full(*args):
+        attempts.append(1)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(w.audio_debug, "sample", full)
+    w.status_update()
+    w.status_update()
+    assert attempts == [1]
+    assert engine.state == "running" and not w.debug_action.isChecked()
+    assert "disk full" in w.last_ui_error

@@ -35,4 +35,11 @@ jobs:
           cargo run --locked --manifest-path native/stream/Cargo.toml --example audio_sim -- \
             --scenario native/stream/examples/audio_sim/scenarios/interruptions.json \
             --ipc-trace "$RUNNER_TEMP/audio-ipc.jsonl" > "$RUNNER_TEMP/audio-report.json"
-          python3 scripts/replay_audio_watchdog.py "$RUNNER_TEMP/audio-ipc.jsonl"
+          python3 scripts/replay_audio_watchdog.py "$RUNNER_TEMP/audio-ipc.jsonl" > "$RUNNER_TEMP/watchdog.json"
+          python3 - "$RUNNER_TEMP/watchdog.json" <<'PYTHON'
+          import json, sys
+          with open(sys.argv[1]) as report:
+              failure = json.load(report)["first_watchdog_failure"]
+          if failure is not None:
+              raise SystemExit(f"Unexpected watchdog restart: {failure}")
+          PYTHON

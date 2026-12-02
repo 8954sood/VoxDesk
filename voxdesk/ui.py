@@ -2791,7 +2791,11 @@ class MainWindow(QMainWindow):
             try:
                 self.audio_debug.sample(s, self.engine, self.config)
             except (OSError, ValueError) as exc:
-                self.debug_action.setChecked(False)
+                self.audio_debug.enabled = False
+                with QSignalBlocker(self.debug_action):
+                    self.debug_action.setChecked(False)
+                if hasattr(self.engine, "set_debug"):
+                    self.engine.set_debug(False)
                 self.last_ui_error = f"진단 로그 쓰기 실패: {exc}"
         status = s.get("state", "stopped")
         if self.busy_mode == "starting":

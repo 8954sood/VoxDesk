@@ -277,9 +277,10 @@ class LiveEngine:
         self.test_id = 0
 
     def start(self, input_index, output_index, reference_paths, config, *, expected=None):
-        self.stop()
+        serial = self._retire()
         with self.lock:
-            serial = self.serial
+            if serial != self.serial:
+                return
             self.state = {"state": "starting"}
         tmp = tempfile.TemporaryDirectory(prefix="VoxDesk-live-")
         session = None
@@ -326,7 +327,8 @@ class LiveEngine:
                 if session.proc.poll() is not None:
                     continue
                 failure = watchdog.failure(session.progress, session.running_since is not None,
-                                           session.initializing, session.deadline, time.monotonic())
+                                           session.initializing, session.deadline, time.monotonic(),
+                                           session.last_progress)
                 if failure:
                     session.failure, session.fault = failure
                     session.proc.kill()
@@ -343,7 +345,8 @@ class LiveEngine:
                             session.initializing = msg["initializing"]
                             session.deadline = time.monotonic() + watchdog.STARTUP_TIMEOUT
                         elif "progress" in msg:
-                            watchdog.observe(session.progress, msg["progress"], time.monotonic(),
+                            session.last_progress = time.monotonic()
+                            watchdog.observe(session.progress, msg["progress"], session.last_progress,
                                              session.running_since is not None)
                         elif msg.get("capture_opened"):
                             session.capture = {"period_frames": msg["period_frames"]}
@@ -353,7 +356,9 @@ class LiveEngine:
                                 session.test_event.set()
                         else:
                             session.initializing = None
-                            session.running_since = session.running_since or time.monotonic()
+                            if session.running_since is None:
+                                session.running_since = time.monotonic()
+                                session.last_progress = max(session.last_progress, session.running_since)
                             session.deadline = time.monotonic() + watchdog.STATUS_TIMEOUT
                             self.state = dict(msg, notice=session.notice, capture=session.capture,
                                               stream_id=proc.pid, heartbeat_at=time.monotonic())
@@ -396,15 +401,23 @@ class LiveEngine:
             session.close()
 
     def stop(self):
+        self._retire()
+
+    def _retire(self):
         with self.lock:
             self.serial += 1
-            session, self.session = self.session, None
+            serial = self.serial
+            session = self.session
             self.state = {"state":"stopped"}
             if session:
                 session.test_event.set()
                 session.stop()
         if session and not session.closed.wait(5):
             raise RuntimeError("Rust 엔진 종료 시간 초과")
+        with self.lock:
+            if self.session is session:
+                self.session = None
+        return serial
 
     def devices_changed(self):
         with self.lock:
@@ -465,6 +478,7 @@ class LiveEngine:
                 path = session.directory / f"{name}-{test_id}.f32"
                 result.append(np.fromfile(path, dtype="<f4"))
                 path.unlink()
+            session.test_id = None
             return tuple(result)
 
 
@@ -486,11 +500,10 @@ class _Session:
         self.restart()
 
     def restart(self):
-        if self.proc:
-            self.proc.stdin.close()
-            self.proc.stdout.close()
+        self._close_pipes()
         self.initializing = None
         self.progress = {}
+        self.last_progress = 0.0
         self.running_since = None
         self.fault = None
         self.test_id = None
@@ -520,13 +533,22 @@ class _Session:
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
 
-    def close(self):
-        self.stop()
+    def _close_pipes(self):
         if self.proc:
-            self.proc.wait()
-            self.proc.stdin.close()
-            self.proc.stdout.close()
+            for pipe in (self.proc.stdin, self.proc.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass  # A killed child can have unread buffered commands.
+
+    def close(self):
         try:
-            self.temp.cleanup()
+            self.stop()
+            if self.proc:
+                self.proc.wait()
         finally:
-            self.closed.set()
+            self._close_pipes()
+            try:
+                self.temp.cleanup()
+            finally:
+                self.closed.set()
