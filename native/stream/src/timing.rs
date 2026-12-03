@@ -3,7 +3,7 @@ use crate::audio::Output;
 
 #[derive(Default)]
 pub struct Drift {
-    last: Option<(f64, u64, u64)>,
+    last: Option<(f64, u64, u64, u64)>,
     window: Option<(f64, f64)>,
     difference: f64,
     queue: f64,
@@ -20,11 +20,13 @@ impl Drift {
         now: f64,
         input: u64,
         output: u64,
+        capture_epoch: u64,
         queued: usize,
         target_queue: usize,
     ) {
         let difference = output as f64 - input as f64;
-        let Some((last, mic, vac)) = self.last.replace((now, input, output)) else {
+        let Some((last, mic, vac, epoch)) = self.last.replace((now, input, output, capture_epoch))
+        else {
             self.window = Some((now, difference));
             self.difference = difference;
             self.queue = queued as f64;
@@ -32,7 +34,8 @@ impl Drift {
         };
         let dt = now - last;
         let nominal = dt * 48000.;
-        if dt <= 0.
+        if capture_epoch != epoch
+            || dt <= 0.
             || dt > 2.
             || input < mic
             || output < vac
@@ -43,6 +46,7 @@ impl Drift {
             self.difference = difference;
             self.queue = queued as f64;
             self.previous_ppm = None;
+            self.uncertain_windows = 0;
             self.observed_ppm = None;
             self.target = 0.;
         } else {
@@ -196,6 +200,7 @@ mod tests {
                     k as f64 * 0.5,
                     mic,
                     (mic as f64 * (1. + delta as f64 / 2880000.)).round() as u64,
+                    0,
                     480,
                     480,
                 );
@@ -246,6 +251,38 @@ mod tests {
     }
 
     #[test]
+    fn capture_discontinuities_discard_the_estimate_but_slew_the_applied_rate() {
+        for offset in [-6i64, 6] {
+            let mut drift = Drift::default();
+            let mut sample = |k: i64, epoch| {
+                drift.observe(
+                    k as f64 * 0.5,
+                    (24000 * k) as u64,
+                    ((24000 + offset) * k) as u64,
+                    epoch,
+                    480,
+                    480,
+                );
+                (drift.ppm, drift.observed_ppm)
+            };
+            for k in 0..360 {
+                sample(k, 0);
+            }
+            let (before, _) = sample(360, 0);
+            assert!((before.abs() - 250.).abs() < 1.);
+            for k in 361..=390 {
+                let (ppm, observed) = sample(k, (k - 360) as u64);
+                assert_eq!(observed, None);
+                assert!((ppm - (before - 6. * (k - 360) as f64 * before.signum())).abs() < 1e-6);
+            }
+            for k in 391..510 {
+                sample(k, 30);
+            }
+            assert_eq!(sample(510, 30).0.abs(), 6.);
+        }
+    }
+
+    #[test]
     fn startup_and_interrupted_clocks_do_not_drive_correction() {
         let mut d = Drift::default();
         for (time, mic, vac) in [
@@ -254,7 +291,7 @@ mod tests {
             (120., 5760000, 5750000),
             (180., 8640000, 8630000),
         ] {
-            d.observe(time, mic, vac, 480, 480);
+            d.observe(time, mic, vac, 0, 480, 480);
             assert_eq!(d.ppm, 0.);
         }
     }

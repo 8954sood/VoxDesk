@@ -46,7 +46,7 @@ jobs:
       - name: Check out the validated Fast CPU engine
         uses: actions/checkout@v4
         with:
-          ref: 7967dd52577ab5b2015738dfa1aa6549a82e16a0
+          ref: ec6c25677a78358ba002ed9d93b97ccdcfb231e7
           path: build/fast-cpu-source
           persist-credentials: false
       - name: Build the Fast CPU engine and its matching libraries

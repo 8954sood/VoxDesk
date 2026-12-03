@@ -121,7 +121,19 @@ impl Track {
         // Use sample positions across callback jitter. Re-anchor after a
         // stopped clock, preserving the unserved interval as real silence.
         if self.anchor.is_none() || packet.discontinuity || (wall - at).abs() > 1440 {
-            at = wall.max(self.end);
+            let missing = wall - at;
+            at = if matches!(packet.endpoint, Endpoint::Vac)
+                && !packet.discontinuity
+                && missing > 1440
+            {
+                // WDM-KS requests a fixed period. A run of missing requests adds
+                // whole periods; callback wake-up jitter is not part of the audio.
+                let period = packet.frames as i64;
+                at + ((missing + period / 2) / period) * period
+            } else {
+                wall
+            }
+            .max(self.end);
             self.anchor = Some((packet.position, at));
         }
         self.end = at + packet.frames as i64;
@@ -360,6 +372,26 @@ mod tests {
             std::fs::remove_dir(&dir).unwrap();
             drop(tx);
         });
+    }
+
+    #[test]
+    fn missing_vac_requests_preserve_sample_phase_after_callback_wake_jitter() {
+        for jitter in [-19, 19] {
+            let taps = Taps::default();
+            taps.start(1);
+            let mut rec = Recording::new(1, 0., 12000);
+            taps.push(Endpoint::Vac, 0, 0., &[0.25; 240], 1, false);
+            // Skip 42 requests of 240 frames. The returning callback wakes
+            // slightly early or late relative to its nominal device position.
+            let resume = 43 * 240;
+            let first = (resume as i64 + jitter) as f64 / 48000.;
+            taps.push(Endpoint::Vac, 240, first, &[0.5; 240], 1, false);
+            taps.push(Endpoint::Vac, 480, first + 0.005, &[0.75; 240], 1, false);
+            taps.drain(Some(&mut rec));
+            assert!(rec.voice.pcm[240..resume].iter().all(|&v| v == 0.));
+            assert_eq!(rec.voice.pcm[resume..resume + 240], [0.5; 240]);
+            assert_eq!(rec.voice.pcm[resume + 240..resume + 480], [0.75; 240]);
+        }
     }
 
     #[test]

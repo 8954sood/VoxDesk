@@ -262,7 +262,6 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 if missing_packet {
                     epoch += 1;
                     missing_packet = false;
-                    drift = Drift::default();
                 }
                 for i in 0..frames {
                     if offset == 0 {
@@ -451,6 +450,7 @@ fn simulate(cfg: &Scenario, trace: Option<File>) -> Result<Value> {
                 seconds,
                 captured as u64,
                 render.report.requested as u64,
+                epoch,
                 render.pending_frames(),
                 render.report.reserve_target + 768,
             );
