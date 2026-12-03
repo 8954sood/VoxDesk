@@ -25,6 +25,18 @@ python scripts/measure_native_vac.py --microphone 32 --output 39 --reader 31 --e
 python scripts/measure_native_vac.py --microphone 32 --output 39 --reader 31 --engine cpu --threads 2 --buffer-ms 0 --period 240 --reference reference.wav --speech one.wav --repeat 20 --stage-timing --sweep-phase --max-wave-error-db -30
 ```
 
+### 기존 디버그 로그로 클럭과 출력 큐 확인
+
+오디오 디버그를 켜서 수집한 로그는 아래 명령으로 분석할 수 있다. 회전 파일까지 연결할 때는 오래된 파일부터 전달한다.
+
+```powershell
+$log = Join-Path $env:LOCALAPPDATA 'VoxDesk/logs/audio-debug.jsonl'
+$files = @("$log.3", "$log.2", "$log.1", $log) | Where-Object { Test-Path -LiteralPath $_ }
+python scripts/summarize_audio_clock.py @files
+```
+
+출력 JSONL 한 줄은 연속 관측 약 60초다. 캡처·출력 요청 속도(샘플/초), 출력 큐 최소·최대(샘플)와 시작·끝 잔량 차이(샘플/초), 클럭 보정 범위(ppm), 입력·출력 폐기와 장치 언더런 등 누계의 증가량을 확인할 수 있다. 속도의 분모는 GUI 로그가 기록한 경과 시간이다. PID·엔진 변경, 디버그 전환, 60초를 넘는 표본 간격, 끝점 카운터의 누락·불연속에서 구간을 끊는다. 남은 짧은 구간은 `complete: false`로 표시한다. 발화 자체의 연속성과 수신 지연은 별도 VAC 수신기로 측정한다.
+
 ## CPU 2스레드·0 ms와 스테레오 녹음 후속 검증 (2026-12-03)
 
 기준판은 `ea8ef65`다. 같은 FIFINE 캡처 콜백에 같은 로컬 합성 발화를 주입하고, VAC Line 1 WDM-KS 출력(48 kHz, 240프레임)을 독립 WASAPI 수신기에서 읽었다. 게임은 꺼져 있었다. CPU INT8·2스레드, 저지연 DF3, Fast 8 ms, 적응형 추가 버퍼 0 ms, 선명도 끔 조건에서 스트림을 매번 다시 열고 20개 표식의 시작 위상을 바꿨다. 처음 세 쌍의 실행 순서는 기준→후보, 후보→기준, 기준→후보였다. 이후 동일 PC에서 CPU 작업 두 개를 추가한 상태로 기준→최종판 한 쌍을 측정했다. 마지막 한 쌍의 최종 실행 파일 SHA-256은 `e640f99107d184541219b2f62b53c4c82aec73a5d95d926befef078413f877dd`다.
