@@ -21,7 +21,6 @@ fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>, output_
     let weak = Arc::downgrade(meters);
     thread::spawn(move || {
         let mut drift = crate::timing::Drift::default();
-        let mut last_gaps = 0;
         loop {
             thread::sleep(std::time::Duration::from_millis(500));
             let Some(m) = weak.upgrade() else { return };
@@ -29,14 +28,11 @@ fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>, output_
             let captured = get(&m.captured);
             let requested = get(&m.requested);
             let gaps = get(&m.capture_gaps);
-            if gaps != last_gaps {
-                drift = crate::timing::Drift::default();
-                last_gaps = gaps;
-            }
             drift.observe(
                 crate::live::clock(),
                 captured,
                 requested,
+                gaps,
                 (get(&m.latency_us) * 48 / 1000) as usize,
                 crate::timing::PublicationTiming::target_age(
                     get(&m.reserve_target) as usize,

@@ -291,7 +291,6 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
                 if missing_packet {
                     epoch += 1;
                     missing_packet = false;
-                    drift = Drift::default();
                 }
                 for i in 0..frames {
                     if offset == 0 {
@@ -503,6 +502,7 @@ fn simulate(cfg: &Scenario, ipc_trace: Option<File>) -> Result<Value> {
                 seconds,
                 captured as u64,
                 render.report.requested as u64,
+                epoch,
                 (render.report.callback_age_us * 48 / 1000) as usize,
                 PublicationTiming::target_age(
                     render.report.reserve_target,
