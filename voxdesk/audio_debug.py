@@ -55,7 +55,7 @@ class AudioDebugLog:
                      "source_age_limit_ms", "input_callback_age_ms", "output_callback_age_ms",
                      "recent_inference_peak_ms", "recent_capture_gap_peak_ms", "recent_render_gap_peak_ms",
                      "input_timing_age_ms", "output_timing_lead_ms", "input_backend", "output_backend", "inference_mmcss",
-                     "raw_queue", "denoised_queue"):
+                     "raw_queue", "denoised_queue", "last_output_expiry"):
             if name in health:
                 fields[name] = health[name]
         heartbeat = status.get("heartbeat_at")

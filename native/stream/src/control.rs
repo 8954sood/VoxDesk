@@ -16,6 +16,7 @@ use voxdesk_stream::{
     telemetry::{Latest, write_pending},
 };
 
+use voxdesk_stream::meters::OutputExpiry;
 pub use voxdesk_stream::meters::{Meters, power};
 fn monitor(meters: &Arc<Meters>, progress: Arc<Latest<(f64, [u64; 4])>>) {
     let weak = Arc::downgrade(meters);
@@ -69,7 +70,7 @@ struct Status {
     peak_us: u64,
 }
 impl Status {
-    fn message(&self, m: &Meters) -> Value {
+    fn message(&self, m: &Meters, last_expiry: &mut Option<OutputExpiry>) -> Value {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let mut status = json!({"sampled_at":self.sampled_at,"state":"running","provider":if self.gpu {"DmlExecutionProvider"} else {"CPUExecutionProvider"},
             "overloaded":self.overloaded,"capture_overflows":get(&m.capture_gaps),"input_db":db(self.input_power),
@@ -77,9 +78,14 @@ impl Status {
             "underruns":get(&m.starves),"output_underflows":get(&m.underflows),"output_discarded":get(&m.stale),
             "input_discarded":self.discarded});
         if m.debug.load(Ordering::Relaxed) {
+            if let Some(event) = m.last_expiry.take() {
+                *last_expiry = Some(event);
+            }
+            let expiry = last_expiry
+                .filter(|event| event.debug_epoch == m.debug_epoch.load(Ordering::Acquire));
             let observed = m.observed_ppm.load(Ordering::Relaxed);
             status["audio_health"] = json!({
-                "raw_queue":m.queues.raw.snapshot(),"denoised_queue":m.queues.denoised.snapshot(),
+                "last_output_expiry":expiry,"raw_queue":m.queues.raw.snapshot(),"denoised_queue":m.queues.denoised.snapshot(),
                 "inference_mmcss":(!self.gpu).then(||crate::scheduling::snapshot(self.threads)),
                 "input_queue_overflows":self.overflows,"stale_output_samples":get(&m.stale),"backend":"rust",
                 "worker_input_samples":self.at,"generated_samples":self.generated,"captured_samples":get(&m.captured),
@@ -145,9 +151,14 @@ impl Control {
         let status = self.status.clone();
         let replies = self.replies.take().expect("one writer per session");
         thread::spawn(move || {
+            let mut last_expiry = None;
             loop {
                 let Some(m) = weak.upgrade() else { return };
-                if write_pending(&m, &replies, &progress, &status, |s| s.message(&m)).is_err() {
+                if write_pending(&m, &replies, &progress, &status, |s| {
+                    s.message(&m, &mut last_expiry)
+                })
+                .is_err()
+                {
                     return;
                 }
                 thread::sleep(Duration::from_millis(10));

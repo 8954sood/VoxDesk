@@ -64,6 +64,19 @@ pub struct InputQueues {
     pub raw: QueueMeter,
     pub denoised: QueueMeter,
 }
+/// The most overdue discarded prefix in one VAC callback. Contains no PCM.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct OutputExpiry {
+    #[serde(skip)]
+    pub debug_epoch: u64,
+    pub callback_qpc_s: f64,
+    pub callback_interval_ms: Option<f64>,
+    pub requested_frames: usize,
+    pub age_ms: f64,
+    pub deadline_ms: f64,
+    pub dropped_frames: usize,
+    pub later_hops: usize,
+}
 #[derive(Default)]
 pub struct Meters {
     pub taps: crate::recording::Taps,
@@ -90,6 +103,7 @@ pub struct Meters {
     pub starves: AtomicU64,
     pub underflows: AtomicU64,
     pub stale: AtomicU64,
+    pub last_expiry: crate::telemetry::Latest<OutputExpiry>,
     pub output_power: AtomicU64,
 }
 pub fn power(x: &[f32]) -> f64 {

@@ -1,5 +1,5 @@
 //! Shared input queue and VAC playout policies. The host supplies the callback timestamp.
-use crate::meters::{Meters, power};
+use crate::meters::{Meters, OutputExpiry, power};
 use anyhow::Result;
 use crossbeam_queue::ArrayQueue;
 use rtrb::Consumer;
@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 pub const OUTPUT_CAPACITY: usize = 20;
+const QUIET_RECOVERY_AGE_S: f64 = 0.045;
 pub struct PlaybackConfig {
     pub period: u32,
     pub buffer_ms: usize,
@@ -125,7 +126,10 @@ pub struct Render {
     partial: Option<Output>,
     pos: usize,
     ready: bool,
+    /// Silence inserted by a long shortage that can extend the deadline for late speech.
     missing: usize,
+    /// Inserted silence still recoverable in a quiet pause once old speech expires.
+    quiet_debt: usize,
     gap_frames: usize,
     silence_credit: Option<usize>,
     quiet_frames: usize,
@@ -167,6 +171,7 @@ impl Render {
             pos: 0,
             ready: false,
             missing: 0,
+            quiet_debt: 0,
             gap_frames: 0,
             silence_credit: (settings.buffer_ms == 0 && settings.chunk_ms <= 8).then_some(0),
             quiet_frames: 0,
@@ -204,10 +209,9 @@ impl Render {
         self.report.peak_queued = self.report.peak_queued.max(self.rx.slots());
         dst.fill(0.);
         let mut n = 0;
-        let delayed = self
-            .last_callback
-            .replace(now)
-            .is_some_and(|last| now - last >= 2. * frames as f64 / 48000.);
+        let interval = self.last_callback.replace(now).map(|last| now - last);
+        let delayed = interval.is_some_and(|dt| dt >= 2. * frames as f64 / 48000.);
+        let mut expiry: Option<OutputExpiry> = None;
         let mut repair_budget = if self.rx.slots() >= 10 {
             (frames / 4).max(frames.min(240))
         } else {
@@ -251,7 +255,7 @@ impl Render {
                     self.finished.store(true, Ordering::Release);
                     break;
                 }
-                self.quiet_frames = if self.missing > 0
+                self.quiet_frames = if self.quiet_debt > 0
                     && block.pcm[..block.len].iter().all(|x| x.abs() <= 0.00001)
                 {
                     self.quiet_frames.saturating_add(block.len)
@@ -292,18 +296,25 @@ impl Render {
             }
             let mut age =
                 now + self.period as f64 / 48000. - (block.first + self.pos as f64 / 48000.);
+            if age <= QUIET_RECOVERY_AGE_S {
+                // The source caught up. Do not shorten a later, unrelated pause.
+                self.quiet_debt = self.quiet_debt.min(self.missing);
+            }
             // An inference stall has already inserted silence at the endpoint. Reclaim only
             // that time, only from entire quiet model hops, while later audio is available.
             // Checking the full hop keeps short consonants and within-word zero crossings intact.
-            if self.missing > 0
+            if self.quiet_debt > 0
                 && repair_budget > 0
                 && self.rx.slots() >= 2
-                && age > 0.045
+                && age > QUIET_RECOVERY_AGE_S
                 && self.quiet_frames >= 2880
             {
-                let trim = (block.len - self.pos).min(self.missing).min(repair_budget);
+                let trim = (block.len - self.pos)
+                    .min(self.quiet_debt)
+                    .min(repair_budget);
                 age -= trim as f64 / 48000.;
-                self.missing -= trim;
+                self.missing = self.missing.saturating_sub(trim);
+                self.quiet_debt -= trim;
                 self.pos += trim;
                 repair_budget -= trim;
                 self.reserve.inserted = self.reserve.inserted.saturating_sub(trim);
@@ -323,7 +334,23 @@ impl Render {
                     *credit = 0;
                 }
                 let dropped = ((late * 48000.).ceil() as usize).min(block.len - self.pos);
+                if let Some(m) = &self.meters
+                    && m.debug.load(Ordering::Relaxed)
+                    && expiry.is_none_or(|e| late * 1000. > e.age_ms - e.deadline_ms)
+                {
+                    expiry = Some(OutputExpiry {
+                        debug_epoch: m.debug_epoch.load(Ordering::Acquire),
+                        callback_qpc_s: now,
+                        callback_interval_ms: interval.map(|dt| dt * 1000.),
+                        requested_frames: self.report.requested,
+                        age_ms: age * 1000.,
+                        deadline_ms: deadline * 1000.,
+                        dropped_frames: dropped,
+                        later_hops: self.rx.slots(),
+                    });
+                }
                 self.missing = self.missing.saturating_sub(dropped);
+                self.quiet_debt = self.quiet_debt.saturating_sub(dropped);
                 self.reserve.inserted = self.reserve.inserted.saturating_sub(dropped);
                 self.report.stale += dropped;
                 self.pos += dropped;
@@ -415,12 +442,22 @@ impl Render {
                 } else {
                     frames - n
                 };
-                self.missing = (self.missing + lost).min(9600);
+                self.missing = self.missing.saturating_add(lost).min(9600);
+                // Only the zero-buffer Fast path repays a shortage beyond the
+                // speech grace period. Preserve the configured reserve elsewhere.
+                self.quiet_debt = if self.silence_credit.is_some() {
+                    self.quiet_debt.saturating_add(lost)
+                } else {
+                    self.missing
+                };
             }
         } else {
             self.report.priming += frames - padding;
         }
         if let Some(m) = &self.meters {
+            if let Some(event) = expiry {
+                m.last_expiry.publish(event);
+            }
             m.taps.push(
                 crate::recording::Endpoint::Vac,
                 self.report.requested - frames,
@@ -484,6 +521,7 @@ mod tests {
             pos: 0,
             ready: false,
             missing: 0,
+            quiet_debt: 0,
             gap_frames: 0,
             silence_credit: Some(0),
             quiet_frames: 0,
@@ -547,6 +585,7 @@ mod tests {
             pos: 0,
             ready: false,
             missing: 0,
+            quiet_debt: 0,
             gap_frames: 0,
             silence_credit: Some(0),
             quiet_frames: 0,
@@ -593,6 +632,7 @@ mod tests {
             pos: 0,
             ready: true,
             missing: 0,
+            quiet_debt: 0,
             gap_frames: 0,
             silence_credit: Some(0),
             quiet_frames: 0,
@@ -638,6 +678,44 @@ mod tests {
         assert_eq!(out[..], pcm[..240]);
         state.fill_at(&mut out, 1, false, now + 0.005);
         assert!(state.report.stale > 0);
+    }
+
+    #[test]
+    fn expiry_debug_reports_the_discarded_prefix_without_changing_playout() {
+        for enabled in [false, true] {
+            let (mut tx, rx) = RingBuffer::new(3);
+            let meters = Arc::new(Meters::default());
+            meters.debug.store(enabled, Ordering::Relaxed);
+            meters.debug_epoch.store(7, Ordering::Release);
+            let mut render = running_fast_render(rx);
+            render.meters = Some(meters.clone());
+            render.last_callback = Some(0.995);
+            tx.push(Output {
+                first: 1.005 - render.age_limit - 9.5 / 48000.,
+                len: 384,
+                pcm: [0.25; MAX_OUTPUT + 1],
+            })
+            .ok()
+            .unwrap();
+            let mut out = [0.; 240];
+            render.fill_at(&mut out, 1, false, 1.);
+            assert_eq!(render.report.stale, 10);
+            assert_eq!(out, [0.25; 240]);
+            let event = meters.last_expiry.take();
+            assert_eq!(event.is_some(), enabled);
+            if let Some(event) = event {
+                assert_eq!(
+                    (
+                        event.debug_epoch,
+                        event.requested_frames,
+                        event.dropped_frames
+                    ),
+                    (7, 240, 10)
+                );
+                assert!((event.callback_interval_ms.unwrap() - 5.).abs() < 1e-8);
+                assert!((event.age_ms - event.deadline_ms - 9.5 / 48.).abs() < 1e-8);
+            }
+        }
     }
 
     #[test]
@@ -740,42 +818,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn voiced_samples_survive_a_150ms_stall_and_latency_recovers_in_quiet_audio() {
+    fn playout_after_stall(resume: f64, first_word: std::ops::Range<f64>) -> (Playout, f64) {
         let (mut tx, rx) = RingBuffer::new(20);
-        let mut state = Render {
-            meters: None,
-            prefill: 0,
-            reserve: Reserve::default(),
-            last_callback: None,
-            age_limit: 0.0995,
-            rx,
-            partial: None,
-            pos: 0,
-            ready: false,
-            missing: 0,
-            gap_frames: 0,
-            silence_credit: Some(0),
-            quiet_frames: 0,
-            period: 240,
-            finished: Arc::new(AtomicBool::new(false)),
-            report: Playout::default(),
-            trace: None,
-            max_trace: 0,
-        };
+        let mut state = running_fast_render(rx);
+        state.ready = false;
         let mut generated = 0;
         let mut emitted_voice = 0;
         let mut heard_voice = 0;
         let mut second_voice_time = None;
         for tick in 0..650 {
             let now = f64::from(tick) * 0.005;
-            if !(1.0..1.15).contains(&now) {
+            if !(1.0..resume).contains(&now) {
                 for _ in 0..2 {
                     let first = f64::from(generated) / 48000.;
                     if first + 0.032 > now || tx.slots() == 0 {
                         break;
                     }
-                    let active = (0.92..1.08).contains(&first) || (2.0..2.24).contains(&first);
+                    let active = first_word.contains(&first) || (2.0..2.24).contains(&first);
                     let level = if active { 0.125 } else { 0. };
                     assert!(
                         tx.push(Output {
@@ -800,9 +859,23 @@ mod tests {
             }
         }
         assert_eq!(emitted_voice, heard_voice);
-        assert_eq!(state.report.stale, 0);
-        assert!(state.report.recovered_quiet > 4000);
-        assert!(second_voice_time.unwrap() < 2.055);
+        (state.report, second_voice_time.unwrap())
+    }
+
+    #[test]
+    fn voiced_samples_survive_a_150ms_stall_and_latency_recovers_in_quiet_audio() {
+        let (report, next_word) = playout_after_stall(1.15, 0.92..1.08);
+        assert_eq!(report.stale, 0);
+        assert!(report.recovered_quiet > 4000);
+        assert!(next_word < 2.055);
+    }
+
+    #[test]
+    fn long_stall_in_silence_does_not_delay_the_next_word_after_expiry() {
+        let (report, next_word) = playout_after_stall(1.35, 0.80..0.90);
+        assert!(report.starved > 9600 && report.stale > 0);
+        assert!(report.recovered_quiet > 0);
+        assert!(next_word < 2.055, "next word arrived at {next_word}");
     }
     #[test]
     fn reserve_inserts_exact_frames_and_preserves_voice_across_callbacks() {
