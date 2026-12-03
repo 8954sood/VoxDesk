@@ -113,10 +113,13 @@ def spawn(directory, cfg, executable=None, arguments=(), **pipes):
 
 
 def run(directory, cfg, executable=None):
-    with spawn(directory, cfg, executable) as proc:
+    with spawn(directory, cfg, executable, stderr=subprocess.PIPE) as proc:
         try:
-            if proc.wait(timeout=60 + cfg["live"]["samples"]/48000):
-                raise RuntimeError("Rust VAC stream failed")
+            _, error = proc.communicate(timeout=60 + cfg["live"]["samples"]/48000)
+            if proc.returncode:
+                raise RuntimeError(f"Rust VAC stream failed ({proc.returncode}): {error.strip()}")
+            if error:
+                print(error, file=sys.stderr, end="")
         finally:
             if proc.poll() is None:
                 proc.kill()

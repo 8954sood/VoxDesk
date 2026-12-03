@@ -84,12 +84,17 @@ impl Drop for Denoiser {
     }
 }
 
-struct Separator {
+struct FrameSession {
     session: Session,
     bindings: [IoBinding; 2],
+    waveform: Tensor<f32>,
+}
+struct Separator {
+    single: FrameSession,
+    pair: Option<FrameSession>,
     current: usize,
     zeros: Tensor<f32>,
-    waveform: Tensor<f32>,
+    state: Option<[ort::value::DynValue; 2]>,
 }
 impl Separator {
     fn new(c: &Config) -> Result<Self> {
@@ -114,7 +119,7 @@ impl Separator {
         ensure!(voice.len() == 48000, "Expected a three-second enrollment");
         let sample = Tensor::from_array(([1, 48000], voice))?;
         let features = encoder.run(ort::inputs!["enroll"=>sample])?;
-        let mut options = builder()?.with_dimension_override("S", 512).map_err(err)?;
+        let mut options = builder()?;
         if !c.gpu && c.live.is_some() {
             options = options
                 .with_thread_manager(crate::scheduling::AudioWorkers)
@@ -146,60 +151,114 @@ impl Separator {
                     .error_on_failure()])
                 .map_err(err)?;
         }
-        let session = options.commit_from_file(&c.chunk)?;
-        let device = if c.gpu {
-            AllocationDevice::DIRECTML
-        } else {
-            AllocationDevice::CPU
-        };
-        let memory = MemoryInfo::new(device, 0, AllocatorType::Device, MemoryType::Default)?;
-        let state_allocator = ort::memory::Allocator::new(&session, memory)?;
+        let eligible = c.gpu
+            && c.threads == 1
+            && c.denoise
+            && c.df_advance == 264
+            && c.chunk.file_name().is_some_and(|n| n == "chunk_fp16.onnx")
+            && c.live.as_ref().is_some_and(|s| {
+                s.chunk_ms == 8 && s.buffer_ms == 0 && !s.fixed_buffer && s.period == 240
+            });
         let zeros = Tensor::from_array(([6, 32, 256], vec![0f32; 6 * 32 * 256]))?;
-        let waveform = Tensor::from_array(([1, 512], vec![0f32; 512]))?;
-        let mut bindings = [session.create_binding()?, session.create_binding()?];
-        for b in &mut bindings {
-            for (i, key) in ["enroll_n", "k", "v"].iter().enumerate() {
-                b.bind_input(*key, &features[i])?;
+        let make_session = |options: ort::session::builder::SessionBuilder,
+                            hops: usize|
+         -> Result<FrameSession> {
+            let samples = FFT + (hops - 1) * HOP;
+            let session = options
+                .with_dimension_override("S", samples as i64)
+                .map_err(err)?
+                .commit_from_file(&c.chunk)?;
+            let device = if c.gpu {
+                AllocationDevice::DIRECTML
+            } else {
+                AllocationDevice::CPU
+            };
+            let memory = MemoryInfo::new(device, 0, AllocatorType::Device, MemoryType::Default)?;
+            let allocator = ort::memory::Allocator::new(&session, memory)?;
+            let mut bindings = [session.create_binding()?, session.create_binding()?];
+            for b in &mut bindings {
+                for (i, key) in ["enroll_n", "k", "v"].iter().enumerate() {
+                    b.bind_input(*key, &features[i])?;
+                }
+                b.bind_output(
+                    "frames",
+                    Tensor::<f32>::new(&ort::memory::Allocator::default(), [1, hops, FFT])?,
+                )?;
+                for key in ["h_out", "c_out"] {
+                    b.bind_output(key, Tensor::<f32>::new(&allocator, [6_i64, 32, 256])?)?;
+                }
             }
-            for key in ["h", "c"] {
-                b.bind_input(key, &zeros)?;
+            Ok(FrameSession {
+                session,
+                bindings,
+                waveform: Tensor::from_array(([1, samples], vec![0.; samples]))?,
+            })
+        };
+        // Clone after registering the EP: the fixed graphs use the same DML
+        // provider factory, adapter and command queue. Both bindings keep the
+        // producing OrtValues alive while the next graph consumes h and c.
+        let pair = if eligible {
+            match make_session(options.clone(), 2) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    eprintln!(
+                        "DirectML paired graph unavailable, using single-hop inference: {error:#}"
+                    );
+                    None
+                }
             }
-            b.bind_output(
-                "frames",
-                Tensor::<f32>::new(&ort::memory::Allocator::default(), [1_i64, 1, 512])?,
-            )?;
-            for key in ["h_out", "c_out"] {
-                b.bind_output(key, Tensor::<f32>::new(&state_allocator, [6_i64, 32, 256])?)?;
-            }
-        }
+        } else {
+            None
+        };
+        let single = make_session(options, 1)?;
         let mut separator = Self {
-            session,
-            bindings,
+            single,
+            pair,
             current: 0,
             zeros,
-            waveform,
+            state: None,
         };
         // First-run kernel setup must finish before either endpoint starts.
         for _ in 0..12 {
             separator.run(&[0.; 512], &mut [0.; 512])?;
         }
-        for key in ["h", "c"] {
-            separator.bindings[separator.current].bind_input(key, &separator.zeros)?;
+        if separator.pair.is_some() {
+            for _ in 0..2 {
+                separator.run(&[0.; FFT + HOP], &mut [0.; FFT * 2])?;
+            }
         }
+        separator.reset();
         Ok(separator)
     }
-    fn run(&mut self, input: &[f32; 512], out: &mut [f32; 512]) -> Result<()> {
-        self.waveform
+    fn reset(&mut self) {
+        self.state = None;
+    }
+    fn run(&mut self, input: &[f32], out: &mut [f32]) -> Result<()> {
+        let active = if input.len() == FFT {
+            &mut self.single
+        } else {
+            self.pair.as_mut().context("Paired session unavailable")?
+        };
+        active
+            .waveform
             .try_extract_tensor_mut::<f32>()?
             .1
             .copy_from_slice(input);
-        let [a, b] = &mut self.bindings;
-        let (read, write) = if self.current == 0 { (a, b) } else { (b, a) };
-        read.bind_input("wav", &self.waveform)?;
-        let outputs = self.session.run_binding(read)?;
+        let binding = &mut active.bindings[self.current];
+        binding.bind_input("wav", &active.waveform)?;
+        for (idx, key) in ["h", "c"].into_iter().enumerate() {
+            if let Some(s) = &self.state {
+                binding.bind_input(key, &s[idx])?;
+            } else {
+                binding.bind_input(key, &self.zeros)?;
+            }
+        }
+        let mut outputs = active.session.run_binding(binding)?;
         out.copy_from_slice(outputs["frames"].try_extract_tensor::<f32>()?.1);
-        write.bind_input("h", &outputs["h_out"])?;
-        write.bind_input("c", &outputs["c_out"])?;
+        self.state = Some([
+            outputs.remove("h_out").unwrap(),
+            outputs.remove("c_out").unwrap(),
+        ]);
         self.current ^= 1;
         Ok(())
     }
@@ -263,6 +322,9 @@ pub struct Processor {
     gain_out: f32,
     record_times: bool,
     preview_window_tail: bool,
+    pub batch_ahead: bool,
+    pending_window: Option<[f32; FFT]>,
+    pub paired_calls: usize,
     watch_gpu: bool,
     hop_budget: crate::timing::GpuHopBudget,
     pub monitor_inference: bool,
@@ -303,6 +365,9 @@ impl Processor {
                     .filter(|s| s.stage_timing)
                     .map_or(0, |s| s.samples / 384 + 2),
             ),
+            batch_ahead: false,
+            pending_window: None,
+            paired_calls: 0,
             preview_window_tail: c.gpu
                 && c.threads == 1
                 && c.denoise
@@ -344,9 +409,8 @@ impl Processor {
         Ok(proc)
     }
     pub fn restart_after_gap(&mut self, c: &Config, filtered_since_reset: usize) -> Result<()> {
-        for key in ["h", "c"] {
-            self.sep.bindings[self.sep.current].bind_input(key, &self.sep.zeros)?;
-        }
+        self.sep.reset();
+        self.pending_window = None;
         self.down.data.fill(0.);
         self.up.data.fill(0.);
         self.phase = 0;
@@ -459,7 +523,7 @@ impl Processor {
             model_input[if pos < len { pos } else { 2 * len - 2 - pos }]
         };
         for start in (0..=len).step_by(HOP) {
-            let window = std::array::from_fn(|i| reflected((start + i) as isize - 256));
+            let window: [f32; FFT] = std::array::from_fn(|i| reflected((start + i) as isize - 256));
             let mut fr = [0.; FFT];
             self.sep
                 .run(&window, &mut fr)
@@ -487,21 +551,51 @@ impl Processor {
         emit(&tail)
     }
 
+    pub fn can_batch(&self) -> bool {
+        self.sep.pair.is_some()
+    }
+
     fn process_hop(
         &mut self,
         input_end: usize,
+        next_window_ready: bool,
         emit: &mut impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
-        let mut fr = [0.; 512];
+        // The next window must fit in this block or a continuous block already owned by the worker.
+        // A preview may end a pair, but its estimated tail cannot start one.
+        let pending = self.pending_window.take();
+        if pending.is_none()
+            && (self.batch_ahead || next_window_ready)
+            && !self.first
+            && self.filled == FFT
+        {
+            self.pending_window = Some(self.window);
+            self.window.copy_within(HOP..self.filled, 0);
+            self.filled -= HOP;
+            return Ok(());
+        }
         let entered = if self.stage_timing {
             crate::live::clock()
         } else {
             0.
         };
+        let mut result = [0.; FFT * 2];
         let start = Instant::now();
-        self.sep
-            .run(&self.window, &mut fr)
-            .context("VoxLock inference")?;
+        let count = if let Some(previous) = pending {
+            let mut input = [0.; FFT + HOP];
+            input[..FFT].copy_from_slice(&previous);
+            input[FFT..].copy_from_slice(&self.window[FFT - HOP..]);
+            self.sep
+                .run(&input, &mut result)
+                .context("Paired VoxLock inference")?;
+            self.paired_calls += 1;
+            2
+        } else {
+            self.sep
+                .run(&self.window, &mut result[..FFT])
+                .context("VoxLock inference")?;
+            1
+        };
         if self.record_times || self.watch_gpu || self.monitor_inference {
             let elapsed = start.elapsed().as_secs_f64() * 1000.;
             if self.monitor_inference {
@@ -510,25 +604,32 @@ impl Processor {
             if self.record_times {
                 self.inference.push(elapsed);
             }
-            if self.watch_gpu {
+            for _ in 0..if self.watch_gpu { count } else { 0 } {
                 ensure!(
-                    !self.hop_budget.exceeded(elapsed),
+                    !self.hop_budget.exceeded(elapsed / count as f64),
                     "VoxLock inference repeatedly exceeded the 8 ms hop budget"
                 );
             }
         }
-        if self.stage_timing {
-            let inferred = crate::live::clock();
-            let mut finished = None;
-            self.synthesize(&fr, &mut |pcm| {
-                finished = Some(crate::live::clock());
-                emit(pcm)
-            })?;
-            if let Some(ready) = finished {
-                self.model_times.push((input_end, entered, inferred, ready));
-            }
+        let inferred = if self.stage_timing {
+            crate::live::clock()
         } else {
-            self.synthesize(&fr, emit)?;
+            0.
+        };
+        for frame in result[..count * FFT].chunks_exact(FFT) {
+            let fr = frame.try_into().unwrap();
+            if self.stage_timing {
+                let mut finished = None;
+                self.synthesize(fr, &mut |pcm| {
+                    finished = Some(crate::live::clock());
+                    emit(pcm)
+                })?;
+                if let Some(ready) = finished {
+                    self.model_times.push((input_end, entered, inferred, ready));
+                }
+            } else {
+                self.synthesize(fr, emit)?;
+            }
         }
         // Carry only observed samples. The next block supplies the true tail.
         self.window.copy_within(HOP..self.filled, 0);
@@ -561,7 +662,13 @@ impl Processor {
                     self.filled += 1;
                 }
                 if self.filled == 512 {
-                    self.process_hop(skip + offset + 1, &mut emit)?;
+                    let remaining = (denoised.len() - skip - offset - 1) / 3;
+                    let local_pair = self.can_batch()
+                        && (remaining >= HOP
+                            || (self.preview_window_tail
+                                && !final_block
+                                && remaining == HOP - PREVIEW_SAMPLES));
+                    self.process_hop(skip + offset + 1, local_pair, &mut emit)?;
                     // Sample 256 was part of the reflection AND is next in the real input.
                     if self.first {
                         self.first = false;
@@ -584,7 +691,7 @@ impl Processor {
             for (i, value) in self.window[self.filled..].iter_mut().enumerate() {
                 *value = self.down.value_after_hold(first + 3 * i);
             }
-            self.process_hop(denoised.len(), &mut emit)?;
+            self.process_hop(denoised.len(), false, &mut emit)?;
         }
         Ok(())
     }
@@ -609,6 +716,56 @@ mod tests {
             assert_eq!(fir.value_after_hold(ahead), held.value(0, 1));
         }
         assert_eq!(fir.value(0, 1), before);
+    }
+
+    #[test]
+    #[ignore = "requires the Windows DirectML FP16 and low-latency DF3 models"]
+    fn paired_hops_preserve_scalar_audio_across_queue_transitions() -> Result<()> {
+        let cfg: Config = serde_json::from_reader(std::fs::File::open(std::env::var(
+            "VOXDESK_DIRECTML_TEST_CONFIG",
+        )?)?)?;
+        let mut processor = Processor::new(&cfg)?;
+        let pair = processor
+            .sep
+            .pair
+            .take()
+            .context("Expected a paired DirectML session")?;
+        let mut filter = Denoiser::new(&cfg)?;
+        let run = |p: &mut Processor, f: &mut Denoiser, backlog: bool| -> Result<Vec<f32>> {
+            let mut out = Vec::new();
+            for block in 0..161 {
+                let input = std::array::from_fn(|i| {
+                    let n = (480 * block + i) as f32;
+                    0.1 * (n * 0.025).sin() + 0.04 * (n * 0.073).sin()
+                });
+                p.batch_ahead = backlog && block < 160 && block % 9 < 4;
+                p.process(&f.process(&input, 1.)?, block == 160, |pcm| {
+                    out.extend_from_slice(pcm);
+                    Ok(())
+                })?;
+            }
+            assert!(p.pending_window.is_none());
+            Ok(out)
+        };
+        let reference = run(&mut processor, &mut filter, false)?;
+        processor.sep.pair = Some(pair);
+        filter.reset()?;
+        processor.restart_after_gap(&cfg, 0)?;
+        let paired = run(&mut processor, &mut filter, true)?;
+        assert!(processor.paired_calls > 0);
+        assert_eq!(paired.len(), reference.len());
+        let signal: f64 = reference.iter().map(|x| f64::from(*x).powi(2)).sum();
+        let error: f64 = reference
+            .iter()
+            .zip(paired)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum();
+        let relative_db = 10. * (error / signal).log10();
+        assert!(
+            signal > 0. && relative_db < -40.,
+            "Paired waveform error {relative_db} dB"
+        );
+        Ok(())
     }
 
     #[test]

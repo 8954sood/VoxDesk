@@ -11,6 +11,7 @@ def test_debug_history_opt_in_delta_restart_rotation(tmp_path, monkeypatch):
     log = audio_debug.AudioDebugLog(tmp_path)
     s = dict(state="running", provider="CPUExecutionProvider", underruns=10, stream_id=7,
              raw=[12345], profile="private", audio_health={"played_samples":480})
+    s["audio_health"].update(raw_queue={"full": 0}, denoised_queue={"full": 1, "last_full": {"sample": 9600}})
     engine = SimpleNamespace()
     log.sample(s, engine, EngineConfig)
     assert list(tmp_path.iterdir()) == []
@@ -28,6 +29,8 @@ def test_debug_history_opt_in_delta_restart_rotation(tmp_path, monkeypatch):
     rows = [json.loads(x) for x in path.read_text(encoding="utf8").splitlines()]
     assert len(rows) == 3 and rows[1]["delta"]["underruns"] == 2
     assert rows[2]["delta"] == {} and rows[2]["notice"].endswith("test")
+    assert rows[0]["raw_queue"]["full"] == 0
+    assert rows[0]["denoised_queue"]["last_full"] == {"sample": 9600}
     assert "profile" not in rows[0] and "raw" not in rows[0]
     log.limit = 1
     for i in range(8):

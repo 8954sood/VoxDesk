@@ -7,6 +7,21 @@ import pytest
 from voxdesk import engine, native_vac
 
 
+def test_finite_vac_probe_preserves_native_queue_error(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    def failing_stream(directory, cfg, executable, **pipes):
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.exit('post_df3 input queue full at sample 9600')"],
+            text=True, **pipes,
+        )
+
+    monkeypatch.setattr(native_vac, "spawn", failing_stream)
+    with pytest.raises(RuntimeError, match="post_df3 input queue full at sample 9600"):
+        native_vac.run(tmp_path, {"live": {"samples": 480}})
+
+
 def test_vac_alias_resolves_only_to_its_render_pin():
     mic = engine.Device(1, "USB Mic", 1, 0, "Windows WASAPI", 48000)
     line = engine.Device(2, "Line 1 (Virtual Audio Cable)", 0, 2, "Windows WASAPI", 48000)
@@ -198,12 +213,16 @@ def test_real_df3_and_voxlock_reset_after_gap(tmp_path):
 
 @pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS") or os.environ.get("VOXDESK_TEST_DIRECTML") != "1",
                     reason="requires a DirectML device and local FP16/DF3 models")
-def test_directml_zero_buffer_hop_boundary(tmp_path):
+@pytest.mark.parametrize("regression", [
+    "directml_short_window_publishes_before_the_capture_boundary",
+    "paired_hops_preserve_scalar_audio_across_queue_transitions",
+])
+def test_directml_zero_buffer_hop_boundary(tmp_path, regression):
     cfg = engine.EngineConfig(device="gpu", precision="fp16", threads=1, denoise=True, clarity=False,
                               chunk_ms=8, buffer_ms=0, low_latency_denoise=True, noise_model="low_latency")
     live = dict(microphone="", output="", portaudio="", period=240, chunk_ms=8,
                 buffer_ms=0, samples=0, managed=True)
-    run_model_regression(tmp_path, cfg, "directml_short_window_publishes_before_the_capture_boundary",
+    run_model_regression(tmp_path, cfg, regression,
                          "VOXDESK_DIRECTML_TEST_CONFIG", live=live)
 
 

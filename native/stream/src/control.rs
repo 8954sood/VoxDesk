@@ -83,6 +83,7 @@ impl Status {
         if m.debug.load(Ordering::Relaxed) {
             let observed = m.observed_ppm.load(Ordering::Relaxed);
             status["audio_health"] = json!({
+                "raw_queue":m.queues.raw.snapshot(),"denoised_queue":m.queues.denoised.snapshot(),
                 "inference_mmcss":(!self.gpu).then(||crate::scheduling::snapshot(self.threads)),
                 "input_queue_overflows":self.overflows,"stale_output_samples":get(&m.stale),"backend":"rust",
                 "worker_input_samples":self.at,"generated_samples":self.generated,"captured_samples":get(&m.captured),

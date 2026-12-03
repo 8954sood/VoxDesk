@@ -52,15 +52,15 @@ pub struct Output {
     pub len: usize,
     pub pcm: [f32; MAX_OUTPUT + 1],
 }
-pub fn publish_input(queue: &ArrayQueue<Input>, block: Input, recover: bool) -> Result<()> {
+/// Returns whether managed recovery evicted a block. Strict probes fail on full.
+pub fn publish_input(queue: &ArrayQueue<Input>, block: Input, recover: bool) -> Result<bool> {
     if recover {
-        queue.force_push(block);
-    } else {
-        queue
-            .push(block)
-            .map_err(|_| anyhow::anyhow!("Audio input ring full"))?;
+        return Ok(queue.force_push(block).is_some());
     }
-    Ok(())
+    queue
+        .push(block)
+        .map_err(|_| anyhow::anyhow!("Audio input ring full"))?;
+    Ok(false)
 }
 
 pub fn next_input(queue: &ArrayQueue<Input>, expected: usize, recover: bool) -> Option<Input> {

@@ -12,7 +12,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use voxdesk_stream::audio::*;
+use voxdesk_stream::{
+    audio::*,
+    meters::{InputQueues, QueueMeter},
+};
 use wasapi::{DeviceEnumerator, Direction, SampleType, TimingMode, WaveFormat};
 
 #[link(name = "kernel32")]
@@ -167,6 +170,34 @@ fn selected_microphone(s: &Settings) -> Result<wasapi::Device> {
     );
     Ok(dev)
 }
+
+fn publish_traced(
+    queue: &ArrayQueue<Input>,
+    block: Input,
+    recover: bool,
+    name: &str,
+    meter: Option<&QueueMeter>,
+) -> Result<()> {
+    let at = block.meta.at;
+    let outcome = publish_input(queue, block, recover);
+    if let Some(m) = meter {
+        let full = !matches!(outcome, Ok(false));
+        m.publish(
+            if full { queue.capacity() } else { queue.len() },
+            at,
+            (clock() * 1e6) as u64,
+            full,
+        );
+    }
+    outcome.map(|_| ()).with_context(|| {
+        format!(
+            "{name} input queue full at sample {at}, capacity={}, observed_us={}, consumer={}",
+            queue.capacity(),
+            (clock() * 1e6) as u64,
+            meter.map(QueueMeter::snapshot).unwrap_or_default()
+        )
+    })
+}
 fn capture(
     s: &Settings,
     stimulus: Option<&[f32]>,
@@ -175,6 +206,7 @@ fn capture(
     worker: thread::Thread,
     stop: &AtomicBool,
     meters: Option<&crate::control::Meters>,
+    queues: &InputQueues,
 ) -> Result<Capture> {
     let _audio_task = crate::scheduling::AudioTask::register(None);
     wasapi::initialize_mta().ok()?;
@@ -308,7 +340,15 @@ fn capture(
                         );
                     }
                     tap_gap = false;
-                    publish_input(tx, packet, recover)?;
+                    let measure =
+                        s.stage_timing || meters.is_some_and(|m| m.debug.load(Ordering::Relaxed));
+                    publish_traced(
+                        tx,
+                        packet,
+                        recover,
+                        "raw_capture",
+                        measure.then_some(&queues.raw),
+                    )?;
                     rec.peak_raw_blocks = rec.peak_raw_blocks.max(tx.len());
                     worker.unpark();
                     offset = 0;
@@ -341,6 +381,7 @@ fn denoise(
     separator: thread::Thread,
     stop: &AtomicBool,
     meters: Option<&crate::control::Meters>,
+    queues: &InputQueues,
 ) -> Result<Capture> {
     let mut df = crate::model::Denoiser::optional(cfg).context(crate::Fault::Denoise)?;
     let _audio_task = crate::scheduling::AudioTask::register(None);
@@ -349,7 +390,8 @@ fn denoise(
     let worker = thread::current();
     thread::scope(|scope| {
         let mic = scope.spawn(|| {
-            capture(s, stimulus, &rx, recover, worker, stop, meters).context(crate::Fault::Input)
+            capture(s, stimulus, &rx, recover, worker, stop, meters, queues)
+                .context(crate::Fault::Input)
         });
         let mut peak = 0;
         let result = (|| -> Result<()> {
@@ -376,11 +418,13 @@ fn denoise(
                         s.stage_timing || meters.is_some_and(|m| m.debug.load(Ordering::Relaxed));
                     if timed {
                         block.df_start = clock();
+                        queues.raw.enter((block.df_start * 1e6) as u64);
                     }
                     block.samples = crate::model::filter(&mut df, &block.samples, cfg.input_gain)
                         .context(crate::Fault::Denoise)?;
                     if timed {
                         block.df_end = clock();
+                        queues.raw.finish((block.df_end * 1e6) as u64);
                         if let Some(m) = meters {
                             m.df_us.fetch_max(
                                 ((block.df_end - block.df_start) * 1e6) as u64,
@@ -388,7 +432,13 @@ fn denoise(
                             );
                         }
                     }
-                    publish_input(tx, block, recover)?;
+                    publish_traced(
+                        tx,
+                        block,
+                        recover,
+                        "post_df3",
+                        timed.then_some(&queues.denoised),
+                    )?;
                     peak = peak.max(tx.len());
                     separator.unpark();
                     frames += 480;
@@ -475,6 +525,8 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         0
     });
     let meters = control.as_ref().map(|c| c.meters.clone());
+    let test_queues = InputQueues::default();
+    let queues = meters.as_ref().map_or(&test_queues, |m| &m.queues);
     if let Some(c) = &mut control {
         c.start_monitor();
     }
@@ -489,9 +541,11 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                 worker,
                 &stop,
                 meters.as_deref(),
+                queues,
             )
         });
         let _audio_task = crate::scheduling::AudioTask::register((!cfg.gpu).then_some("caller"));
+        let mut lookahead: Option<Input> = None;
         let mut captured = 0usize;
         let mut expected = 0usize;
         let mut epoch = 0;
@@ -504,7 +558,8 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
         let mut last = Instant::now();
         let processing = (|| -> Result<()> {
             while captured < settings.limit() {
-                if crate::timing::waiting_for_chunk(settings.chunk_ms, captured, input.len())
+                if lookahead.is_none()
+                    && crate::timing::waiting_for_chunk(settings.chunk_ms, captured, input.len())
                     && !source.is_finished()
                 {
                     ensure!(
@@ -514,7 +569,10 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                     thread::park_timeout(Duration::from_millis(2));
                     continue;
                 }
-                if let Some(block) = next_input(&input, expected, recover) {
+                if let Some(block) = lookahead
+                    .take()
+                    .or_else(|| next_input(&input, expected, recover))
+                {
                     if block.meta.discontinuous(expected, epoch) {
                         epoch = block.meta.epoch;
                         processor
@@ -554,7 +612,20 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                             block.first,
                         );
                     }
-                    let taken = if settings.stage_timing { clock() } else { 0. };
+                    let timed = settings.stage_timing
+                        || meters
+                            .as_ref()
+                            .is_some_and(|m| m.debug.load(Ordering::Relaxed));
+                    let taken = if timed { clock() } else { 0. };
+                    if timed {
+                        queues.denoised.enter((taken * 1e6) as u64);
+                    }
+                    if processor.can_batch() && !input.is_empty() {
+                        lookahead = next_input(&input, expected, recover);
+                    }
+                    processor.batch_ahead = lookahead
+                        .as_ref()
+                        .is_some_and(|next| !next.meta.discontinuous(expected, epoch));
                     captured += 480;
                     last = Instant::now();
                     processor.monitor_inference = meters
@@ -616,6 +687,9 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                                 err.context(crate::Fault::Model)
                             }
                         })?;
+                    if timed {
+                        queues.denoised.finish((clock() * 1e6) as u64);
+                    }
                     if let Some(c) = &mut control
                         && c.meters.debug.load(Ordering::Relaxed)
                     {
@@ -670,6 +744,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
     serde_json::to_writer(
         std::fs::File::create(&cfg.result)?,
         &serde_json::json!({"capture":cap,"render":render.report,
+        "paired_inference_calls":processor.paired_calls,"raw_queue":queues.raw.snapshot(),"denoised_queue":queues.denoised.snapshot(),
         "packet_times":packet_times,"model_times":processor.model_times,"generated":generated,"inference_ms":processor.inference,"provider":if cfg.gpu{"DmlExecutionProvider"}else{"CPUExecutionProvider"}}),
     )?;
     Ok(())
@@ -678,6 +753,46 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_input_queue_reports_the_blocked_consumer_and_keeps_its_drop_policy() {
+        let queues = InputQueues::default();
+        for (name, capacity, meter) in [
+            ("raw_capture", RAW_CAPACITY, &queues.raw),
+            ("post_df3", DENOISED_CAPACITY, &queues.denoised),
+        ] {
+            let queue = ArrayQueue::new(capacity);
+            let block = |at| Input {
+                meta: InputMetadata {
+                    at,
+                    ..Default::default()
+                },
+                df_start: 0.,
+                df_end: 0.,
+                first: 0.,
+                samples: [0.; 480],
+                raw: [0.; 480],
+            };
+            meter.enter(2_000);
+            for i in 0..capacity {
+                publish_traced(&queue, block(i * 480), false, name, Some(meter)).unwrap();
+            }
+            let at = capacity * 480;
+            let error = publish_traced(&queue, block(at), false, name, Some(meter)).unwrap_err();
+            assert!(error.to_string().contains(name));
+            assert_eq!(queue.pop().unwrap().meta.at, 0); // Strict probes kept the oldest input.
+            publish_traced(&queue, block(at), true, name, Some(meter)).unwrap();
+            publish_traced(&queue, block(at + 480), true, name, Some(meter)).unwrap();
+            assert_eq!(queue.pop().unwrap().meta.at, 960); // Managed recovery replaced one block.
+            meter.finish(42_000);
+            let report = meter.snapshot();
+            assert_eq!(report["full"], 2);
+            assert_eq!(report["last_full"]["sample"], at + 480);
+            assert_eq!(report["last_full"]["consumer_start_us"], 2_000);
+            assert_eq!(report["last_full"]["consumer_finish_us"], 0);
+            assert_eq!(report["peak_service_us"], 40_000);
+        }
+    }
 
     #[test]
     fn native_capture_format_preserves_integer_sign_and_scale() {
