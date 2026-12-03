@@ -1001,6 +1001,7 @@ class TestDialog(QDialog):
         self.sr = 16000
         self.busy = False
         self._live_test = False
+        self.test_id = None
         self.live_mode = mode == "mic" and window.engine.status().get("state") == "running"
         self.epochs = 0
         self.mixture_path = None
@@ -1267,6 +1268,7 @@ class TestDialog(QDialog):
             return
         if epoch != self.epochs:
             return
+        self.test_id = None
         self.busy = False
         if error:
             self.status.setText(str(error))
@@ -1352,12 +1354,13 @@ class TestDialog(QDialog):
         self.stop_comparison()
         if self.capture_timer:
             self.capture_timer.stop()
-        if self._live_test:
-            self._live_test = False
+        self._live_test = False
+        if self.test_id is not None:
             try:
                 self.window.engine.cancel_test(self.test_id)
             except Exception:
                 pass
+            self.test_id = None
         super().done(code)
 
 

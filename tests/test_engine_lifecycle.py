@@ -307,6 +307,42 @@ def test_slow_recording_read_allows_status_and_stop(recording_backend, monkeypat
     assert not session.directory.exists()
 
 
+def test_replacing_recording_wakes_previous_finish(recording_backend, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    live = recording_backend
+    session = live.session
+    token = live.begin_test()
+    sent = threading.Event()
+    send = session.send
+
+    def delay_first_finish(command):
+        if command.startswith(f"finish {token} "):
+            sent.set()
+        else:
+            send(command)
+
+    monkeypatch.setattr(session, "send", delay_first_finish)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(live.end_test, token)
+        assert sent.wait(2)
+        next_token = live.begin_test()
+        with pytest.raises(RuntimeError, match="중단"):
+            result.result(timeout=1)
+        assert all(len(track) == 1 for track in live.end_test(next_token))
+
+
+def test_cancel_with_disconnected_child_releases_recording(recording_backend, monkeypatch):
+    live = recording_backend
+    token = live.begin_test()
+    session = live.session
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "send", Mock(side_effect=BrokenPipeError()))
+        live.cancel_test(token)
+    assert session.test_id is None and session.test_event.is_set()
+    assert all(len(track) == 1 for track in live.end_test(live.begin_test()))
+
+
 def test_failed_recording_read_cleans_files_and_allows_next_test(recording_backend, monkeypatch):
     live = recording_backend
     token = live.begin_test()

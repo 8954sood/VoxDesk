@@ -1314,12 +1314,16 @@ def test_finishing_live_record_does_not_block_qt_and_ignores_closed_result(desk,
         release.wait(2)
         return audible(), audible()
     monkeypatch.setattr(e, "end_test", delayed)
+    cancelled = []
+    monkeypatch.setattr(e, "begin_test", lambda seconds: 42)
+    monkeypatch.setattr(e, "cancel_test", cancelled.append, raising=False)
     dialog.start()
     dialog.finish_live()
     try:
         wait(app, started.is_set)
         assert not release.is_set() and dialog.busy
         dialog.reject()
+        assert cancelled == [42]
     finally:
         release.set()
     assert dialog.raw is None

@@ -411,6 +411,7 @@ class LiveEngine:
                 with self.lock:
                     if serial != self.serial: return
                     error = session.error()
+                    session.test_id = None
                     session.test_event.set()
                     if session.cancel.is_set():
                         return
@@ -490,18 +491,22 @@ class LiveEngine:
             if not self.session or self.state["state"] != "running":
                 raise RuntimeError("음성 분리를 먼저 시작하세요.")
             self.test_id += 1
+            self.session.send(f"record {self.test_id} {int(seconds)}")
+            self.session.test_event.set()
             self.session.test_id = self.test_id
             self.session.recorded = False
             self.session.test_event = threading.Event()
-            self.session.send(f"record {self.test_id} {int(seconds)}")
             return self.test_id
 
     def cancel_test(self, test_id):
         with self.lock:
-            if self.session and self.session.test_id == test_id:
-                self.session.send(f"cancel {test_id}")
+            if test_id is not None and self.session and self.session.test_id == test_id:
                 self.session.test_id = None
                 self.session.test_event.set()
+                try:
+                    self.session.send(f"cancel {test_id}")
+                except OSError:
+                    pass  # The child may have exited before its monitor handles EOF.
 
     def end_test(self, test_id=None):
         with self.lock:
