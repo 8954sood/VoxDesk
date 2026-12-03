@@ -96,6 +96,19 @@ struct Separator {
     zeros: Tensor<f32>,
     state: Option<[ort::value::DynValue; 2]>,
 }
+impl Drop for Separator {
+    fn drop(&mut self) {
+        // Inputs of either graph may alias the other graph's preallocated
+        // recurrent outputs. Unbind every reader while all outputs are alive.
+        self.state = None;
+        for graph in std::iter::once(&mut self.single).chain(self.pair.as_mut()) {
+            for binding in &mut graph.bindings {
+                binding.clear_inputs();
+            }
+        }
+    }
+}
+
 impl Separator {
     fn new(c: &Config) -> Result<Self> {
         let env = ort::init_from(&c.ort_library)?
@@ -368,14 +381,18 @@ impl Processor {
             batch_ahead: false,
             pending_window: None,
             paired_calls: 0,
-            preview_window_tail: c.gpu
-                && c.threads == 1
-                && c.denoise
+            preview_window_tail: matches!(
+                (
+                    c.gpu,
+                    c.threads,
+                    c.chunk.file_name().and_then(|n| n.to_str())
+                ),
+                (true, 1, Some("chunk_fp16.onnx")) | (false, 2 | 3, Some("chunk_int8.onnx"))
+            ) && c.denoise
                 && !c.prewarm
                 && c.advance == 312
                 && c.df_advance == 264
                 && c.fir.len() == 63
-                && c.chunk.file_name().is_some_and(|n| n == "chunk_fp16.onnx")
                 && c.live.as_ref().is_some_and(|s| {
                     s.chunk_ms == 8 && s.period == 240 && s.buffer_ms == 0 && !s.fixed_buffer
                 }),
@@ -719,6 +736,22 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Windows DirectML FP16; run in a separate process"]
+    fn release_recurrent_state_shared_between_directml_sessions() -> Result<()> {
+        let cfg: Config = serde_json::from_reader(std::fs::File::open(std::env::var(
+            "VOXDESK_DIRECTML_TEST_CONFIG",
+        )?)?)?;
+        let mut separator = Separator::new(&cfg)?;
+        assert!(separator.pair.is_some());
+        // Leave both graphs holding recurrent tensors allocated by the other.
+        separator.run(&[0.; FFT + HOP], &mut [0.; 2 * FFT])?;
+        separator.run(&[0.; FFT], &mut [0.; FFT])?;
+        separator.run(&[0.; FFT + HOP], &mut [0.; 2 * FFT])?;
+        drop(separator);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the Windows DirectML FP16 and low-latency DF3 models"]
     fn paired_hops_preserve_scalar_audio_across_queue_transitions() -> Result<()> {
         let cfg: Config = serde_json::from_reader(std::fs::File::open(std::env::var(
@@ -774,6 +807,20 @@ mod tests {
         let cfg: Config = serde_json::from_reader(std::fs::File::open(std::env::var(
             "VOXDESK_DIRECTML_TEST_CONFIG",
         )?)?)?;
+        check_short_window(cfg)
+    }
+
+    #[test]
+    #[ignore = "requires Windows VoxLock INT8 and low-latency DF3 models"]
+    fn cpu_short_window_publishes_before_the_capture_boundary() -> Result<()> {
+        let cfg: Config = serde_json::from_reader(std::fs::File::open(std::env::var(
+            "VOXDESK_CPU_TEST_CONFIG",
+        )?)?)?;
+        assert!(!cfg.gpu && matches!(cfg.threads, 2 | 3));
+        check_short_window(cfg)
+    }
+
+    fn check_short_window(cfg: Config) -> Result<()> {
         let mut processor = Processor::new(&cfg)?;
         let mut filter = Denoiser::new(&cfg)?;
         assert!(processor.preview_window_tail);
