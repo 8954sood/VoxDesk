@@ -1294,6 +1294,37 @@ def test_rejected_reference_preserves_previous_active_voice(desk):
     assert ProfileStore(window.profiles.root).selected_take(key) == original
 
 
+@pytest.mark.parametrize("output_rate", [api.MODEL_RATE, api.RATE])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_microphone_recording_preserves_mono_and_right_only_input(monkeypatch, output_rate, channels):
+    mic = api.Device(1, "USB microphone", channels, 0, "Windows WASAPI", 48000)
+    t = np.arange(3 * 48000) / 48000
+    right = (0.4 * np.sin(2 * np.pi * 375 * t)).astype("f")
+    source = right[:, None] if channels == 1 else np.column_stack((np.zeros_like(right), right))
+
+    class Stream:
+        def __init__(self, *, channels, **kwargs):
+            self.channels = channels
+            self.offset = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def read(self, frames):
+            start = self.offset
+            self.offset += frames
+            return source[start:self.offset, :self.channels], False
+
+    audio = SimpleNamespace(query_devices=lambda i: {"name": mic.name}, InputStream=Stream)
+    monkeypatch.setattr(api, "_sd", lambda: audio)
+    result = ui.record_input(mic, 3, threading.Event(), output_rate=output_rate)
+    expected = ui.mono16(source, 48000) if output_rate == api.MODEL_RATE else right / channels
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
 def test_endpoint_keys_survive_name_changes_and_disambiguate_twins():
     from dataclasses import replace
     mic = api.Device(1, "USB", 1, 0, "Windows WASAPI", 48000, "id-a")

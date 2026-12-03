@@ -213,14 +213,15 @@ def record_input(device, duration, cancelled, *, output_rate=api.MODEL_RATE):
     frames_read = 0
     last_error = None
     timeout = time.monotonic() + duration + 8
-    with sd.InputStream(device=device.index, channels=1, samplerate=rate,
+    channels = 2 if device.inputs == 2 else 1
+    with sd.InputStream(device=device.index, channels=channels, samplerate=rate,
                         blocksize=max(160, int(rate * 0.02)), dtype="float32") as stream:
         while remaining > 0 and not cancelled.is_set() and time.monotonic() < timeout:
             frames = min(remaining, max(160, int(rate * 0.02)))
             data, overflowed = stream.read(frames)
             if overflowed:
                 last_error = "마이크 녹음이 끊겼어요. 다른 녹음 앱을 닫고 다시 시도하세요."
-            buffers.append(data[:, 0].copy())
+            buffers.append(data.mean(axis=1) if channels == 2 else data[:, 0].copy())
             frames_read += len(data)
             remaining -= len(data)
     if cancelled.is_set():

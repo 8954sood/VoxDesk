@@ -137,11 +137,13 @@ impl Separator {
             options = options
                 .with_thread_manager(crate::scheduling::AudioWorkers)
                 .map_err(err)?;
-            if c.threads == 3
-                && c.chunk.file_stem().is_some_and(|s| s == "chunk_int8")
-                && c.live
-                    .as_ref()
-                    .is_some_and(|s| s.chunk_ms == 8 && s.buffer_ms == 0)
+            if c.chunk.file_stem().is_some_and(|s| s == "chunk_int8")
+                && c.live.as_ref().is_some_and(|s| {
+                    s.chunk_ms == 8
+                        && s.buffer_ms == 0
+                        && (c.threads == 3
+                            || (c.threads == 2 && s.period == 240 && !s.fixed_buffer))
+                })
                 && c.denoise
                 && c.df_advance != 0
             {
