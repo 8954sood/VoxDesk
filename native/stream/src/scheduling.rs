@@ -94,7 +94,7 @@ mod tests {
         let mut processor = crate::model::Processor::new(&cfg)?;
         let caller = AudioTask::register(Some("caller"));
         for _ in 0..8 {
-            processor.process(&[0.03; 480], |_| Ok(()))?;
+            processor.process(&[0.03; 480], false, |_| Ok(()))?;
         }
         let status = snapshot(cfg.threads);
         assert_eq!(status["registered_helpers"], 2);

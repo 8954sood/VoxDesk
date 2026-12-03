@@ -170,24 +170,41 @@ def test_cancelled_recording_cannot_finish_next_recording():
     assert session.send.call_args.args == (f"record {second} 1",)
 
 
-@pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"), reason="local native models required")
-def test_real_df3_and_voxlock_reset_after_gap(tmp_path):
+def run_model_regression(tmp_path, cfg, test, config_variable, *, live=None):
     import json
     import subprocess
     import sys
+
     root = Path(__file__).resolve().parents[1]
-    cfg = engine.EngineConfig(device="cpu", precision="int8", denoise=True,
-                              chunk_ms=8, low_latency_denoise=True)
     reference = (.12 * np.sin(np.arange(48000)*.075)).astype("f")
     config = native_vac.model_config(tmp_path, Path(os.environ["VOXDESK_TEST_MODELS"]), reference, cfg)
-    path = tmp_path / "reset.json"
+    if live is not None:
+        config["live"] = live
+    path = tmp_path / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     subprocess.run(["cargo", "test", "--locked", "--manifest-path", str(root/"native/stream/Cargo.toml"),
-                    "--bin", "voxdesk-stream", "model::tests::reset_matches_a_fresh_model",
-                    "--", "--ignored", "--exact"], check=True,
-                   env={**os.environ, "VOXDESK_RESET_CONFIG": str(path),
-                        "PATH": os.pathsep.join((str(native_vac.runtime_dir()),
-                                                str(Path(sys.executable).parent), os.environ["PATH"]))})
+                    "--bin", "voxdesk-stream", "model::tests::" + test, "--", "--ignored", "--exact"],
+                   check=True, env={**os.environ, config_variable: str(path),
+                                    "PATH": os.pathsep.join((str(native_vac.runtime_dir()),
+                                                            str(Path(sys.executable).parent), os.environ["PATH"]))})
+
+
+@pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS"), reason="local native models required")
+def test_real_df3_and_voxlock_reset_after_gap(tmp_path):
+    cfg = engine.EngineConfig(device="cpu", precision="int8", denoise=True,
+                              chunk_ms=8, low_latency_denoise=True)
+    run_model_regression(tmp_path, cfg, "reset_matches_a_fresh_model", "VOXDESK_RESET_CONFIG")
+
+
+@pytest.mark.skipif(not os.environ.get("VOXDESK_TEST_MODELS") or os.environ.get("VOXDESK_TEST_DIRECTML") != "1",
+                    reason="requires a DirectML device and local FP16/DF3 models")
+def test_directml_zero_buffer_hop_boundary(tmp_path):
+    cfg = engine.EngineConfig(device="gpu", precision="fp16", threads=1, denoise=True, clarity=False,
+                              chunk_ms=8, buffer_ms=0, low_latency_denoise=True, noise_model="low_latency")
+    live = dict(microphone="", output="", portaudio="", period=240, chunk_ms=8,
+                buffer_ms=0, samples=0, managed=True)
+    run_model_regression(tmp_path, cfg, "directml_short_window_publishes_before_the_capture_boundary",
+                         "VOXDESK_DIRECTML_TEST_CONFIG", live=live)
 
 
 @pytest.mark.parametrize("config,live,selected", [

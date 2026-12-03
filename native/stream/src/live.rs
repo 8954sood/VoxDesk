@@ -561,7 +561,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                         .as_ref()
                         .is_some_and(|m| m.debug.load(Ordering::Relaxed));
                     processor
-                        .process(&block.samples, |pcm| {
+                        .process(&block.samples, captured == settings.limit(), |pcm| {
                             let mut packet = Output {
                                 first: block.first
                                     + ((generated - segment_generated) as f64

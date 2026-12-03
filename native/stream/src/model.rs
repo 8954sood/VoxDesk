@@ -12,6 +12,9 @@ use std::{ffi::c_void, time::Instant};
 // VoxLock was trained with a centered 512-sample window and 128-sample hops.
 use voxdesk_stream::audio::{FFT, HOP, MAX_OUTPUT};
 
+// Only the last eight downsampled inputs of one tapered analysis window are estimated.
+const PREVIEW_SAMPLES: usize = 8;
+
 type Frame = unsafe extern "C" fn(*mut c_void, *const f32, *mut f32) -> bool;
 type Free = unsafe extern "C" fn(*mut c_void);
 
@@ -226,6 +229,14 @@ impl Fir {
         self.data[self.index] = x;
         self.data[self.index + n] = x;
     }
+    fn value_after_hold(&self, samples: usize) -> f32 {
+        let history = &self.data[self.index..];
+        self.taps
+            .iter()
+            .enumerate()
+            .map(|(j, tap)| tap * history[j.saturating_sub(samples)])
+            .sum()
+    }
     fn value(&self, phase: usize, step: usize) -> f32 {
         self.taps[phase..]
             .iter()
@@ -251,6 +262,7 @@ pub struct Processor {
     envelope: [f32; FFT],
     gain_out: f32,
     record_times: bool,
+    preview_window_tail: bool,
     watch_gpu: bool,
     hop_budget: crate::timing::GpuHopBudget,
     pub monitor_inference: bool,
@@ -291,6 +303,17 @@ impl Processor {
                     .filter(|s| s.stage_timing)
                     .map_or(0, |s| s.samples / 384 + 2),
             ),
+            preview_window_tail: c.gpu
+                && c.threads == 1
+                && c.denoise
+                && !c.prewarm
+                && c.advance == 312
+                && c.df_advance == 264
+                && c.fir.len() == 63
+                && c.chunk.file_name().is_some_and(|n| n == "chunk_fp16.onnx")
+                && c.live.as_ref().is_some_and(|s| {
+                    s.chunk_ms == 8 && s.period == 240 && s.buffer_ms == 0 && !s.fixed_buffer
+                }),
             watch_gpu: c.gpu && c.live.as_ref().is_some_and(|s| s.managed),
             hop_budget: Default::default(),
             record_times: c.live.as_ref().is_some_and(|s| s.trace),
@@ -464,9 +487,59 @@ impl Processor {
         emit(&tail)
     }
 
+    fn process_hop(
+        &mut self,
+        input_end: usize,
+        emit: &mut impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        let mut fr = [0.; 512];
+        let entered = if self.stage_timing {
+            crate::live::clock()
+        } else {
+            0.
+        };
+        let start = Instant::now();
+        self.sep
+            .run(&self.window, &mut fr)
+            .context("VoxLock inference")?;
+        if self.record_times || self.watch_gpu || self.monitor_inference {
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if self.monitor_inference {
+                self.peak_inference_us = self.peak_inference_us.max((elapsed * 1000.) as u64);
+            }
+            if self.record_times {
+                self.inference.push(elapsed);
+            }
+            if self.watch_gpu {
+                ensure!(
+                    !self.hop_budget.exceeded(elapsed),
+                    "VoxLock inference repeatedly exceeded the 8 ms hop budget"
+                );
+            }
+        }
+        if self.stage_timing {
+            let inferred = crate::live::clock();
+            let mut finished = None;
+            self.synthesize(&fr, &mut |pcm| {
+                finished = Some(crate::live::clock());
+                emit(pcm)
+            })?;
+            if let Some(ready) = finished {
+                self.model_times.push((input_end, entered, inferred, ready));
+            }
+        } else {
+            self.synthesize(&fr, emit)?;
+        }
+        // Carry only observed samples. The next block supplies the true tail.
+        self.window.copy_within(HOP..self.filled, 0);
+        self.filled -= HOP;
+        Ok(())
+    }
+
     pub fn process(
         &mut self,
         denoised: &[f32; 480],
+        final_block: bool,
         mut emit: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
         let skip = self.skip.min(denoised.len());
@@ -488,49 +561,7 @@ impl Processor {
                     self.filled += 1;
                 }
                 if self.filled == 512 {
-                    let mut fr = [0.; 512];
-                    let entered = if self.stage_timing {
-                        crate::live::clock()
-                    } else {
-                        0.
-                    };
-                    let start = Instant::now();
-                    self.sep
-                        .run(&self.window, &mut fr)
-                        .context("VoxLock inference")?;
-                    if self.record_times || self.watch_gpu || self.monitor_inference {
-                        let elapsed = start.elapsed().as_secs_f64() * 1000.;
-                        if self.monitor_inference {
-                            self.peak_inference_us =
-                                self.peak_inference_us.max((elapsed * 1000.) as u64);
-                        }
-                        if self.record_times {
-                            self.inference.push(elapsed);
-                        }
-                        if self.watch_gpu {
-                            ensure!(
-                                !self.hop_budget.exceeded(elapsed),
-                                "VoxLock inference repeatedly exceeded the 8 ms hop budget"
-                            );
-                        }
-                    }
-                    if self.stage_timing {
-                        let inferred = crate::live::clock();
-                        let mut finished = None;
-                        self.synthesize(&fr, &mut |pcm| {
-                            finished = Some(crate::live::clock());
-                            emit(pcm)
-                        })?;
-                        if let Some(ready) = finished {
-                            self.model_times
-                                .push((skip + offset + 1, entered, inferred, ready));
-                        }
-                    } else {
-                        self.synthesize(&fr, &mut emit)?;
-                    }
-                    self.window.copy_within(128..512, 0);
-                    self.filled = 384;
-
+                    self.process_hop(skip + offset + 1, &mut emit)?;
                     // Sample 256 was part of the reflection AND is next in the real input.
                     if self.first {
                         self.first = false;
@@ -541,6 +572,20 @@ impl Processor {
             }
             self.phase = (self.phase + 1) % 3;
         }
+        if self.preview_window_tail
+            && !final_block
+            && !self.first
+            && self.filled == FFT - PREVIEW_SAMPLES
+        {
+            // On this phase only 22 more 48 kHz samples would require waiting for
+            // the next 480-sample DF3 block. Extend the FIR with its last input
+            // for this analysis only. The decimator and real overlap stay intact.
+            let first = 1 + (3 - self.phase) % 3;
+            for (i, value) in self.window[self.filled..].iter_mut().enumerate() {
+                *value = self.down.value_after_hold(first + 3 * i);
+            }
+            self.process_hop(denoised.len(), &mut emit)?;
+        }
         Ok(())
     }
 }
@@ -548,6 +593,85 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fir_preview_matches_a_held_input_without_consuming_history() {
+        let taps: Vec<_> = (0..63).map(|i| (i as f32 - 31.) / 63.).collect();
+        let mut fir = Fir::new(taps.clone(), 63);
+        let mut held = Fir::new(taps, 63);
+        for i in 0..81 {
+            let x = (i as f32 * 0.43).sin();
+            fir.put(x);
+            held.put(x);
+        }
+        let before = fir.value(0, 1);
+        for ahead in 1..=24 {
+            held.put((80_f32 * 0.43).sin());
+            assert_eq!(fir.value_after_hold(ahead), held.value(0, 1));
+        }
+        assert_eq!(fir.value(0, 1), before);
+    }
+
+    #[test]
+    #[ignore = "requires the Windows DirectML FP16 and low-latency DF3 models"]
+    fn directml_short_window_publishes_before_the_capture_boundary() -> Result<()> {
+        let cfg: Config = serde_json::from_reader(std::fs::File::open(std::env::var(
+            "VOXDESK_DIRECTML_TEST_CONFIG",
+        )?)?)?;
+        let mut processor = Processor::new(&cfg)?;
+        let mut filter = Denoiser::new(&cfg)?;
+        assert!(processor.preview_window_tail);
+        let run = |processor: &mut Processor, filter: &mut Denoiser| -> Result<_> {
+            let mut blocks = Vec::new();
+            let mut output = Vec::new();
+            // Finish on a preview-eligible block. A finite stream must not add a hop.
+            for block in 0..81 {
+                let input = std::array::from_fn(|i| {
+                    let n = (block * 480 + i) as f32;
+                    (0.11 * (n * 0.031).sin() + 0.04 * (n * 0.079).sin())
+                        * (0.5 + 0.5 * (n * 0.0007).sin())
+                });
+                processor.process(&filter.process(&input, 1.)?, block == 80, |pcm| {
+                    blocks.push(block);
+                    output.extend_from_slice(pcm);
+                    Ok(())
+                })?;
+            }
+            Ok((blocks, output))
+        };
+        let (early, actual) = run(&mut processor, &mut filter)?;
+        filter.reset()?;
+        processor.restart_after_gap(&cfg, 0)?;
+        let (after_reset, repeated) = run(&mut processor, &mut filter)?;
+        assert_eq!(early, after_reset);
+        assert_eq!(actual.len(), repeated.len());
+        assert!(
+            actual
+                .iter()
+                .zip(repeated)
+                .all(|(a, b)| (a - b).abs() < 1e-4)
+        );
+        filter.reset()?;
+        processor.restart_after_gap(&cfg, 0)?;
+        processor.preview_window_tail = false;
+        let (usual, reference) = run(&mut processor, &mut filter)?;
+        assert_eq!(actual.len(), reference.len());
+        assert_eq!(early.len(), usual.len());
+        assert_eq!((usual[5], early[5]), (6, 5));
+        for (i, (&before, &after)) in usual.iter().zip(&early).enumerate() {
+            assert_eq!(before - after, usize::from(i > 0 && i % 5 == 0));
+        }
+        let power: f64 = reference.iter().map(|x| f64::from(*x).powi(2)).sum();
+        let error: f64 = actual
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum();
+        assert!(
+            power > 1e-5 && error < power * 1e-4,
+            "wave error {error} / {power}"
+        );
+        Ok(())
+    }
     #[test]
     #[ignore = "run by the Windows release model regression with installed INT8 and DF3 weights"]
     fn reset_matches_a_fresh_model() -> Result<()> {
@@ -561,7 +685,7 @@ mod tests {
                 let input =
                     std::array::from_fn(|i| ((frame * 480 + i) as f32 * 0.037).sin() * 0.18);
                 let block = denoiser.process(&input, 1.)?;
-                processor.process(&block, |pcm| {
+                processor.process(&block, frame == 63, |pcm| {
                     out.extend_from_slice(pcm);
                     Ok(())
                 })?;
