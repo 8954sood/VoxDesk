@@ -2,6 +2,29 @@
 
 Windows GUI의 실시간 분리, 파일 분리, Diagnostics.cmd 및 VAC 수신 측정은 동일한 `voxdesk-stream.exe`를 호출한다. Python은 GUI, 장치 선택, 모델 관리와 측정 파형 비교를 담당한다. 실시간 오디오, DeepFilterNet3, VoxLock 및 출력 큐는 Rust 프로세스에서 동작한다.
 
+## 리그 오브 레전드 실행 중 Fast 8 ms · 추가 버퍼 0 ms 재검증
+
+`d81e064` 포터블의 FIFINE 캡처 콜백에 로컬 합성 발화를 주입하고 VAC Line 1 WDM-KS 출력(48 kHz, 240프레임)을 별도 WASAPI 수신기로 읽었다. 저지연 DF3와 선명도 끔 설정에서 스트림을 다시 열 때마다 같은 표식 20개의 시작 위상을 0~9 ms로 분산했다. 12회 모두 동일한 리그 오브 레전드 경기 프로세스가 시작부터 끝까지 실행됐고, 매회 누적 CPU 시간이 증가했다. 경기 장면과 PC 부하는 통제하지 않았고 일부 회차에는 진단 빌드 작업도 있었다. 아래 수신 지연은 마이크 콜백 주입부터 검출된 발화의 VAC 수신 콜백까지다.
+
+| 실행 경로 | 검출 | 회차별 수신 p95 (ms) | 발화 중 앱 공백 합계 | 검출 발화의 파형 오차 −30 dB 초과 |
+|---|---:|---|---:|---:|
+| DirectML FP16 · 1스레드 | 60/60 | 59.07 / 56.93 / 54.86 | 0 ms | 0 |
+| CPU INT8 · 2스레드 | 60/60 | 56.40 / 56.12 / 58.26 | 9.5 ms | 2 |
+
+CPU 첫 회차의 열세 번째 발화에서 두 홉의 출력 게시가 해당 VAC 요청보다 각각 2.66 ms와 0.56 ms 늦어 72, 96프레임이 부족했다. 그 회차의 캡처 직후 큐와 DF3 직후 큐는 모두 최대 1블록이었다. 12회 모두 오래된 출력 폐기, 장치 언더런, 캡처 불연속은 0이었다.
+
+CPU 개선 후보 두 가지도 검증했다.
+
+- INT8에서 두 홉을 묶으면 실제 모델의 단일 홉 기준 파형 오차가 −28.96 dB였다. 기존 허용값 −40 dB를 초과해 제외했다.
+- ONNX Runtime의 `session.dynamic_block_base=4`를 2스레드에 적용해 기준판과 세 쌍을 교차 실행했다. 기준판은 60/60, 후보는 59/60이었다. 양쪽 모두 발화 중 공백은 216프레임(4.5 ms)이었고, 검출된 발화의 회차별 수신 p95 중앙값은 58.61 → 57.27 ms였다. 누락이 발생해 배포 설정을 유지했다.
+
+재현 명령은 같은 합성 참조와 발화 파일로 각 엔진에서 세 번씩 실행한다. 장치 번호는 이 PC 기준이다.
+
+```powershell
+python scripts/measure_native_vac.py --microphone 32 --output 39 --reader 31 --engine gpu --threads 1 --buffer-ms 0 --period 240 --reference reference.wav --speech one.wav --repeat 20 --stage-timing --sweep-phase --max-wave-error-db -30
+python scripts/measure_native_vac.py --microphone 32 --output 39 --reader 31 --engine cpu --threads 2 --buffer-ms 0 --period 240 --reference reference.wav --speech one.wav --repeat 20 --stage-timing --sweep-phase --max-wave-error-db -30
+```
+
 ## CPU 2스레드·0 ms와 스테레오 녹음 후속 검증 (2026-12-03)
 
 기준판은 `ea8ef65`다. 같은 FIFINE 캡처 콜백에 같은 로컬 합성 발화를 주입하고, VAC Line 1 WDM-KS 출력(48 kHz, 240프레임)을 독립 WASAPI 수신기에서 읽었다. 게임은 꺼져 있었다. CPU INT8·2스레드, 저지연 DF3, Fast 8 ms, 적응형 추가 버퍼 0 ms, 선명도 끔 조건에서 스트림을 매번 다시 열고 20개 표식의 시작 위상을 바꿨다. 처음 세 쌍의 실행 순서는 기준→후보, 후보→기준, 기준→후보였다. 이후 동일 PC에서 CPU 작업 두 개를 추가한 상태로 기준→최종판 한 쌍을 측정했다. 마지막 한 쌍의 최종 실행 파일 SHA-256은 `e640f99107d184541219b2f62b53c4c82aec73a5d95d926befef078413f877dd`다.
