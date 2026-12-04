@@ -127,6 +127,8 @@ jobs:
           Expand-Archive $archive -DestinationPath package
           $env:VOXDESK_DATA_DIR = Join-Path $env:RUNNER_TEMP 'VoxDesk-test'
           $exe = (Resolve-Path package/VoxDesk/VoxDesk.exe).Path
+          $info = (Get-Item -LiteralPath $exe).VersionInfo
+          if ($info.FileDescription -cne 'VoxDesk' -or $info.ProductVersion -cne $env:PACKAGE_VERSION) { throw 'Incorrect Windows app identity' }
           if (!(Test-Path package/VoxDesk/VoxDesk-VAC-Setup.exe) -or !(Test-Path package/VoxDesk/VoxDesk-Uninstall.exe) -or (Test-Path package/VoxDesk/Fast.preview)) { throw 'Unexpected edition' }
           & package/VoxDesk/runtime/python.exe -c "import os; from voxdesk import __version__; assert __version__ == os.environ['PACKAGE_VERSION']"
           if ($LASTEXITCODE -ne 0) { throw 'Packaged application version does not match archive version' }

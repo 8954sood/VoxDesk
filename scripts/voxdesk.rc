@@ -1,0 +1,26 @@
+#include "launcher.rc"
+#include "voxdesk-version.h"
+
+1 VERSIONINFO
+FILEVERSION VOXDESK_FILE_VERSION
+PRODUCTVERSION VOXDESK_FILE_VERSION
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "VoxDesk"
+            VALUE "ProductName", "VoxDesk"
+            VALUE "InternalName", "VoxDesk"
+            VALUE "OriginalFilename", "VoxDesk.exe"
+            VALUE "FileVersion", VOXDESK_VERSION
+            VALUE "ProductVersion", VOXDESK_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
