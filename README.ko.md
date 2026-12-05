@@ -1,6 +1,6 @@
-# VoxDesk 1.2.0 RC 3
+# VoxDesk 1.2.0
 
-[1.2.0 RC 3 사전 릴리스](https://github.com/8954sood/VoxDesk/releases/tag/v1.2.0-rc.3) · [1.1.1 정식판](https://github.com/8954sood/VoxDesk/releases/tag/v1.1.1) · [버전별 릴리즈 노트](https://github.com/8954sood/VoxDesk/releases)
+[1.2.0 정식판](https://github.com/8954sood/VoxDesk/releases/tag/v1.2.0) · [버전별 릴리즈 노트](https://github.com/8954sood/VoxDesk/releases)
 등록한 목소리를 VoxLock으로 분리해 가상 마이크로 보내는 Windows 11 x64용 포터블 앱. Python과 런타임은 ZIP에 들어 있고, 모델은 앱에서 따로 내려받는다. 오디오는 서버에 보내지 않는다.
 
 ## 3분 설정

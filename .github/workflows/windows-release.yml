@@ -3,6 +3,9 @@ name: Windows portable release
 on:
   workflow_dispatch:
   push:
+    # One-time stable release from the exact release-notes commit.
+    branches: [main]
+    paths: ['docs/releases/v1.2.0.md']
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
@@ -26,8 +29,11 @@ jobs:
         run: |
           $version = python -c 'from voxdesk import __version__; print(__version__)'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne "v$version") {
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
             throw "Release tag $env:GITHUB_REF_NAME must match package version v$version"
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'branch' -and $version -cne '1.2.0') {
+            throw 'The one-time stable release expects version 1.2.0'
           }
           if ($env:GITHUB_EVENT_NAME -eq 'push' -and
               !(Test-Path -PathType Leaf "docs/releases/v$version.md")) {
@@ -149,8 +155,8 @@ jobs:
           if ($report.providers -notcontains 'DmlExecutionProvider') { throw 'Missing DirectML provider' }
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: verify
+    if: github.event_name == 'push' && (github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && needs.deepfilter.outputs.version == '1.2.0'))
+    needs: [deepfilter, verify]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -167,6 +173,12 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
             flags=(--prerelease --latest=false)
           fi
-          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS.txt "${flags[@]}" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxDesk ${GITHUB_REF_NAME#v}" \
-            --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          release_tag="$GITHUB_REF_NAME"
+          tag_flags=(--verify-tag)
+          if [[ "$GITHUB_REF_TYPE" == "branch" ]]; then
+            release_tag="v1.2.0"
+            tag_flags=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$release_tag" ./*.zip SHA256SUMS.txt "${flags[@]}" \
+            --repo "$GITHUB_REPOSITORY" "${tag_flags[@]}" --title "VoxDesk ${release_tag#v}" \
+            --notes-file "docs/releases/$release_tag.md"
