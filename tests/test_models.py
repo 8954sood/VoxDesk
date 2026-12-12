@@ -157,3 +157,50 @@ def test_content_is_rechecked_after_coarse_timestamp_settles(tmp_path, files, mo
     monkeypatch.setattr(store, "_cacheable", lambda stamp: True)
     assert not store.ready("int8")
     assert not store.prepare("int8")
+
+
+def test_native_auth_is_origin_only(monkeypatch):
+    from voxdesk import native48 as n
+    from types import SimpleNamespace
+    sent = []
+    def capture(req, timeout):
+        sent.append(req)
+    monkeypatch.setattr(n, "build_opener", lambda *_: SimpleNamespace(open=capture))
+    token = "hf_" + "unit" + "test"
+    n._download(n.BASE + "enroll48.onnx?download=true", token)
+    req = sent[0]
+    assert req.get_header("Authorization") == "Bearer " + token
+    assert token not in req.full_url and "Authorization" not in req.headers
+    for url in ["https://cas-bridge.xethub.hf.co/fake", "https://huggingface.co/signed"]:
+        redirect = ms._Redirects().redirect_request(req, None, 302, "", {}, url)
+        assert not redirect.has_header("Authorization")
+    with pytest.raises(ValueError):
+        n._download("https://example.com/not-allowed", token)
+    assert len(sent) == 1
+
+
+def test_native_download_integrity_and_repair(monkeypatch, tmp_path):
+    from voxdesk import native48 as n
+    items = {key: key.encode() for key in n.ASSETS}
+    for k, data in items.items():
+        monkeypatch.setitem(n.ASSETS, k, (len(data), hashlib.sha256(data).hexdigest()))
+    seen = []
+    def fetch(url):
+        seen.append(url)
+        key = url.split("/")[-1].split("?")[0]
+        return io.BytesIO(items[key])
+    st = n.Native48Store(tmp_path, fetch=fetch)
+    assert not st.prepare("native48") and not seen
+    assert st.prepare("native48", online=True)
+    assert st.ready("native48") and len(seen) == 2
+    assert all(n.REVISION in url and url.startswith(n.BASE) for url in seen)
+    assert st.prepare("native48") and len(seen) == 2
+    f = st.root / "enroll48.onnx"
+    f.write_bytes(b"bad")
+    st._fetch = lambda _: io.BytesIO(b"incomplete")
+    with pytest.raises(ValueError):
+        st.prepare("native48", online=True)
+    assert f.read_bytes() == b"bad" and not list(st.root.glob("*.part"))
+    st._fetch = fetch
+    assert st.prepare("native48", online=True) and len(seen) == 3
+    assert n.files(tmp_path) == tuple(str(st.root / k) for k in items)

@@ -5,6 +5,13 @@ os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # before any ONNX Runtime import
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+if (ROOT.parent / "preview-local.flag").is_file():
+    os.environ["VOXDESK_LOCAL_PREVIEW"] = "1"
+    os.environ["VOXDESK_DATA_DIR"] = str(ROOT.parent / "data")
+    local_temp = ROOT.parent / "data" / "temp"
+    local_temp.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(local_temp)
+    sys.dont_write_bytecode = True
 if (ROOT.parent / "voxdesk").is_dir():
     sys.path.insert(0,str(ROOT.parent))
 from voxdesk.settings import data_dir
@@ -56,6 +63,17 @@ def self_test():
         if not np.isfinite(voice).all() or not voice.any():
             raise RuntimeError("Rust VoxLock self-test failed")
         result[key] = "ok"
+    from voxdesk import native48
+    if native48.ready():
+        native = EngineConfig(native48=True, device="cpu", threads=1, chunk_ms=8, buffer_ms=15,
+                              clarity=False, short_output_period=True)
+        reference = (.06*np.sin(np.arange(144000)*2*np.pi*173/48000)).astype(np.float32)
+        _, voice = _separate_samples(reference[:12001], reference, store.root, native, output_rate=48000)
+        if len(voice) != 12001 or not np.isfinite(voice).all() or not voice.any():
+            raise RuntimeError("Native 48 kHz self-test failed")
+        result["native48_cpu_1t"] = "ok"
+    else:
+        result["native48_cpu_1t"] = "not installed"
     try:
         result["devices"] = [vars(d) for d in devices()]
     except Exception as e:

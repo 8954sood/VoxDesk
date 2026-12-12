@@ -637,7 +637,7 @@ pub fn run(cfg: &Config, settings: &Settings, stimulus: Option<&[f32]>) -> Resul
                                 first: block.first
                                     + ((generated - segment_generated) as f64
                                         - (captured - segment_captured - 480) as f64
-                                        - (cfg.fir.len() - 1) as f64)
+                                        - cfg.synthesis_delay() as f64)
                                         / 48000.,
                                 len: pcm.len(),
                                 pcm: [0.; MAX_OUTPUT + 1],

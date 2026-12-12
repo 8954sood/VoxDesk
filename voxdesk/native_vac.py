@@ -38,7 +38,7 @@ def model_config(directory, model_dir, reference, config):
         raise ValueError("선택한 DeepFilterNet3 모델을 먼저 설치해 주세요.")
     enroll, chunk = PRECISIONS[config.precision]
     window = (0.5 - 0.5 * np.cos(2*np.pi*np.arange(512)/512)).astype(np.float32)**2
-    return dict(ort_library=str(runtime_dir() / "onnxruntime.dll"),
+    result = dict(ort_library=str(runtime_dir() / "onnxruntime.dll"),
                 df_library=str(Path(__file__).with_name("vox_df3.dll")),
                 weights=str(df.root / DF_FILES[config.noise_model]),
                 enroll=str(Path(model_dir) / (enroll+".onnx")), chunk=str(Path(model_dir) / (chunk+".onnx")),
@@ -49,6 +49,16 @@ def model_config(directory, model_dir, reference, config):
                 df_delay=480 if config.noise_model == "low_latency" else 1440,
                 df_advance=264 if config.use_low_latency_denoise and config.noise_model=="low_latency" else 0,
                 result=str(directory / "result.bin"))
+    if config.native48:
+        from .native48 import files
+        if np.shape(reference) != (144000,) or not np.isfinite(reference).all():
+            raise ValueError("48 kHz 등록 음성은 모노 3초여야 합니다.")
+        enroll_path, chunk_path = files(Path(model_dir).parent.parent, config.precision)
+        cpu = Path(__file__).with_name("fast-cpu") / "onnxruntime-cpu" / "onnxruntime.dll"
+        if cpu.is_file():
+            result["ort_library"] = str(cpu)
+        result.update(native48=True, clarity=config.clarity, enroll=enroll_path, chunk=chunk_path)
+    return result
 
 
 def live_settings(rows, mic, out, period, samples):
@@ -88,7 +98,7 @@ def configuration(directory, rows, microphone, output, reference, mode, clarity,
 
 def _use_fast_cpu_runtime(cfg):
     live = cfg.get("live")
-    return bool(live and live.get("chunk_ms") == 8 and live.get("buffer_ms") == 10
+    return bool(not cfg.get("native48") and live and live.get("chunk_ms") == 8 and live.get("buffer_ms") == 10
                 and live.get("period") == 240 and not live.get("fixed_buffer", False)
                 and cfg["threads"] == 3 and not cfg["gpu"]
                 and Path(cfg["chunk"]).name == "chunk_int8.onnx" and cfg["denoise"]
@@ -96,7 +106,7 @@ def _use_fast_cpu_runtime(cfg):
 
 
 def spawn(directory, cfg, executable=None, arguments=(), **pipes):
-    libraries = runtime_dir()
+    libraries = Path(cfg["ort_library"]).parent if cfg.get("native48") else runtime_dir()
     if executable is None and _use_fast_cpu_runtime(cfg):
         bundle = Path(__file__).with_name("fast-cpu")
         executable = bundle / "voxdesk-stream.exe"

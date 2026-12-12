@@ -1376,3 +1376,162 @@ def test_unwritable_debug_log_suspends_logging_and_preserves_session(desk, monke
     assert attempts == [1]
     assert engine.state == "running" and not w.debug_action.isChecked()
     assert "disk full" in w.last_ui_error
+
+
+def test_native48_profile_roundtrip_and_restore(desk, app, monkeypatch):
+    import soundfile as sf
+    w, _, _ = desk
+    old, take = register(desk)
+    original = w.profiles.path(old, take.key)
+    original_bytes = original.read_bytes()
+    old_config = w.config()
+    monkeypatch.setattr(w.native_models, "ready", lambda _: True)
+    monkeypatch.setattr(w.native_models, "prepare", lambda *args, **kw: True)
+    assert not hasattr(w, "voice_model")
+    def switch(family):
+        w.open_settings("processing")
+        hub = w.settings_dialog
+        cards = hub.setup
+        cards.voice_model.setCurrentIndex(cards.voice_model.findData(family))
+        wait(app, lambda: w.model_event is None)
+        assert cards.model_btn.isEnabled()
+        cards.model_btn.click()
+        assert w.settings.voice_model == family
+        assert hub.profiles.store is w.profiles
+        assert not hub.preferences.tuning_start.isHidden() and not hub.setup.noise_card.isHidden()
+        hub.close()
+        wait(app, lambda: w.settings_dialog is None)
+    wait(app, lambda: w.model_event is None)
+    switch("native48")
+    cfg = w.config().checked()
+    assert cfg.native48 and cfg.threads == 1 and cfg.device == "cpu"
+    assert cfg.chunk_ms == 8 and cfg.buffer_ms == 15 and cfg.short_output_period
+    assert not hasattr(cfg, "super_resolution") and not cfg.denoise
+    assert not w.profiles.items and w.profiles.rate == 48000
+    with pytest.raises(ValueError, match="48 kHz"):
+        load_audio(original, rate=48000)
+    with pytest.raises(ValueError, match="48 kHz"):
+        api.prepare_reference([original], True)
+    pid = w.profiles.create("48 kHz")
+    t = np.arange(192000) / 48000
+    wave = (.1*np.sin(2*np.pi*202*t)+.03*np.sin(2*np.pi*12000*t)).astype(np.float32)
+    take = w.profiles.replace_voice(pid, "고역", wave)
+    w.refresh_profiles(pid)
+    path = w.reference_path()
+    assert sf.info(path).samplerate == 48000 and sf.info(path).subtype == "PCM_24"
+    np.testing.assert_allclose(w.profiles.reference(pid), wave, atol=2e-7)
+    ref = api.prepare_reference([path], True)
+    assert len(ref) == 144000 and abs(np.fft.rfft(ref)[36000]) > 1000
+    saved = Settings.load(w.settings_path)
+    assert saved.profile == old and saved.profile48 == pid and saved.voice_model == "native48"
+    w.open_settings("profiles")
+    page = w.settings_dialog.profiles
+    assert page.store.rate == 48000 and page.profile.currentData() == pid
+    w.settings_dialog.close()
+    wait(app, lambda: w.settings_dialog is None)
+    switch("voxlock16")
+    wait(app, lambda: w.model_event is None)
+    assert w.profile.currentData() == old and w.config() == old_config
+    assert original.read_bytes() == original_bytes
+    switch("native48")
+    assert w.reference_path() == path and w.profile.currentData() == pid
+
+
+def test_native48_download_failure_retry_and_activation(desk, app, monkeypatch):
+    import hashlib
+    import io
+    from urllib.error import HTTPError
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    w.open_settings("processing")
+    panel = w.settings_dialog.setup
+    n = ui.native48
+    items = {k: k.encode() for k in n.ASSETS}
+    for k, value in items.items():
+        monkeypatch.setitem(n.ASSETS, k, (len(value), hashlib.sha256(value).hexdigest()))
+    requests = []
+    deny = True
+    test_secret = "hf_" + "example" + "read"
+    def get(url, token):
+        requests.append(url)
+        assert token == test_secret
+        if deny:
+            raise HTTPError(url + "&redact=secret", 401, "private", {}, io.BytesIO())
+        return io.BytesIO(items[url.split("/")[-1].split("?")[0]])
+    monkeypatch.setattr(n, "_download", get)
+    monkeypatch.setattr(ui.QInputDialog, "getText", lambda *_: (test_secret, True))
+    panel.voice_model.setCurrentIndex(panel.voice_model.findData("native48"))
+    wait(app, lambda: w.model_event is None)
+    assert not requests and not w.is_native48
+    panel.model_btn.click()
+    wait(app, lambda: w.model_event is None)
+    assert not w.is_native48 and "401" in panel.model_status.text()
+    assert "secret" not in panel.model_status.text() and panel.model_btn.isEnabled()
+    deny = False
+    panel.model_btn.click()
+    wait(app, lambda: w.model_event is None)
+    assert len(requests) == 3 and w.is_native48 and w.model_ready()
+    assert test_secret not in w.settings_path.read_text(encoding="utf-8")
+    assert w.settings_dialog.profiles.store.rate == 48000
+    assert panel.model_summary.text() == "48 kHz · INT8 사용 중"
+    assert not list(w.native_models.root.glob("*.part"))
+    w.settings_dialog.close()
+
+
+def test_native48_processing_settings_are_independent(desk, app, monkeypatch):
+    w, _, _ = desk
+    wait(app, lambda: w.model_event is None)
+    old = w.config()
+    monkeypatch.setattr(w.native_models, "ready", lambda _: True)
+    monkeypatch.setattr(w.native_models, "prepare", lambda *a, **k: True)
+    w.open_settings("processing")
+    hub = w.settings_dialog
+    panel = hub.setup
+    prefs = hub.preferences
+    def choose(family):
+        panel.voice_model.setCurrentIndex(panel.voice_model.findData(family))
+        wait(app, lambda: w.model_event is None)
+        panel.model_btn.click()
+        assert w.settings.voice_model == family
+    choose("native48")
+    assert prefs.threads.isEnabled() and prefs.threads.value() == 1
+    assert not hasattr(prefs, "super_resolution")
+    assert not panel.noise_card.isHidden() and not prefs.audio_card.isHidden()
+    assert prefs.dev.findData("gpu") == -1
+    prefs.dev.setCurrentIndex(prefs.dev.findData("auto"))
+    prefs.threads.setValue(3)
+    prefs.buffer.setValue(18)
+    prefs.input_gain.setValue(2)
+    prefs.output_gain.setValue(-1)
+    for widget in (prefs.denoise, prefs.prewarm, prefs.low_latency_denoise, prefs.clarity):
+        widget.setChecked(True)
+    hub.save_btn.click()
+    cfg = w.config().checked()
+    assert cfg.native48 and cfg.device == "auto" and cfg.threads == 3
+    assert cfg.buffer_ms == 18 and cfg.input_gain_db == 2 and cfg.output_gain_db == -1
+    assert cfg.denoise and cfg.use_low_latency_denoise and cfg.prewarm and cfg.clarity
+    panel.model_more.click()
+    panel.precision.setCurrentIndex(panel.precision.findData("fp16"))
+    wait(app, lambda: w.model_event is None)
+    assert panel.model_btn.isVisible() and panel.model_btn.isEnabled()
+    panel.model_btn.click()
+    assert w.config().precision == "fp16"
+    choose("voxlock16")
+    assert prefs.dev.findData("gpu") >= 0
+    assert w.config() == old
+    choose("native48")
+    assert w.config() == ui.replace(cfg, precision="fp16")
+    assert Settings.load(w.settings_path).advanced48["custom"]["threads"] == 3
+    hub.close()
+
+
+def test_native48_excludes_directml_without_changing_legacy(tmp_path):
+    path = tmp_path / "settings.json"
+    opts = {"custom": {"device": "gpu", "super_resolution": True}}
+    Settings(voice_model="native48", preset="custom", advanced=opts, advanced48=opts).save(path)
+    settings = Settings.load(path)
+    assert settings.advanced48["custom"] == {"device": "cpu"}
+    assert settings.advanced["custom"] == {"device": "gpu"}
+    with pytest.raises(ValueError, match="CPU"):
+        api.EngineConfig(native48=True, device="gpu").checked()
+    assert api.EngineConfig(device="gpu").checked().device == "gpu"

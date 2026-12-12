@@ -1,6 +1,6 @@
-# VoxDesk 1.2.0
+# VoxDesk 1.3.0
 
-[1.2.0 정식판](https://github.com/8954sood/VoxDesk/releases/tag/v1.2.0) · [버전별 릴리즈 노트](https://github.com/8954sood/VoxDesk/releases)
+[1.3.0 정식판](https://github.com/8954sood/VoxDesk/releases/tag/v1.3.0) · [버전별 릴리즈 노트](https://github.com/8954sood/VoxDesk/releases)
 등록한 목소리를 VoxLock으로 분리해 가상 마이크로 보내는 Windows 11 x64용 포터블 앱. Python과 런타임은 ZIP에 들어 있고, 모델은 앱에서 따로 내려받는다. 오디오는 서버에 보내지 않는다.
 
 ## 3분 설정
@@ -118,3 +118,7 @@ Windows x64 포터블의 GUI와 파일 테스트는 같은 Rust 실행 파일로
 목록의 `--microphone` 번호를 `$mic`, `--output` 번호를 `$vacOut`, `--reader` 번호를 `$vacIn`에 지정한다. 장치를 다시 연결하면 번호가 달라질 수 있다.
 
 실제 송출은 현재 선택한 프로필의 등록 음성을 사용한다. `--reference 경로`로 등록 WAV를 지정할 수 있다. CPU INT8은 `--engine cpu`, 선명도 05는 `--clarity`로 선택한다. GPU는 DirectML FP16이다. 실행 중 모델·장치 오류는 콘솔에 표시하고 송출을 중단한다. 측정 명령은 실제 마이크 콜백에 로컬 테스트 WAV를 주입해 파일 추론 파형과 VAC 수신 파형을 대조한다. 무음 참조, 출력 부족 샘플, 장치 언더런, 단계별 상관과 p50/p95/p99를 따로 기록한다. 실제 마이크 모드에서는 음성 추적 파일을 생성하지 않는다.
+
+## 네이티브 48 kHz 음성 처리
+
+설정 → 음성 처리에서 분리 모델과 정밀도, DeepFilterNet3 표준·저지연 모델을 선택합니다. 사용자 설정에서 추론 장치, 스레드, 청크, 버퍼, 입력·출력 게인, 저지연 합성, 선명도와 등록 음성 예열을 조절할 수 있습니다. 16 kHz와 48 kHz는 각자의 설정과 등록 프로필을 기억합니다. [설정 안내](docs/Native48.ko.md)

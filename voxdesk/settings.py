@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import tempfile
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from subprocess import list2cmdline
 
@@ -46,12 +46,34 @@ class Settings:
     input_device: str = ""
     output_device: str = ""
     profile: str = ""
+    profile48: str = ""
+    voice_model: str = "voxlock16"
     preset: str = "balanced"
     theme: str = "system"
     noise_model: str = "standard"
     config_version: int = 2
     setup_seen: bool = False
     advanced: dict = field(default_factory=dict)
+
+    preset48: str = "custom"
+    noise_model48: str = "standard"
+    advanced48: dict = field(default_factory=dict)
+
+    @property
+    def active_preset(self):
+        return self.preset48 if self.voice_model == "native48" else self.preset
+
+    @property
+    def active_noise(self):
+        return self.noise_model48 if self.voice_model == "native48" else self.noise_model
+
+    @property
+    def active_options(self):
+        return self.advanced48 if self.voice_model == "native48" else self.advanced
+
+    def processing(self, **change):
+        suffix = "48" if self.voice_model == "native48" else ""
+        return replace(self, **{name + suffix: value for name, value in change.items()})
 
     @classmethod
     def fast_defaults(cls) -> Settings:
@@ -68,19 +90,31 @@ class Settings:
                 return cls.fast_defaults()
             allowed = {f.name for f in fields(cls)}
             settings = cls(**{k: v for k, v in obj.items() if k in allowed and
-                              ((k == "advanced" and isinstance(v, dict)) or
+                              ((k in {"advanced", "advanced48"} and isinstance(v, dict)) or
                                (k == "setup_seen" and type(v) is bool) or
                                (k == "config_version" and type(v) is int) or
-                               (k not in {"advanced", "setup_seen", "config_version"} and isinstance(v, str)))})
-            for preset in settings.advanced.values():
+                               (k not in {"advanced", "advanced48", "setup_seen", "config_version"} and isinstance(v, str)))})
+            for preset in (*settings.advanced.values(), *settings.advanced48.values()):
                 if isinstance(preset, dict):
                     preset.pop("exclusive_input", None)
+                    preset.pop("super_resolution", None)
             if settings.profile and not ID.fullmatch(settings.profile):
                 settings.profile = ""
+            if not ID.fullmatch(settings.profile48):
+                settings.profile48 = ""
+            if settings.voice_model not in {"voxlock16", "native48"}:
+                settings.voice_model = "voxlock16"
             if settings.preset not in {"low", "balanced", "strong", "custom"}:
                 settings.preset = "balanced"
             if settings.noise_model not in {"standard", "low_latency"}:
                 settings.noise_model = "standard"
+            for options in settings.advanced48.values():
+                if isinstance(options, dict) and options.get("device") == "gpu":
+                    options["device"] = "cpu"
+            if settings.preset48 not in {"low", "balanced", "strong", "custom"}:
+                settings.preset48 = "custom"
+            if settings.noise_model48 not in {"standard", "low_latency"}:
+                settings.noise_model48 = "standard"
             if settings.theme not in {"system", "light", "dark"}:
                 settings.theme = "system"
             return settings

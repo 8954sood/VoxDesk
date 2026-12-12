@@ -19,7 +19,6 @@ from .dsp import RATE, MODEL_RATE
 from .model_store import PRECISIONS
 from . import native_vac, watchdog
 
-SAMPLE = 48000
 DELAYS = {"standard": 1440, "low_latency": 480}
 LOW_LATENCY_SYNTHESIS_ADVANCE = 312
 FAST_SYNTHESIS_ADVANCE = 288
@@ -53,6 +52,7 @@ class EngineConfig:
     short_output_period: bool = False
     low_latency_denoise: bool = False
     noise_model: str = "standard"
+    native48: bool = False
 
     @property
     def use_low_latency_denoise(self):
@@ -65,6 +65,10 @@ class EngineConfig:
         return LOW_LATENCY_SYNTHESIS_ADVANCE if self.noise_model == "low_latency" else FAST_SYNTHESIS_ADVANCE
 
     def checked(self):
+        if self.native48 and self.device == "gpu":
+            raise ValueError("48 kHz 모델은 Auto 또는 CPU를 선택하세요.")
+        if type(self.native48) is not bool:
+            raise ValueError("Invalid model family")
         if self.noise_model not in DELAYS:
             raise ValueError("지원하지 않는 DeepFilterNet3 모델입니다.")
         if type(self.short_output_period) is not bool or type(self.low_latency_denoise) is not bool:
@@ -84,6 +88,16 @@ PRESETS = {
     "low": EngineConfig(threads=1, chunk_ms=16, buffer_ms=0),
     "balanced": EngineConfig(chunk_ms=32, buffer_ms=12),
     "strong": EngineConfig(chunk_ms=32, buffer_ms=12, prewarm=True),
+}
+
+
+NATIVE_PRESETS = {
+    "low": EngineConfig(native48=True, device="cpu", threads=1, chunk_ms=8, buffer_ms=5,
+                        clarity=False, short_output_period=True),
+    "balanced": EngineConfig(native48=True, device="cpu", threads=1, chunk_ms=8, buffer_ms=15,
+                             clarity=False, short_output_period=True),
+    "strong": EngineConfig(native48=True, device="cpu", threads=1, chunk_ms=8, buffer_ms=20,
+                           clarity=False, prewarm=True, short_output_period=True, denoise=True),
 }
 
 
@@ -186,19 +200,20 @@ def read_audio(path, rate=MODEL_RATE):
     return (soxr.resample(x, sr, rate) if sr != rate else x).astype(np.float32)
 
 
-def score_reference(audio):
+def score_reference(audio, rate=MODEL_RATE):
     """Choose a clean 3 s sample; don't concatenate discontinuous takes."""
-    x = np.asarray(audio, dtype=np.float32)[:MODEL_RATE * 40]
-    if len(x) < SAMPLE:
+    samples = rate * 3
+    x = np.asarray(audio, dtype=np.float32)[:rate * 40]
+    if len(x) < samples:
         raise ValueError("레퍼런스는 실제로 말한 음성이 담긴 3초 이상이어야 합니다.")
     best = None
-    stride = MODEL_RATE // 4
-    starts = list(range(0, len(x) - SAMPLE + 1, stride))
-    if starts[-1] != len(x) - SAMPLE:
-        starts.append(len(x) - SAMPLE)
+    stride = rate // 4
+    starts = list(range(0, len(x) - samples + 1, stride))
+    if starts[-1] != len(x) - samples:
+        starts.append(len(x) - samples)
     for i in starts:
-        y = x[i:i + SAMPLE]
-        rms = np.sqrt(np.mean(y.reshape(-1, 320) ** 2, axis=1) + 1e-12)
+        y = x[i:i + samples]
+        rms = np.sqrt(np.mean(y.reshape(-1, rate // 50) ** 2, axis=1) + 1e-12)
         hot = float(np.percentile(rms, 80))
         clip = float(np.mean(np.abs(y) >= .98))
         if hot < .004 or clip > .015:
@@ -216,11 +231,17 @@ def score_reference(audio):
     return best
 
 
-def prepare_reference(paths):
+def prepare_reference(paths, native48=False):
     ranked, errors = [], []
     for path in list(paths)[:8]:
         try:
-            ranked.append(score_reference(read_audio(path)))
+            if native48:
+                import soundfile as sf
+                if sf.info(path).samplerate < RATE:
+                    raise ValueError("48 kHz 모드에서 새 음성 프로필을 등록해 주세요.")
+                ranked.append(score_reference(read_audio(path, RATE), RATE))
+            else:
+                ranked.append(score_reference(read_audio(path)))
         except Exception as e:
             errors.append(str(e))
     if not ranked:
@@ -229,8 +250,16 @@ def prepare_reference(paths):
 
 
 
-def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None, output_rate=MODEL_RATE):
-    return _separate_samples(read_audio(input_path, RATE), prepare_reference(reference_paths),
+def _model_reference(paths, config):
+    if config.native48:
+        return prepare_reference(paths, native48=True)
+    return prepare_reference(paths)
+
+
+def file_separate(input_path, reference_paths, model_dir, config, *, cancel=None, output_rate=None):
+    if output_rate is None:
+        output_rate = RATE if config.native48 else MODEL_RATE
+    return _separate_samples(read_audio(input_path, RATE), _model_reference(reference_paths, config),
                              model_dir, config, output_rate=output_rate, cancel=cancel)
 
 
@@ -328,9 +357,11 @@ class LiveEngine:
             mic, out = rows[input_index], rows[output_index]
             if expected and tuple(expected) != (mic.endpoint_id or mic.name, mic.api, out.name, out.api):
                 raise ValueError("장치가 변경됐습니다. 다시 선택해 주세요.")
-            cfg = native_vac.model_config(directory, self.models, prepare_reference(reference_paths), config)
+            cfg = native_vac.model_config(directory, self.models, _model_reference(reference_paths, config), config)
             cfg["live"] = native_vac.live_settings(rows, mic, out, 240 if config.short_output_period else 480, 0)
             cfg["live"].update(managed=True, chunk_ms=config.chunk_ms, buffer_ms=config.buffer_ms)
+            if config.native48:
+                cfg["live"]["fixed_buffer"] = True
             with self.lock:
                 if serial != self.serial:
                     return

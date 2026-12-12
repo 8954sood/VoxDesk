@@ -26,6 +26,7 @@ import soxr
 from .audio_debug import AudioDebugLog
 from . import engine as api
 from . import vac, visual
+from . import native48
 from .model_store import Cancelled, DeepFilterStore, ModelStore
 from .profiles import TARGET_SECONDS, ProfileStore, load_audio, mono16, validate_voice, write_wav
 from .settings import Settings, data_dir, set_startup, startup_state
@@ -326,8 +327,6 @@ class Preferences(QObject):
         self.startup_initial = self.startup.isChecked()
         self.reset_all = False
         self.dev = visual.Select()
-        gpu_hint = "GPU (DirectML)" if window.gpu else "GPU (DirectML; 미감지)"
-        add_combo(self.dev, [("Auto", "auto"), ("CPU", "cpu"), (gpu_hint, "gpu")])
         self.threads = QSpinBox()
         self.threads.setRange(1, 8)
         self.chunk = visual.Select()
@@ -367,6 +366,8 @@ class Preferences(QObject):
         appearance_form.addRow("테마", self.dark)
         av.addLayout(appearance_form)
         av.addWidget(self.startup)
+        if os.environ.get("VOXDESK_LOCAL_PREVIEW"):
+            self.startup.hide()
         debug = QCheckBox("오디오 디버그 로그 기록")
         debug.setChecked(window.debug_action.isChecked())
         debug.toggled.connect(window.debug_action.setChecked)
@@ -423,6 +424,9 @@ class Preferences(QObject):
         for widget in (self.clarity, self.denoise, self.prewarm):
             au.addWidget(widget)
         processing.addWidget(audio)
+        self.audio_card = audio
+        self.native_info = muted("48 kHz는 CPU로 처리합니다. 기본값은 INT8, 1스레드입니다.")
+        processing.addWidget(self.native_info)
         processing.addStretch()
         self.reload()
         self.preset_select.currentIndexChanged.connect(self.preset_changed)
@@ -452,13 +456,22 @@ class Preferences(QObject):
         return grid
 
     def reload(self):
+        choices = [("Auto", "auto"), ("CPU", "cpu")]
+        if not self.window.is_native48:
+            choices.append(("GPU (DirectML)" if self.window.gpu else "GPU (DirectML · 미감지)", "gpu"))
+        add_combo(self.dev, choices, self.window.config().device)
+        self.native_info.setVisible(self.window.is_native48)
+        self.buffer.setToolTip("지정한 시간만큼 출력 버퍼를 확보해요." if self.window.is_native48 else
+                               "8 ms 청크에서는 최대 5 ms로 시작하고 짧은 출력 부족 시 설정값까지 늘려요.")
+        self.clarity.setToolTip("분리된 음성의 3~8 kHz 대역에서 최대 1.5 dB까지 높입니다." if self.window.is_native48 else
+                                "입력·출력 필터를 바꿔 자음 대역을 덜 깎습니다.")
         self.reset_all = False
         self.dark.setCurrentIndex(self.dark.findData(self.window.settings.theme))
         self.startup.setChecked(startup_state())
         self.startup_initial = self.startup.isChecked()
         config = self.window.config()
-        self.draft_preset = self.window.settings.preset
-        saved = self.window.settings.advanced.get("custom")
+        self.draft_preset = self.window.settings.active_preset
+        saved = self.window.settings.active_options.get("custom")
         self.draft_custom = asdict(self.window.config("custom")) if isinstance(saved, dict) and saved else None
         self.preset_summary.setText(
             f"적용값  ·  모델 {config.precision.upper()}  ·  추론 청크 {config.chunk_ms} ms  ·  추가 버퍼 {config.buffer_ms} ms"
@@ -504,12 +517,12 @@ class Preferences(QObject):
             self.draft_custom = self.custom_values()
         if key == "custom":
             if self.draft_custom is None:
-                base = api.PRESETS[previous] if self.reset_all else (
+                base = self.window.presets[previous] if self.reset_all else (
                     self.window.config(previous, include_legacy=True))
                 self.draft_custom = asdict(base)
-            config = replace(api.PRESETS["balanced"], **self.draft_custom)
+            config = replace(self.window.presets["balanced"], **self.draft_custom)
         else:
-            config = api.PRESETS[key] if self.reset_all else self.window.config(key)
+            config = self.window.presets[key] if self.reset_all else self.window.config(key)
         self.draft_preset = key
         self.load_preset_fields(config)
         self.dialog.sync()
@@ -544,7 +557,7 @@ class Preferences(QObject):
         self.reset_all = True
         self.draft_preset = "balanced"
         self.draft_custom = None
-        self.load_preset_fields(api.PRESETS["balanced"])
+        self.load_preset_fields(self.window.presets["balanced"])
         self.dark.setCurrentIndex(self.dark.findData("system"))
         self.startup.setChecked(False)
         self.dialog.sync()
@@ -563,20 +576,20 @@ class Preferences(QObject):
             return
         cfg = self.custom_values()
         try:
-            if self.startup.isChecked() != self.startup_initial:
+            if not os.environ.get("VOXDESK_LOCAL_PREVIEW") and self.startup.isChecked() != self.startup_initial:
                 set_startup(self.startup.isChecked())
             old = self.window.settings
-            overrides = {} if self.reset_all else dict(old.advanced)
+            overrides = {} if self.reset_all else dict(old.active_options)
             if cfg is not None:
                 overrides["custom"] = cfg
-            updated = replace(old, theme=self.dark.currentData(), preset=self.draft_preset, advanced=overrides)
+            updated = replace(old.processing(preset=self.draft_preset, advanced=overrides), theme=self.dark.currentData())
             updated.save(self.window.settings_path)
         except (OSError, ValueError) as exc:
             say_error(self.dialog, exc)
             return
         self.window.settings = updated
         with QSignalBlocker(self.window.preset):
-            self.window.preset.setCurrentIndex(self.window.preset.findData(updated.preset))
+            self.window.preset.setCurrentIndex(self.window.preset.findData(updated.active_preset))
         apply_theme(QApplication.instance(), updated.theme)
         self.window.refresh_preset_hint()
         self.reload()
@@ -652,11 +665,15 @@ class ProfilesPage(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         identity, iv = visual.card()
         step_one = QHBoxLayout()
-        step_one.addWidget(visual.label("01  프로필", "section"))
+        self.profile_title = visual.label(f"01  프로필 · {self.store.rate // 1000} kHz", "section")
+        step_one.addWidget(self.profile_title)
         step_one.addStretch()
         self.profile_state = visual.label("", "badge")
         step_one.addWidget(self.profile_state)
         iv.addLayout(step_one)
+        self.native_hint = muted("48 kHz로 새로 녹음하거나 48 kHz 이상의 파일을 가져오세요. 16 kHz 프로필은 따로 보관돼요.")
+        self.native_hint.setVisible(window.is_native48)
+        iv.addWidget(self.native_hint)
         iv.addLayout(self.button_row(self.profile, self.new, expand_first=True))
         iv.addLayout(self.button_row(self.rename, self.remove))
         v.addWidget(identity)
@@ -700,7 +717,7 @@ class ProfilesPage(QWidget):
         fv.addLayout(end)
         v.addWidget(review)
         v.addStretch()
-        self.refresh(window.settings.profile)
+        self.refresh(window.active_profile)
 
     @staticmethod
     def button_row(*widgets, expand_first=False):
@@ -721,6 +738,15 @@ class ProfilesPage(QWidget):
         if not on and self.window.pending_refresh:
             self.window.notify_change()
         self.window.sync_settings()
+
+    def switch_store(self):
+        self.preview.stop()
+        self.pending_voice = None
+        self.status.clear()
+        self.store = self.window.profiles
+        self.profile_title.setText(f"01  프로필 · {self.store.rate // 1000} kHz")
+        self.native_hint.setVisible(self.window.is_native48)
+        self.refresh(self.window.active_profile)
 
     def refresh(self, key=None):
         if key is None:
@@ -789,7 +815,7 @@ class ProfilesPage(QWidget):
         pending = self.pending_voice
         can_enroll = t is None or (self.replacing and pending is None)
         idle = not self.recording
-        active = bool(p and p.key == self.window.settings.profile)
+        active = bool(p and p.key == self.window.active_profile)
         dev = self.window.selected_input()
         self.profile_state.setText("메인에서 사용 중" if active else "편집 중" if p else "프로필 없음")
         self.mic_hint.setText("먼저 위에서 새 프로필을 만드세요." if p is None else
@@ -827,7 +853,7 @@ class ProfilesPage(QWidget):
             voiced, clip = t.voiced_fraction, t.clip_fraction
             if pending:
                 _, label, data, voiced, clip = pending
-                self.new_voice_state.setText(f"새 음성 (적용 전): {label} · {len(data) / api.MODEL_RATE:.1f}초")
+                self.new_voice_state.setText(f"새 음성 (적용 전): {label} · {len(data) / self.store.rate:.1f}초")
             note = " · 입력이 너무 커서 소리가 찌그러졌을 수 있어요." if clip > .005 else ""
             self.info.setText(f"소리 감지 {voiced:.0%} · 클리핑 {clip:.1%}{note}")
         else:
@@ -889,7 +915,7 @@ class ProfilesPage(QWidget):
         self.record_phase = "import"
         self.toggle_busy(True)
         self.status.setText("파일을 읽는 중…")
-        self.worker.run(("import", self.profile.currentData(), path.stem), lambda: load_audio(path))
+        self.worker.run(("import", self.profile.currentData(), path.stem), lambda: load_audio(path) if self.store.rate == api.MODEL_RATE else load_audio(path, rate=self.store.rate))
 
     def record_take(self):
         if not self.record.isEnabled():
@@ -900,6 +926,9 @@ class ProfilesPage(QWidget):
             return
         self.preview.stop()
         self.cancel.clear()
+        if self.store.rate == api.RATE and dev.rate and dev.rate < api.RATE:
+            self.status.setText("Windows에서 마이크 형식을 48 kHz로 설정한 뒤 새로고침하세요.")
+            return
         self.device = dev
         self.record_phase = "preparing"
         self.deadline = time.monotonic() + 2
@@ -921,7 +950,8 @@ class ProfilesPage(QWidget):
             self.status.setText(f"녹음 중 · {TARGET_SECONDS}초 남음")
             dev, cancelled = self.device, self.cancel
             self.worker.run(("record", self.profile.currentData(), "마이크 녹음"),
-                            lambda: record_input(dev, TARGET_SECONDS, cancelled))
+                            lambda: record_input(dev, TARGET_SECONDS, cancelled) if self.store.rate == api.MODEL_RATE
+                            else record_input(dev, TARGET_SECONDS, cancelled, output_rate=self.store.rate))
         elif self.record_phase == "capturing":
             self.progress.setValue(round((TARGET_SECONDS - max(0, remaining)) * 10))
             self.status.setText(f"녹음 중 · {seconds}초 남음" if seconds else "녹음을 저장하는 중…")
@@ -947,7 +977,7 @@ class ProfilesPage(QWidget):
     def play_take(self):
         try:
             x = self.pending_voice[2] if self.pending_voice else self.store.reference(self.profile.currentData())
-            job = self.preview.prepare(x, 16000, self.window.device_map.get(self.preview_out.currentData()),
+            job = self.preview.prepare(x, self.store.rate, self.window.device_map.get(self.preview_out.currentData()),
                                        self.window.output_index())
             self.worker.run(("play", "", ""), job)
         except Exception as exc:
@@ -968,7 +998,7 @@ class ProfilesPage(QWidget):
             return
         try:
             if self.replacing:
-                x, voiced, clip, _ = validate_voice(data)
+                x, voiced, clip, _ = validate_voice(data, self.store.rate)
                 self.pending_voice = (profile, label, x, voiced, clip)
                 self.update_info()
             else:
@@ -1454,14 +1484,20 @@ class DeviceModelSections(QWidget):
         self.model_card = model
         layout.addWidget(model)
         self.model_summary, self.model_more = self.section_header(mv, "음성 분리 모델", "분리 모델")
+        self.voice_model = visual.Select()
+        self.voice_model.setAccessibleName("분리 모델")
+        add_combo(self.voice_model, [("VoxLock · 16 kHz", "voxlock16"),
+                                     ("VoxDesk · 네이티브 48 kHz", "native48")], window.settings.voice_model)
+        mv.addWidget(self.voice_model)
         self.model_details, md = self.details(mv)
-        md.addWidget(muted("현재 프리셋에서 사용할 모델을 선택하세요. 설치는 직접 눌러야 시작돼요."))
+        self.model_help = muted("")
+        md.addWidget(self.model_help)
         self.precision = visual.Select()
         add_combo(self.precision, [
             ("INT8 · 기본 추천", "int8"), ("INT8-full", "int8-full"),
             ("FP16", "fp16"), ("FP32", "fp32"),
-        ], window.config().precision)
-        self.precision.currentIndexChanged.connect(self.sync)
+        ], window.config(window.settings.active_preset).precision)
+        self.precision.currentIndexChanged.connect(self.precision_changed)
         self.model_status = QLabel()
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
         self.model_status.setWordWrap(True)
@@ -1476,10 +1512,11 @@ class DeviceModelSections(QWidget):
         md.addWidget(self.progress)
         noise, nv = visual.card()
         layout.addWidget(noise)
+        self.noise_card = noise
         nv.addWidget(visual.label("선택 설치 · DeepFilterNet3 소음 억제", "section"))
         self.noise_select = visual.Select()
         add_combo(self.noise_select, [("표준 · 8.0 MB", "standard"), ("저지연 · 36.4 MB", "low_latency")],
-                  window.settings.noise_model)
+                  window.settings.active_noise)
         self.noise_btn = QPushButton()
         self.noise_btn.clicked.connect(lambda: window.install_noise(self.noise_select.currentData()))
         row = QHBoxLayout()
@@ -1492,6 +1529,7 @@ class DeviceModelSections(QWidget):
         self.noise_select.currentIndexChanged.connect(self.sync)
         self.cable_more.toggled.connect(self.sync)
         self.model_more.toggled.connect(self.sync)
+        self.voice_model.currentIndexChanged.connect(self.select_family)
         self.sync()
 
     @staticmethod
@@ -1531,7 +1569,27 @@ class DeviceModelSections(QWidget):
         panel.setVisible(not ready or opened)
 
     def select_effective(self):
-        self.precision.setCurrentIndex(self.precision.findData(self.window.config().precision))
+        cfg = self.window.config(native=self.voice_model.currentData() == "native48")
+        with QSignalBlocker(self.precision):
+            self.precision.setCurrentIndex(self.precision.findData(cfg.precision))
+        self.sync()
+
+    def select_family(self):
+        self.select_effective()
+        selected = self.selected_model()
+        self.sync()
+        if self.window.model_event is None and selected != self.window.active_model():
+            self.window.check_models(precision=selected)
+
+    def precision_changed(self):
+        selected = self.selected_model()
+        if native48.is_key(selected) and self.window.model_event is None and selected != self.window.active_model():
+            self.window.check_models(precision=selected)
+        self.sync()
+
+    def selected_model(self):
+        precision = self.precision.currentData()
+        return native48.key(precision) if self.voice_model.currentData() == "native48" else precision
 
     def sync(self, *_):
         w = self.window
@@ -1539,11 +1597,11 @@ class DeviceModelSections(QWidget):
         variant = self.noise_select.currentData()
         downloading = w.noise_event is not None
         installed = w.noise_store.installed(variant)
-        selected = variant == w.settings.noise_model
-        self.noise_select.setEnabled(not downloading and not w.requested and not w.busy_mode)
+        selected = variant == w.settings.active_noise
+        self.noise_select.setEnabled(not downloading and not w.model_online and not w.requested and not w.busy_mode)
         self.noise_btn.setText("다운로드 취소" if downloading else "선택됨" if installed and selected
                                else "모델 선택" if installed else "모델 설치 및 선택")
-        self.noise_btn.setEnabled(not w.requested and not w.busy_mode and
+        self.noise_btn.setEnabled(not w.model_online and not w.requested and not w.busy_mode and
                                   (not w.noise_event.is_set() if downloading else not (installed and selected)))
         self.noise_status.setText(w.noise_note or (
             "저지연 모델은 동시 발화와 박수 억제 결과가 표준과 다를 수 있어요." if variant == "low_latency" else
@@ -1567,13 +1625,22 @@ class DeviceModelSections(QWidget):
         self.cable_btn.setEnabled(w.cable_available and cable == "missing" and not busy
                                   and not w.requested and not w.busy_mode)
         self.rescan_btn.setEnabled(not (busy or w.requested or w.busy_mode))
-        self.precision.setEnabled(not w.model_online)
-        selected, effective = self.precision.currentData(), w.config().precision
-        ready = w.models.ready(selected)
-        model_ready = (w.model_event is None and not w.model_error
-                       and (ready if selected == effective else w.model_ready()))
-        self.model_summary.setText(f"{effective.upper()} 사용 중" if model_ready else "")
-        self.model_summary.setVisible(model_ready)
+        self.voice_model.setEnabled(w.model_event is None and not downloading and not w.requested and not w.busy_mode)
+        self.precision.setEnabled(w.model_event is None and not downloading)
+        selected, effective = self.selected_model(), w.active_model()
+        native = native48.is_key(selected)
+        self.model_help.setText("등록과 분리 모두 48 kHz · FP16은 혼합 정밀도입니다." if native else
+                                "16 kHz 프로필을 사용합니다. 현재 프리셋의 모델 정밀도를 선택하세요.")
+        store = w.store_for(selected)
+        ready = store.ready(selected)
+        model_ready = (w.model_event is None and not w.model_error and
+                       self.voice_model.currentData() == w.settings.voice_model and
+                       selected == effective and ready)
+        active = f"48 kHz · {w.config().precision.upper()} 사용 중" if w.is_native48 else f"{effective.upper()} 사용 중"
+        if not w.is_native48 and native:
+            active = f"16 kHz · {effective.upper()} 사용 중"
+        self.model_summary.setText(active if w.model_ready() else "")
+        self.model_summary.setVisible(w.model_ready())
         self.detail_state(self.model_more, self.model_details, model_ready, "분리 모델")
         self.progress.setVisible(w.model_online)
         self.progress.setRange(w.model_bar.minimum(), w.model_bar.maximum())
@@ -1590,14 +1657,16 @@ class DeviceModelSections(QWidget):
             if ready:
                 note = "이 모델을 오프라인으로 쓸 수 있어요."
             else:
-                amount = w.models.bytes_needed(selected) / 1e6
+                amount = store.bytes_needed(selected) / 1e6
                 note = f"최대 {amount:.1f} MB · Hugging Face에서 모델만 받아요."
-            if selected == effective and w.model_error:
+                if native:
+                    note += " 비공개 저장소는 읽기 권한이 필요해요."
+            if w.model_error and w.model_precision in (selected, None):
                 note = f"{w.model_error}\n{note}"
             self.model_status.setText(note)
             self.model_btn.setText("사용 중" if ready and selected == effective
-                                   else "모델 사용" if ready else "모델 설치")
-            self.model_btn.setEnabled(not w.requested and not w.busy_mode and
+                                   else "모델 사용" if ready else "다운로드 후 사용" if native else "모델 설치")
+            self.model_btn.setEnabled(not downloading and not w.requested and not w.busy_mode and
                                       not (ready and selected == effective))
 
     def prepare_model(self):
@@ -1608,21 +1677,40 @@ class DeviceModelSections(QWidget):
             return
         if w.model_event is not None or w.requested or w.busy_mode:
             return
-        if w.settings_dialog.preferences.draft_preset != w.settings.preset:
+        if w.settings_dialog.preferences.draft_preset != w.settings.active_preset:
             QMessageBox.information(self, "저장하지 않은 프리셋",
                                     "모델을 바꾸기 전에 프리셋을 저장하거나 변경 취소를 눌러 주세요.")
             return
-        precision = self.precision.currentData()
+        precision = self.selected_model()
+        family = self.voice_model.currentData()
+        if family != w.settings.voice_model or native48.is_key(precision):
+            hub = w.settings_dialog
+            if hub.preferences.dirty() or hub.profiles.pending_voice is not None or hub.profiles.recording:
+                QMessageBox.information(self, "저장하지 않은 변경", "모델을 바꾸기 전에 설정이나 음성 교체를 완료해 주세요.")
+                return
+            if w.store_for(precision).ready(precision):
+                w.apply_model(precision)
+                return
+            token = None
+            if native48.is_key(precision):
+                token, ok = QInputDialog.getText(self, "Hugging Face 모델 다운로드",
+                    f"{native48.REPO}\n비공개 모델은 읽기 토큰을 입력하세요. 토큰은 저장하지 않습니다.\n공개 모델은 빈칸으로 진행할 수 있어요.",
+                    QLineEdit.EchoMode.Password)
+                if not ok:
+                    return
+                token = token.strip()
+            w.check_models(online=True, precision=precision, token=token, activate=True)
+            return
         if precision != w.config().precision:
             if w.settings_dialog.preferences.dirty():
                 QMessageBox.information(self, "저장하지 않은 설정",
                                         "모델을 바꾸기 전에 설정을 저장하거나 변경 취소를 눌러 주세요.")
                 return
-            overrides = dict(w.settings.advanced)
-            preset = w.settings.preset
+            overrides = dict(w.settings.active_options)
+            preset = w.settings.active_preset
             old = overrides.get(preset)
             overrides[preset] = {**(old if isinstance(old, dict) else {}), "precision": precision}
-            updated = replace(w.settings, advanced=overrides)
+            updated = w.settings.processing(advanced=overrides)
             try:
                 updated.save(w.settings_path)
             except (OSError, ValueError) as exc:
@@ -1766,7 +1854,7 @@ class SettingsHub(QDialog):
                           "이 PC에만 저장" if self.current_page == "profiles" else "")
         deferred = self.first and self.current_page == "processing" and (
             not self.window.model_ready() or self.window.cable_state != "ready" or
-            (self.window.config().denoise and not self.window.noise_store.installed(self.window.settings.noise_model)))
+            (self.window.config().denoise and not self.window.noise_store.installed(self.window.settings.active_noise)))
         self.done_btn.setText("나중에 / 메인으로" if deferred else "닫기")
 
     def done(self, code):
@@ -1793,6 +1881,8 @@ class MainWindow(QMainWindow):
                  model_store=None):
         super().__init__()
         self.root = settings_dir or data_dir()
+        self.native_models = native48.Native48Store(self.root)
+        self.pending_model_dialog = None
         self.models = model_store if model_store is not None else ModelStore(self.root, model_dir)
         self.model_dir = self.models.root
         self.noise_store = DeepFilterStore(self.root)
@@ -1816,12 +1906,12 @@ class MainWindow(QMainWindow):
         self.model_progress.connect(self.on_model_progress, Qt.ConnectionType.QueuedConnection)
         self.settings_path = self.root / "settings.json"
         self.settings = Settings.load(self.settings_path)
-        if self.settings.preset != "custom" and "custom" not in self.settings.advanced:
+        if not self.is_native48 and self.settings.active_preset != "custom" and "custom" not in self.settings.active_options:
             legacy = self.config(include_legacy=True)
             if legacy != self.config():
-                self.settings.advanced["custom"] = asdict(legacy)
-                self.settings.preset = "custom"
-        self.profiles = ProfileStore(self.root / "profiles")
+                self.settings.active_options["custom"] = asdict(legacy)
+                self.settings = self.settings.processing(preset="custom")
+        self.profiles = self.profile_store()
         self.engine = engine if engine is not None else api.LiveEngine(self.model_dir, session_root=self.root / "live-sessions")
         self.gpu = False
         self.gpu_checked = False
@@ -1841,7 +1931,7 @@ class MainWindow(QMainWindow):
         self.exiting = False
         self.pending_refresh = False
         self.main_delay = None
-        self.setWindowTitle("VoxDesk")
+        self.setWindowTitle("VoxDesk 1.3.0 · 미리보기" if os.getenv("VOXDESK_LOCAL_PREVIEW") else "VoxDesk")
         self.setWindowIcon(app_icon())
         self.setMinimumSize(340, 260)
         self.resize(520, 620)
@@ -1872,7 +1962,7 @@ class MainWindow(QMainWindow):
         for cb in (self.input, self.output, self.profile):
             cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(21)
-        add_combo(self.preset, [(name, key) for key, name in PRESET_NAMES.items()], self.settings.preset)
+        add_combo(self.preset, [(name, key) for key, name in PRESET_NAMES.items()], self.settings.active_preset)
         self.refresh_btn = QPushButton("새로고침")
         self.settings_btn = QPushButton("설정")
         self.profile_btn = QPushButton("관리")
@@ -1900,6 +1990,8 @@ class MainWindow(QMainWindow):
             if button:
                 row.addWidget(button)
             self.form.addRow(label, host)
+            if combo is self.preset:
+                self.preset_row = host
         self.profile_hint = muted("")
         self.preset_hint = muted("")
         self.in_meter, self.out_meter = visual.SignalMeter(), visual.SignalMeter(processed=True)
@@ -2021,11 +2113,64 @@ class MainWindow(QMainWindow):
         self.worker.run(("gpu", 0), api.gpu_available)
         self.check_models()
 
+    @property
+    def is_native48(self):
+        return self.settings.voice_model == "native48"
+
+    @property
+    def active_profile(self):
+        return self.settings.profile48 if self.is_native48 else self.settings.profile
+
+    def profile_store(self):
+        if self.is_native48:
+            return ProfileStore(self.root / "profiles48", rate=api.RATE)
+        return ProfileStore(self.root / "profiles")
+
+    def active_model(self):
+        return native48.key(self.config().precision) if self.is_native48 else self.config().precision
+
+    def store_for(self, precision):
+        return self.native_models if native48.is_key(precision) else self.models
+
+    def apply_model(self, precision):
+        hub = self.settings_dialog
+        if (not hub or self.requested or self.busy_mode or self.model_event is not None
+                or hub.profiles.recording or hub.profiles.pending_voice is not None
+                or hub.preferences.dirty() or not self.store_for(precision).ready(precision)):
+            return
+        family = "native48" if native48.is_key(precision) else "voxlock16"
+        updated = replace(self.settings, voice_model=family)
+        old = updated.active_options.get(updated.active_preset)
+        value = native48.precision(precision) if family == "native48" else precision
+        opts = {**(old if isinstance(old, dict) else {}), "precision": value}
+        updated = updated.processing(advanced={**updated.active_options, updated.active_preset: opts})
+        try:
+            updated.save(self.settings_path)
+        except (ValueError, OSError) as exc:
+            say_error(hub, exc)
+            return
+        self.settings = updated
+        self.profiles = self.profile_store()
+        with QSignalBlocker(self.preset):
+            self.preset.setCurrentIndex(self.preset.findData(updated.active_preset))
+        with QSignalBlocker(hub.setup.noise_select):
+            hub.setup.noise_select.setCurrentIndex(hub.setup.noise_select.findData(updated.active_noise))
+        self.noise_note = ""
+        self.model_checked = precision
+        self.model_error = self.last_ui_error = ""
+        self.refresh_profiles()
+        hub.profiles.switch_store()
+        hub.preferences.reload()
+        hub.setup.select_effective()
+        hub.sync()
+        self.fit_main_layout()
+
     def model_ready(self):
-        return self.models.ready(self.config().precision)
+        key = self.active_model()
+        return self.store_for(key).ready(key)
 
     def refresh_model_panel(self):
-        precision = self.config().precision
+        precision = self.active_model()
         checking = self.model_event is not None
         online = checking and self.model_online
         self.model_panel.setVisible(checking or not self.model_ready())
@@ -2035,34 +2180,43 @@ class MainWindow(QMainWindow):
                                      not (checking and self.model_event.is_set()))
         self.model_button.setText("다운로드 보기" if online else "모델 설정 열기")
         if online:
-            self.model_hint.setText(f"{self.model_precision.upper()} 모델을 내려받는 중…")
+            self.model_hint.setText(f"{'48 kHz' if native48.is_key(self.model_precision) else self.model_precision.upper()} 모델을 내려받는 중…")
         elif checking:
             self.model_hint.setText("이 PC에 있는 모델을 확인하는 중…")
         elif not self.model_ready():
-            need = self.models.bytes_needed(precision) / 1_000_000
-            hint = (f"{precision.upper()} 모델 필요 · 약 {need:.1f} MB\n"
+            need = self.store_for(precision).bytes_needed(precision) / 1_000_000
+            hint = (f"{'48 kHz' if self.is_native48 else precision.upper()} 모델 필요 · 약 {need:.1f} MB\n"
                     "Hugging Face에서 모델만 받아요. 음성이나 프로필은 보내지 않아요.")
             self.model_hint.setText(f"{self.model_error}\n{hint}" if self.model_error else hint)
         self.fit_main_layout()
         self.sync_settings()
 
-    def check_models(self, *, online=False):
+    def check_models(self, *, online=False, precision=None, token=None, activate=False):
         if self.model_event is not None or self.exiting:
             return
-        precision = self.config().precision
-        if not online and self.model_checked == precision:
+        explicit = precision is not None
+        precision = precision or self.active_model()
+        if not online and not explicit and self.model_checked == precision:
             return
         event = threading.Event()
         self.model_event = event
         self.model_precision = precision
+        self.pending_model_dialog = self.settings_dialog if activate else None
         self.model_online = online
         self.model_error = ""
         self.model_bar.setRange(0, 0)
         self.refresh_model_panel()
         self.guard_controls()
-        self.worker.run(("models", event), lambda: self.models.prepare(
-            precision, online=online, cancel=event.is_set,
-            progress=lambda done, total: self.model_progress.emit(event, done, total)))
+        store = self.store_for(precision)
+        def prepare():
+            progress = lambda done, total: self.model_progress.emit(event, done, total)
+            if token and native48.is_key(precision):
+                # Do not retain a token in a widget, cached store or saved configuration.
+                native48.Native48Store(self.root, token=token).prepare(
+                    precision, online=True, cancel=event.is_set, progress=progress)
+                return store.prepare(precision, cancel=event.is_set)
+            return store.prepare(precision, online=online, cancel=event.is_set, progress=progress)
+        self.worker.run(("models", event), prepare)
 
     def click_model(self):
         if self.model_event is not None:
@@ -2102,7 +2256,7 @@ class MainWindow(QMainWindow):
             return
         self.model_bar.setRange(0, 100)
         self.model_bar.setValue(done * 100 // total)
-        self.model_hint.setText(f"{self.model_precision.upper()} 모델 · {done/1e6:.1f} / {total/1e6:.1f} MB")
+        self.model_hint.setText(f"{'48 kHz' if native48.is_key(self.model_precision) else self.model_precision.upper()} 모델 · {done/1e6:.1f} / {total/1e6:.1f} MB")
         self.sync_settings()
 
     def setup_tray(self):
@@ -2204,11 +2358,11 @@ class MainWindow(QMainWindow):
             endpoint_ready=self.cable_endpoints_ready, rescan=self.rescan_installed_cable))
 
     def enable_installed_output_period(self):
-        advanced = {**self.settings.advanced, "cable_short_period_default": True}
+        advanced = {**self.settings.active_options, "cable_short_period_default": True}
         custom = advanced.get("custom")
         if isinstance(custom, dict) and custom:
             advanced["custom"] = {**custom, "short_output_period": True}
-        updated = replace(self.settings, advanced=advanced)
+        updated = self.settings.processing(advanced=advanced)
         updated.save(self.settings_path)
         self.settings = updated
         if self.settings_dialog is not None:
@@ -2282,6 +2436,8 @@ class MainWindow(QMainWindow):
     def reference_blocker(self):
         path = self.reference_path()
         if path is None:
+            if self.is_native48:
+                return "관리에서 48 kHz 프로필을 등록하거나 선택하세요."
             return "음성 프로필을 선택하거나 관리에서 내 목소리를 등록하세요."
         if not file_available(path):
             return "등록 음성 파일을 찾을 수 없어요. 프로필 관리에서 음성을 다시 등록하세요."
@@ -2294,7 +2450,7 @@ class MainWindow(QMainWindow):
         return [self.reference_path()]
 
     def refresh_profiles(self, desired=None):
-        key = desired if desired is not None else self.settings.profile
+        key = desired if desired is not None else self.active_profile
         entries = [(p.name + ("" if p.takes else " · 미등록"), p.key)
                    for p in self.profiles.items]
         add_combo(self.profile, [("프로필 선택", "")] + entries, key)
@@ -2344,12 +2500,15 @@ class MainWindow(QMainWindow):
             if sel is not None:
                 self.settings.output_device = sel
         if self.profile.count():
-            self.settings.profile = self.profile.currentData() or ""
+            if self.is_native48:
+                self.settings.profile48 = self.profile.currentData() or ""
+            else:
+                self.settings.profile = self.profile.currentData() or ""
         key = self.preset.currentData()
         if key in PRESET_NAMES:
-            if key == "custom" and not self.settings.advanced.get("custom"):
-                self.settings.advanced["custom"] = asdict(self.config(include_legacy=True))
-            self.settings.preset = key
+            if key == "custom" and not self.settings.active_options.get("custom"):
+                self.settings.active_options["custom"] = asdict(self.config(include_legacy=True))
+            self.settings = self.settings.processing(preset=key)
         self.refresh_preset_hint()
         self.check_models()
         if self.model_event is None:
@@ -2357,12 +2516,20 @@ class MainWindow(QMainWindow):
         self.guard_controls()
         self.save()
 
-    def config(self, preset=None, *, include_legacy=False):
-        key = preset or self.settings.preset
-        base = replace(api.PRESETS.get(key, api.PRESETS["balanced"]), noise_model=self.settings.noise_model)
-        if self.settings.advanced.get("cable_short_period_default") is True:
+    @property
+    def presets(self):
+        return api.NATIVE_PRESETS if self.is_native48 else api.PRESETS
+
+    def config(self, preset=None, *, include_legacy=False, native=None):
+        native = self.is_native48 if native is None else native
+        settings = self.settings if native == self.is_native48 else replace(
+            self.settings, voice_model="native48" if native else "voxlock16")
+        presets = api.NATIVE_PRESETS if native else api.PRESETS
+        key = preset or settings.active_preset
+        base = replace(presets.get(key, presets["balanced"]), noise_model=settings.active_noise)
+        if settings.active_options.get("cable_short_period_default") is True:
             base = replace(base, short_output_period=True)
-        custom = self.settings.advanced.get(key, {})
+        custom = settings.active_options.get(key, {})
         if not isinstance(custom, dict):
             return base
         validated = {}
@@ -2383,6 +2550,8 @@ class MainWindow(QMainWindow):
         for k, fn in checks.items():
             if (key == "custom" or include_legacy or k == "precision") and k in custom and fn(custom[k]):
                 validated[k] = custom[k]
+        if native and validated.get("device") == "gpu":
+            validated["device"] = "cpu"
         return replace(base, **validated)
 
     def refresh_preset_hint(self):
@@ -2394,26 +2563,30 @@ class MainWindow(QMainWindow):
             desc += " · DeepFilterNet3 켬"
         if cfg.prewarm:
             desc += ' · 등록 음성으로 준비'
-        if self.settings.preset == "custom":
+        if self.settings.active_preset == "custom":
             desc += " · 사용자 설정"
+        if self.is_native48:
+            desc = f"48 kHz · {desc}"
         self.preset_hint.setText(desc)
         self.preset.setToolTip(desc)
         self.preset_hint.setToolTip('배경 억제를 우선해 조용한 첫 음절이 약해질 수 있어요.' if cfg.prewarm else '')
         profile = self.profiles.get(self.profile.currentData())
         if not profile or not profile.takes:
-            self.profile_hint.setText("혼자 말한 음성을 등록하면 켤 수 있어요.")
+            self.profile_hint.setText("관리에서 48 kHz 음성을 새로 등록하세요." if self.is_native48 else "혼자 말한 음성을 등록하면 켤 수 있어요.")
         else:
             self.profile_hint.setText(f"등록 음성 · {profile.takes[0].label}")
 
     def inference_blocker(self):
         if not self.model_ready():
+            if self.is_native48:
+                return "설정 → 음성 처리에서 48 kHz 모델을 다운로드하세요."
             if self.model_event is not None:
                 return ("모델 다운로드가 끝날 때까지 기다려 주세요." if self.model_online
                         else "분리 모델을 확인하고 있어요.")
             return "설정 → 음성 처리에서 분리 모델을 설치하세요."
         if self.noise_event is not None:
             return "DeepFilterNet3 모델 선택이 끝날 때까지 기다려 주세요."
-        if self.config().denoise and not self.noise_store.installed(self.settings.noise_model):
+        if self.config().denoise and not self.noise_store.installed(self.settings.active_noise):
             return "설정 → 음성 처리에서 DeepFilterNet3 모델을 설치하거나 마이크 소음 억제를 끄세요."
         if self.config().device == "gpu" and not self.gpu:
             if not self.gpu_checked:
@@ -2429,6 +2602,9 @@ class MainWindow(QMainWindow):
         return ""
 
     def input_blocker(self):
+        mic = self.selected_input()
+        if self.is_native48 and mic and mic.rate and mic.rate < api.RATE:
+            return "Windows에서 마이크 형식을 48 kHz로 설정하고 새로고침하세요."
         return self.device_blocker() or ("" if self.selected_input() else
                                        "마이크를 연결하고 입력 마이크에서 선택하세요.")
 
@@ -2616,7 +2792,10 @@ class MainWindow(QMainWindow):
         if kind == "models":
             if gen is not self.model_event:
                 return
-            self.model_checked = self.model_precision
+            target = self.model_precision
+            pending, self.pending_model_dialog = self.pending_model_dialog, None
+            if target == self.active_model():
+                self.model_checked = target
             self.model_event = None
             self.model_online = False
             # Never show signed CDN URLs or request details in UI errors.
@@ -2624,13 +2803,19 @@ class MainWindow(QMainWindow):
                 self.model_error = "다운로드를 취소했어요."
             elif isinstance(error, (RuntimeError, ValueError)):
                 self.model_error = str(error)
+                if native48.is_key(target) and any(f"HTTP {code}" in self.model_error for code in (401, 403, 404)):
+                    self.model_error += " Hugging Face 토큰과 저장소 읽기 권한을 확인하세요."
             elif error is not None:
                 self.model_error = "모델을 저장하지 못했어요. 저장 공간과 연결을 확인해 주세요."
             else:
                 self.model_error = ""
-            if value:
+            if value and not gen.is_set():
                 self.last_ui_error = ""
-            self.check_models()
+                if (pending and pending is self.settings_dialog and pending.current_page == "processing"
+                        and pending.setup.selected_model() == target):
+                    self.apply_model(target)
+            if target == self.active_model() or self.model_checked != self.active_model():
+                self.check_models()
             self.refresh_model_panel()
             self.guard_controls()
         elif kind == "noise":
@@ -2643,7 +2828,7 @@ class MainWindow(QMainWindow):
             elif error or not value:
                 self.noise_note = str(error) if isinstance(error, (ValueError, RuntimeError)) else "모델을 저장하지 못했어요. 다시 시도해 주세요."
             else:
-                updated = replace(self.settings, noise_model=variant)
+                updated = self.settings.processing(noise_model=variant)
                 try:
                     updated.save(self.settings_path)
                 except OSError:
@@ -2692,7 +2877,8 @@ class MainWindow(QMainWindow):
             self.guard_controls()
             if self.settings_dialog is not None:
                 combo = self.settings_dialog.preferences.dev
-                combo.setItemText(combo.findData("gpu"), "GPU (DirectML)" if self.gpu else "GPU (DirectML; 미감지)")
+                if combo.findData("gpu") >= 0:
+                    combo.setItemText(combo.findData("gpu"), "GPU (DirectML)" if self.gpu else "GPU (DirectML · 미감지)")
         elif kind == "devices":
             if gen != self.device_generation:
                 return

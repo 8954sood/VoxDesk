@@ -16,6 +16,7 @@ impl std::fmt::Display for Fault {
 impl std::error::Error for Fault {}
 mod live;
 mod model;
+mod native48;
 mod portaudio;
 mod scheduling;
 
@@ -25,6 +26,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 struct Config {
+    #[serde(default)]
+    native48: bool,
+    #[serde(default)]
+    clarity: bool,
     ort_library: PathBuf,
     df_library: PathBuf,
     weights: PathBuf,
@@ -50,6 +55,11 @@ struct Config {
     output_gain: f32,
     stimulus: Option<PathBuf>,
     result: PathBuf,
+}
+impl Config {
+    fn synthesis_delay(&self) -> usize {
+        if self.native48 { 0 } else { self.fir.len() - 1 }
+    }
 }
 fn enabled() -> bool {
     true
@@ -109,6 +119,9 @@ fn run() -> Result<()> {
         s.validate(c.stimulus.is_some())?;
     }
     if let Some(mode) = std::env::args_os().nth(2) {
+        if mode == "--probe-native48" {
+            return native48::probe(&c);
+        }
         ensure!(mode == "--probe", "Unknown mode");
         use ort::ep::ExecutionProvider;
         let _env = ort::init_from(&c.ort_library)?
@@ -144,7 +157,7 @@ fn run() -> Result<()> {
     )?;
     use std::io::Write;
     let mut out = std::io::BufWriter::new(std::fs::File::create(&c.result)?);
-    let mut skip = c.fir.len() - 1;
+    let mut skip = c.synthesis_delay();
     let mut written = 0;
     proc.file(&c, &audio, |pcm| {
         let cut = skip.min(pcm.len());

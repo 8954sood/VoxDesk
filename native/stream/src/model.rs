@@ -90,6 +90,7 @@ struct FrameSession {
     waveform: Tensor<f32>,
 }
 struct Separator {
+    _env: ort::environment::Environment,
     single: FrameSession,
     pair: Option<FrameSession>,
     current: usize,
@@ -227,6 +228,7 @@ impl Separator {
         };
         let single = make_session(options, 1)?;
         let mut separator = Self {
+            _env: env,
             single,
             pair,
             current: 0,
@@ -320,8 +322,55 @@ impl Fir {
             .sum()
     }
 }
+// One shot, using only the already synthesized 48 kHz block. Never re-arm
+// between words. Test before output gain so raising playback volume doesn't
+// turn a faint startup tick into a detected onset.
+#[derive(Default)]
+pub(crate) struct Startup {
+    elapsed: usize,
+}
+
+impl Startup {
+    pub(crate) fn apply(&mut self, block: &mut [f32], gain: f32) {
+        const LIMIT: usize = 120 * 48;
+        const RELEASE: usize = 8 * 48;
+        const FLOOR: f32 = 1. / 32.;
+        if self.elapsed >= LIMIT || block.is_empty() {
+            return;
+        }
+        // A peak above -56 dBFS or sustained sound above -68 dBFS
+        // opens the path permanently. Use only quiet samples already in
+        // this block to ramp up, never fade the onset or buffer another hop.
+        let onset = block.iter().position(|x| x.abs() >= 0.00158 * gain);
+        let power = block.iter().map(|x| x * x).sum::<f32>();
+        let curve = |t: f32| FLOOR + (1. - FLOOR) * t * t * (3. - 2. * t);
+        let release = |n: usize| curve(n.saturating_sub(LIMIT - RELEASE) as f32 / RELEASE as f32);
+        if onset.is_some() || power >= (0.0004 * gain).powi(2) * block.len() as f32 {
+            if self.elapsed > 0 {
+                let n = onset
+                    .unwrap_or(block.len())
+                    .min(48)
+                    .min(LIMIT - self.elapsed);
+                let from = release(self.elapsed);
+                for (i, x) in block[..n].iter_mut().enumerate() {
+                    let t = (i + 1) as f32 / n as f32;
+                    *x *= from + (1. - from) * t * t * (3. - 2. * t);
+                }
+            }
+            self.elapsed = LIMIT;
+            return;
+        }
+        for x in block.iter_mut().take(LIMIT - self.elapsed) {
+            self.elapsed += 1;
+            *x *= release(self.elapsed);
+        }
+    }
+}
+
 pub struct Processor {
-    sep: Separator,
+    startup: Startup,
+    sep: Option<Separator>,
+    native: Option<Box<crate::native48::Native>>,
     down: Fir,
     up: Fir,
     phase: usize,
@@ -354,8 +403,19 @@ impl Processor {
             matches!(c.fir.len(), 63 | 161) && c.win.len() == 512,
             "Invalid DSP coefficients"
         );
+        let sep = if c.native48 {
+            None
+        } else {
+            Some(Separator::new(c).context("VoxLock initialization")?)
+        };
         let mut proc = Self {
-            sep: Separator::new(c).context("VoxLock initialization")?,
+            startup: Startup::default(),
+            sep,
+            native: if c.native48 {
+                Some(Box::new(crate::native48::Native::new(c)?))
+            } else {
+                None
+            },
             down: Fir::new(c.fir.clone(), c.fir.len()),
             up: Fir::new(c.fir.clone(), c.fir.len().div_ceil(3)),
             phase: 0,
@@ -410,14 +470,19 @@ impl Processor {
                     .map_or(0, |s| s.samples / 384 + 2),
             ),
         };
-        if c.prewarm && c.live.is_some() {
+        if c.prewarm && c.live.is_some() && c.native48 {
+            proc.prime_native(c)?;
+        } else if c.prewarm && c.live.is_some() {
             let lead = Self::lead(c)?;
             let mut padded: Vec<_> = lead[1..=FFT / 2].iter().rev().copied().collect();
             padded.extend(lead);
             let mut used = 0;
             for frame in padded.windows(FFT).step_by(HOP) {
                 let mut fr = [0.; FFT];
-                proc.sep.run(frame.try_into()?, &mut fr)?;
+                proc.sep
+                    .as_mut()
+                    .context("Missing 16 kHz model")?
+                    .run(frame.try_into()?, &mut fr)?;
                 proc.synthesize(&fr, &mut |_| anyhow::bail!("Unexpected enrollment output"))?;
                 proc.first = false;
                 used += HOP;
@@ -427,8 +492,24 @@ impl Processor {
         }
         Ok(proc)
     }
+    pub fn prime_native(&mut self, c: &Config) -> Result<()> {
+        self.native
+            .as_mut()
+            .context("Missing 48 kHz model")?
+            .prime(c)
+    }
     pub fn restart_after_gap(&mut self, c: &Config, filtered_since_reset: usize) -> Result<()> {
-        self.sep.reset();
+        if let Some(n) = &mut self.native {
+            n.reset();
+            self.skip = if c.denoise {
+                (c.df_delay - c.df_advance).saturating_sub(filtered_since_reset)
+            } else {
+                0
+            };
+            return Ok(());
+        }
+        self.sep.as_mut().context("Missing 16 kHz model")?.reset();
+        self.startup = Startup::default();
         self.pending_window = None;
         self.down.data.fill(0.);
         self.up.data.fill(0.);
@@ -474,17 +555,20 @@ impl Processor {
             } else {
                 self.overlap[t]
             };
-            self.up.put(value * -1.5);
-            for p in 0..3 {
-                out[3 * i + p] = (self.up.value(p, 3) * self.gain_out).clamp(-0.98, 0.98);
+            {
+                self.up.put(value * -1.5);
+                for p in 0..3 {
+                    out[3 * i + p] = (self.up.value(p, 3) * self.gain_out).clamp(-0.98, 0.98);
+                }
             }
         }
-        let chunk = &out[..3 * count];
+        let chunk = &mut out[..3 * count];
         ensure!(
             chunk.iter().all(|v| v.is_finite()),
             "Nonfinite separator output"
         );
         if !chunk.is_empty() {
+            self.startup.apply(chunk, self.gain_out);
             emit(chunk)?;
         }
         self.overlap.copy_within(HOP.., 0);
@@ -501,6 +585,9 @@ impl Processor {
         mut emit: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
         ensure!(audio.iter().all(|v| v.is_finite()), "Nonfinite file input");
+        if let Some(n) = &mut self.native {
+            return n.file(c, audio, emit);
+        }
         if audio.is_empty() {
             return Ok(());
         }
@@ -545,6 +632,8 @@ impl Processor {
             let window: [f32; FFT] = std::array::from_fn(|i| reflected((start + i) as isize - 256));
             let mut fr = [0.; FFT];
             self.sep
+                .as_mut()
+                .context("Missing 16 kHz model")?
                 .run(&window, &mut fr)
                 .context("VoxLock inference")?;
             self.synthesize(&fr, &mut emit)?;
@@ -562,16 +651,19 @@ impl Processor {
             }
             let w = self.envelope[t];
             let y = self.overlap[t] / if w > 1e-11 { w } else { 1. };
-            self.up.put(-1.5 * y);
-            for phase in 0..3 {
-                tail.push((self.up.value(phase, 3) * self.gain_out).clamp(-0.98, 0.98));
+            {
+                self.up.put(-1.5 * y);
+                for phase in 0..3 {
+                    tail.push((self.up.value(phase, 3) * self.gain_out).clamp(-0.98, 0.98));
+                }
             }
         }
+        self.startup.apply(&mut tail, self.gain_out);
         emit(&tail)
     }
 
     pub fn can_batch(&self) -> bool {
-        self.sep.pair.is_some()
+        self.sep.as_ref().is_some_and(|s| s.pair.is_some())
     }
 
     fn process_hop(
@@ -605,12 +697,16 @@ impl Processor {
             input[..FFT].copy_from_slice(&previous);
             input[FFT..].copy_from_slice(&self.window[FFT - HOP..]);
             self.sep
+                .as_mut()
+                .context("Missing 16 kHz model")?
                 .run(&input, &mut result)
                 .context("Paired VoxLock inference")?;
             self.paired_calls += 1;
             2
         } else {
             self.sep
+                .as_mut()
+                .context("Missing 16 kHz model")?
                 .run(&self.window, &mut result[..FFT])
                 .context("VoxLock inference")?;
             1
@@ -656,12 +752,27 @@ impl Processor {
         Ok(())
     }
 
+    pub fn enable_trace(&mut self) {
+        self.record_times = true;
+    }
     pub fn process(
         &mut self,
         denoised: &[f32; 480],
         final_block: bool,
         mut emit: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<()> {
+        if let Some(n) = &mut self.native {
+            let skip = self.skip.min(denoised.len());
+            self.skip -= skip;
+            return n.push(&denoised[skip..], emit, |ms| {
+                if self.record_times {
+                    self.inference.push(ms);
+                }
+                if self.monitor_inference {
+                    self.peak_inference_us = self.peak_inference_us.max((ms * 1000.) as u64);
+                }
+            });
+        }
         let skip = self.skip.min(denoised.len());
         self.skip -= skip;
         for (offset, &x) in denoised[skip..].iter().enumerate() {
@@ -720,6 +831,58 @@ impl Processor {
 mod tests {
     use super::*;
     #[test]
+    fn startup_ticks_before_a_quiet_gap_are_reduced_at_any_output_gain() {
+        // 48 kHz, 8 ms hops, sparse peaks at 6.85 and 10.75 ms before speech.
+        for gain in [1., 7.943282] {
+            let mut guard = Startup::default();
+            let mut audio = [0.0f32; 12_288];
+            audio[329] = 0.00049 * gain;
+            audio[516] = -0.00107 * gain;
+            audio[10810..].fill(0.04 * gain);
+            let original = audio;
+            for block in audio.chunks_mut(384) {
+                guard.apply(block, gain);
+            }
+            assert!(audio[516].abs() < 0.00004 * gain);
+            assert_eq!(audio[329], original[329] / 32.);
+            assert_eq!(audio[10810..], original[10810..]);
+        }
+    }
+
+    #[test]
+    fn startup_release_uses_only_the_leading_quiet_samples() {
+        let mut guard = Startup::default();
+        guard.apply(&mut [0.0001; 384], 1.);
+        let mut block = [0.0001; 384];
+        block[30] = 0.04;
+        guard.apply(&mut block, 1.);
+        assert!(block[0] < 0.000004);
+        assert!(block[..30].windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(block[30], 0.04);
+        assert!(block[31..].iter().all(|&x| x == 0.0001));
+    }
+
+    #[test]
+    fn startup_leaves_speech_and_later_pauses_untouched() {
+        for start in [0, 96, 380, 384, 880, 5600, 5760] {
+            let mut guard = Startup::default();
+            let mut audio = [0.0f32; 8192];
+            for (i, x) in audio[start..start + 768].iter_mut().enumerate() {
+                *x = 0.008 * (i as f32 * 0.1).cos();
+            }
+            audio[start + 900] = 0.0003;
+            let original = audio;
+            for block in audio.chunks_mut(384) {
+                guard.apply(block, 1.);
+            }
+            assert_eq!(audio, original);
+        }
+        let mut quiet = [0.0006; 384];
+        Startup::default().apply(&mut quiet, 1.);
+        assert_eq!(quiet, [0.0006; 384]);
+    }
+
+    #[test]
     fn fir_preview_matches_a_held_input_without_consuming_history() {
         let taps: Vec<_> = (0..63).map(|i| (i as f32 - 31.) / 63.).collect();
         let mut fir = Fir::new(taps.clone(), 63);
@@ -762,6 +925,8 @@ mod tests {
         let mut processor = Processor::new(&cfg)?;
         let pair = processor
             .sep
+            .as_mut()
+            .unwrap()
             .pair
             .take()
             .context("Expected a paired DirectML session")?;
@@ -783,7 +948,7 @@ mod tests {
             Ok(out)
         };
         let reference = run(&mut processor, &mut filter, false)?;
-        processor.sep.pair = Some(pair);
+        processor.sep.as_mut().unwrap().pair = Some(pair);
         filter.reset()?;
         processor.restart_after_gap(&cfg, 0)?;
         let paired = run(&mut processor, &mut filter, true)?;
